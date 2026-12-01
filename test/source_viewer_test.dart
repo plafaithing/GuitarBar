@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/ui/scores/source_viewer.dart';
 import 'package:guitarbar/ui/theme.dart';
+import 'package:image/image.dart' as img;
 
 // 1x1 合法 PNG（同 score_detail_page_test 用法，真实可解码）。
 const _pngBase64 =
@@ -47,9 +48,10 @@ Future<void> _wheel(WidgetTester tester, Offset delta,
   await tester.pump();
 }
 
-Matrix4 _matrix(WidgetTester tester) => tester
-    .widget<Transform>(find.byKey(SourceViewer.transformKey))
-    .transform;
+Matrix4 _matrix(WidgetTester tester) {
+  final els = find.byKey(SourceViewer.transformKey).evaluate().toList();
+  return (els.first.widget as Transform).transform;
+}
 
 /// 双击（两次 tap 间隔 kDoubleTapMinTime）。
 Future<void> _doubleTap(WidgetTester tester) async {
@@ -60,6 +62,113 @@ Future<void> _doubleTap(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('Ctrl+滚轮缩放锚在光标位置（局部放大）', (tester) async {
+    final dir = _makePages(1);
+    await _pumpViewer(tester, SourceViewer(pagePngs: _files(dir, 1)));
+    // 光标停在偏离中心处 Ctrl+上滚两格 → 1.2 倍，光标处内容点不动。
+    final at = tester.getTopLeft(find.byType(SourceViewer)) +
+        const Offset(600, 200);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    for (var i = 0; i < 2; i++) {
+      await tester.sendEventToBinding(
+          PointerScrollEvent(position: at, scrollDelta: const Offset(0, -120)));
+      await tester.pump();
+    }
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    final m = _matrix(tester);
+    final s = m.getMaxScaleOnAxis();
+    final t = m.getTranslation();
+    // 锚定不变量：p' = p·s + t，锚点处 p' == p。
+    expect(600 * s + t.x, closeTo(600, 0.5));
+    expect(200 * s + t.y, closeTo(200, 0.5));
+  });
+
+  testWidgets('单击上报沉浸态切换回调；双击不触发', (tester) async {
+    // 沉浸态（隐藏标题栏）归页面层管——查看器只上报点击。
+    var toggles = 0;
+    final dir = _makePages(1);
+    await _pumpViewer(
+        tester,
+        SourceViewer(
+            pagePngs: _files(dir, 1),
+            onToggleImmersive: () => toggles++));
+    // 与双击共存：单击识别器要等双击超时窗口（kDoubleTapTimeout）确认
+    // 没有第二击才放行——推进时钟后断言。
+    Future<void> click() async {
+      await tester.tap(find.byType(SourceViewer));
+      await tester.pump();
+      await tester.pump(kDoubleTapTimeout + const Duration(milliseconds: 50));
+      await tester.pumpAndSettle();
+    }
+
+    await click();
+    expect(toggles, 1);
+    await click();
+    expect(toggles, 2);
+    // 双击不应触发（两次点击间隔 < kDoubleTapMinTime）。
+    await tester.tap(find.byType(SourceViewer));
+    await tester.pump(kDoubleTapMinTime);
+    await tester.tap(find.byType(SourceViewer));
+    await tester.pumpAndSettle();
+    expect(toggles, 2);
+  });
+
+  testWidgets('单页图放大后也有缩放指示（右下角独立浮层），可复位',
+      (tester) async {
+    // 单页没有页码浮层——缩放指示须独立出现。
+    final dir = _makePages(1);
+    await _pumpViewer(tester, SourceViewer(pagePngs: _files(dir, 1)));
+    expect(find.byIcon(Icons.restore), findsNothing);
+    await _wheel(tester, const Offset(0, -120), ctrl: true);
+    await tester.pumpAndSettle();
+    expect(find.text('110%'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.restore));
+    await tester.pumpAndSettle();
+    expect(_matrix(tester).getMaxScaleOnAxis(), closeTo(1.0, 0.001));
+    expect(find.byIcon(Icons.restore), findsNothing);
+  });
+
+  testWidgets('缩放指示：放大后显示百分比，点它一键回 100%', (tester) async {
+    // 底部浮层（页码/缩放指示）仅多页时显示。
+    final dir = _makePages(2);
+    await _pumpViewer(tester, SourceViewer(pagePngs: _files(dir, 2)));
+    // 未放大：不显示缩放指示。
+    expect(find.byIcon(Icons.restore), findsNothing);
+    // Ctrl+上滚 3 格 → 130%。
+    for (var i = 0; i < 3; i++) {
+      await _wheel(tester, const Offset(0, -120), ctrl: true);
+    }
+    await tester.pumpAndSettle();
+    expect(find.text('130%'), findsOneWidget);
+    expect(_matrix(tester).getMaxScaleOnAxis(), closeTo(1.3, 0.001));
+    // 点缩放指示 → 复位 100%，指示消失。
+    await tester.tap(find.byIcon(Icons.restore));
+    await tester.pumpAndSettle();
+    expect(_matrix(tester).getMaxScaleOnAxis(), closeTo(1.0, 0.001));
+    expect(find.byIcon(Icons.restore), findsNothing);
+  });
+
+  testWidgets('翻页动画进行中 Ctrl+滚轮：缩放不被翻页复位吃掉', (tester) async {
+    // 2026-11-30 用户实测"Ctrl+滚轮概率失效"根因之一：普通滚轮翻页的
+    // 250ms 动画中 Ctrl+滚轮缩放，动画完成 onPageChanged 复位矩阵——
+    // 缩放被吃回 100%。修复：Ctrl 回调先 jump 对齐当前页（触发复位）
+    // 再缩放。
+    final dir = _makePages(2);
+    await _pumpViewer(tester, SourceViewer(pagePngs: _files(dir, 2)));
+    // 普通滚轮翻页（起动画，不 settle）。
+    await _wheel(tester, const Offset(0, 120));
+    // 等动画走到中途（100ms 处 page≈0.4——0 时长 pump 时页码还是
+    // 整数，"动画中 jump 对齐"的修复条件不会触发）。
+    await tester.pump(const Duration(milliseconds: 100));
+    // 动画中 Ctrl+滚轮缩放。
+    await _wheel(tester, const Offset(0, -120), ctrl: true);
+    await tester.pumpAndSettle();
+    // 复位已先于缩放发生 → 终态是缩放，不是 identity。
+    expect(_matrix(tester).getMaxScaleOnAxis(), closeTo(1.1, 0.001),
+        reason: '翻页动画中的 Ctrl+滚轮缩放不得被 onPageChanged 复位');
+  });
+
   testWidgets('空页图显示占位文案', (tester) async {
     await _pumpViewer(tester, const SourceViewer(pagePngs: []));
     expect(find.text('没有页图'), findsOneWidget);
@@ -96,15 +205,22 @@ void main() {
     expect(find.text('2 / 2'), findsOneWidget);
   });
 
-  testWidgets('双击放大到 2.5 倍居中；再双击复位', (tester) async {
+  testWidgets('双击放大到 2.5 倍，锚在双击位置（点哪里放大哪里）；再双击复位',
+      (tester) async {
     final dir = _makePages(1);
     await _pumpViewer(tester, SourceViewer(pagePngs: _files(dir, 1)));
-    await _doubleTap(tester);
+    // 偏离中心的双击点：局部放大锚定——该点的内容放大后仍留在原屏幕位。
+    final anchor = tester.getTopLeft(find.byType(SourceViewer)) +
+        const Offset(150, 90);
+    await tester.tapAt(anchor);
+    await tester.pump(kDoubleTapMinTime);
+    await tester.tapAt(anchor);
+    await tester.pumpAndSettle();
     expect(_matrix(tester).getMaxScaleOnAxis(), closeTo(2.5, 0.001));
-    // 居中锚定：t = -c·(s-1)，c = 视口中心 (400, 300)
+    // 锚定不变量：p' = p·s + t，锚点处 p' == p → t = p·(1-s)
     final t = _matrix(tester).getTranslation();
-    expect(t.x, closeTo(-400 * 1.5, 0.5));
-    expect(t.y, closeTo(-300 * 1.5, 0.5));
+    expect(t.x, closeTo(150 * (1 - 2.5), 0.5));
+    expect(t.y, closeTo(90 * (1 - 2.5), 0.5));
     await _doubleTap(tester);
     expect(_matrix(tester).getMaxScaleOnAxis(), closeTo(1.0, 0.001));
   });
@@ -173,5 +289,197 @@ void main() {
     expect(_matrix(tester).getTranslation().y, lessThan(0));
     await _wheel(tester, const Offset(0, -120), ctrl: true);
     expect(_matrix(tester).getMaxScaleOnAxis(), closeTo(1.1, 0.001));
+  });
+
+  group('竖看（连续滚动）模式', () {
+    /// 等页图真正解码并完成布局：Image.file 的解码是真实异步 IO，
+    /// pumpAndSettle 不等它。**必须在 runAsync 内交替"等真实时间 +
+    /// pump"**——只 runAsync 延时不 pump，解码回调不会触发重新布局
+    ///（探针实证：Image 高度停在 0、列表滚动范围 0；8 轮 80ms 交替
+    /// 后高 2400、范围 6618）。
+    Future<void> settleImages(WidgetTester tester) async {
+      for (var i = 0; i < 8; i++) {
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 80)));
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+    }
+
+    /// 造 n 张竖长页图（400×1200）的临时目录——每页远高于视口，列表
+    /// 才有可滚动距离（默认 1×1 测试图放大后整列才几像素，滚不动）。
+    /// 图片文件句柄在 widget 树卸载前不释放：清理放到 tearDownAll 之后
+    /// 由测试框架收尾时进行会失败（PathAccessException）——这里注册的
+    /// 清理先卸载 widget 再删目录。
+    List<File> makeTallPages(WidgetTester tester, int n) {
+      final tmp = Directory.systemTemp.createTempSync('sourceviewer');
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        try {
+          tmp.deleteSync(recursive: true);
+        } catch (_) {
+          // 句柄偶发未及时释放：留给系统临时目录清理，不让测试误报。
+        }
+      });
+      final bytes = img.encodePng(img.Image(width: 400, height: 1200));
+      return [
+        for (var i = 1; i <= n; i++)
+          File('${tmp.path}${Platform.pathSeparator}page-'
+                  '${i.toString().padLeft(3, '0')}.png')
+            ..writeAsBytesSync(bytes)
+      ];
+    }
+
+    /// 切到竖看：点底栏的模式切换钮（多页才有底栏），并等页图解码完成。
+    Future<void> toScrollMode(WidgetTester tester) async {
+      await tester.tap(find.byIcon(Icons.view_agenda_outlined));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.swap_horiz), findsOneWidget);
+      await settleImages(tester);
+    }
+
+    /// 竖看列表项的实际渲染宽度（= 视口宽 × 比例）——竖看不走矩阵，
+    /// 用真实尺寸断言"画面真的放大了"，而不是只看百分比数字。
+    double itemWidth(WidgetTester tester) =>
+        tester.getSize(find.byType(Image).first).width;
+
+    double scrollPixels(WidgetTester tester) => tester
+        .state<ScrollableState>(find.byType(Scrollable))
+        .position
+        .pixels;
+
+    testWidgets('Ctrl+滚轮：真的放大画面，且不带动纵向滚动', (tester) async {
+      await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 6)));
+      await settleImages(tester);
+      await toScrollMode(tester);
+      final w0 = itemWidth(tester);
+      expect(w0, tester.getSize(find.byType(SourceViewer)).width);
+      final scrollBefore = scrollPixels(tester);
+      // Ctrl+上滚两格 → 120%。
+      await _wheel(tester, const Offset(0, -120), ctrl: true);
+      await _wheel(tester, const Offset(0, -120), ctrl: true);
+      await settleImages(tester);
+      expect(find.text('120%'), findsOneWidget);
+      expect(itemWidth(tester), closeTo(w0 * 1.2, 1.0),
+          reason: '列表项宽度须随比例变宽——画面真的放大');
+      expect((scrollPixels(tester) - scrollBefore).abs(), lessThan(1.0),
+          reason: 'Ctrl+滚轮是缩放，不该同时滚动图片');
+    });
+
+    testWidgets('放大后仍可纵向滚动看后面的内容（滚轮 + 手指拖动）',
+        (tester) async {
+      await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 6)));
+      await settleImages(tester);
+      await toScrollMode(tester);
+      await _wheel(tester, const Offset(0, -120), ctrl: true);
+      await settleImages(tester);
+      final before = scrollPixels(tester);
+      // 鼠标滚轮下滚（不走手势竞技场）。
+      await _wheel(tester, const Offset(0, 120));
+      await tester.pumpAndSettle();
+      final afterWheel = scrollPixels(tester);
+      // 回归守卫（2026-11-30 线上真 bug）：滚到中间后（两向都有空间）
+      // Ctrl+滚轮必须仍是缩放——内层 Scrollable 抢先登记滚轮信号会让
+      // 缩放失效、只滚动。此刻 110%：再放大一格 → 120%，滚动位置不变。
+      final zBefore = itemWidth(tester);
+      final sBefore = scrollPixels(tester);
+      await _wheel(tester, const Offset(0, -120), ctrl: true);
+      await settleImages(tester);
+      expect(itemWidth(tester), closeTo(zBefore / 1.1 * 1.2, 1.0),
+          reason: '列表中部 Ctrl+滚轮仍须缩放（不得被 ListView 抢走）');
+      expect((scrollPixels(tester) - sBefore).abs(), lessThan(1.0),
+          reason: 'Ctrl+滚轮不得带动滚动');
+      // 触屏手指上滑（手势竞技场：ListView 的垂直拖动须赢过外层手势）。
+      await tester.drag(find.byType(ListView), const Offset(0, -150));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+      final afterDrag = scrollPixels(tester);
+      expect(afterWheel, greaterThan(before),
+          reason: '放大后滚轮应继续向下看（before=$before wheel=$afterWheel drag=$afterDrag）');
+      expect(afterDrag, greaterThan(afterWheel),
+          reason: '放大后手指上滑应继续向下看');
+      // 第三滚（Ctrl）后比例 120%——列表中部 Ctrl+滚轮仍须缩放（回归
+      // 守卫断言过）+ 拖动不改变比例。
+      expect(find.text('120%'), findsOneWidget, reason: '滚动不改变比例');
+    });
+
+    testWidgets('放大后鼠标拖动也纵向滚动（桌面鼠标不在 dragDevices）',
+        (tester) async {
+      await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 6)));
+      await settleImages(tester);
+      await toScrollMode(tester);
+      await _wheel(tester, const Offset(0, -120), ctrl: true);
+      await settleImages(tester);
+      final before = scrollPixels(tester);
+      // 鼠标拖动（kind: mouse）：Flutter 桌面默认鼠标拖不动 ListView
+      //（dragDevices 不含 mouse）——纵向位移须由查看器自己驱动滚动。
+      final g = await tester.startGesture(
+          tester.getCenter(find.byType(ListView)),
+          kind: PointerDeviceKind.mouse);
+      await tester.pump();
+      await g.moveBy(const Offset(0, -80));
+      await tester.pump();
+      await g.moveBy(const Offset(0, -40));
+      await tester.pump();
+      await g.up();
+      await tester.pumpAndSettle();
+      expect(scrollPixels(tester), greaterThan(before + 100),
+          reason: '鼠标上滑拖动应向下滚动（无 ListView 识别器参与）');
+      // 拖动不影响缩放比例。
+      expect(find.text('110%'), findsOneWidget);
+    });
+
+    testWidgets('放大后双击复位（竖看手势树此前没接双击）', (tester) async {
+      await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 3)));
+      await settleImages(tester);
+      await toScrollMode(tester);
+      await _wheel(tester, const Offset(0, -120), ctrl: true);
+      await settleImages(tester);
+      expect(find.text('110%'), findsOneWidget);
+      // 双击查看区 → 复位 100%（列表项宽回视口宽）。
+      final w0 = itemWidth(tester);
+      await tester.tap(find.byType(SourceViewer));
+      await tester.pump(kDoubleTapMinTime);
+      await tester.tap(find.byType(SourceViewer));
+      await tester.pumpAndSettle();
+      expect(itemWidth(tester), closeTo(w0 / 1.1, 0.5),
+          reason: '双击应复位到 100%');
+      expect(find.byIcon(Icons.restore), findsNothing);
+    });
+
+    testWidgets('滚轮落在右下角底栏上：Ctrl 仍缩放（命中即止的转发）',
+        (tester) async {
+      await _pumpViewer(tester, SourceViewer(pagePngs: _files(_makePages(2), 2)));
+      // 底栏在右下角（12,12）——Stack 上层命中即止，须由底栏自身转发。
+      final bar = tester.getTopLeft(find.byIcon(Icons.restore).evaluate().isNotEmpty
+              ? find.byIcon(Icons.restore)
+              : find.byIcon(Icons.view_agenda_outlined));
+      final at = bar + const Offset(2, 2);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendEventToBinding(PointerScrollEvent(
+          position: at, scrollDelta: const Offset(0, -120)));
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+      expect(_matrix(tester).getMaxScaleOnAxis(), closeTo(1.1, 0.001),
+          reason: '底栏区域 Ctrl+滚轮也须缩放');
+    });
+
+    testWidgets('缩回 100% 时底栏指示消失，列表宽回视口宽', (tester) async {
+      await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 2)));
+      await settleImages(tester);
+      await toScrollMode(tester);
+      final w0 = itemWidth(tester);
+      await _wheel(tester, const Offset(0, -120), ctrl: true);
+      await settleImages(tester);
+      expect(find.text('110%'), findsOneWidget);
+      expect(itemWidth(tester), closeTo(w0 * 1.1, 1.0));
+      // 分两次 Ctrl+下滚（110 → 100 → 90 被钳 100）：观察每步后的比例。
+      await _wheel(tester, const Offset(0, 120), ctrl: true);
+      await settleImages(tester);
+      expect(find.byIcon(Icons.restore), findsNothing);
+      expect(itemWidth(tester), closeTo(w0, 0.5), reason: '列表宽回到原宽');
+    });
   });
 }

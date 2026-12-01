@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/core/score/score_files.dart';
@@ -41,6 +42,45 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.text('坏IR'), findsOneWidget);
+  });
+
+  testWidgets('图片谱沉浸态：单击查看器隐藏标题栏并独占；再单击恢复',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    final tmp = Directory.systemTemp.createTempSync('scoredetail');
+    addTearDown(() {
+      tmp.deleteSync(recursive: true);
+      db.close();
+    });
+    final id = await db.into(db.scores).insert(ScoresCompanion.insert(
+        title: '图片谱',
+        sourceType: 'image',
+        sourcePath: '',
+        irJson: const Value('not json')));
+    Directory(p.join(tmp.path, '$id')).createSync(recursive: true);
+    File(p.join(tmp.path, '$id', 'page-001.png')).writeAsBytesSync(base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='));
+    await tester.pumpWidget(MaterialApp(
+      theme: GuitarBarTheme.light(),
+      home: ScoreDetailPage(
+          scoreId: id,
+          repoFactory: () => ScoreRepository(db, ScoreFiles(tmp))),
+    ));
+    await tester.pumpAndSettle();
+    // 普通态：有标题栏（曲名）。
+    expect(find.text('图片谱'), findsOneWidget);
+    // 单击查看区 → 沉浸（单击与双击共存，须等双击超时窗口放行）。
+    await tester.tap(find.byType(SourceViewer));
+    await tester.pump();
+    await tester.pump(kDoubleTapTimeout + const Duration(milliseconds: 50));
+    await tester.pumpAndSettle();
+    expect(find.text('图片谱'), findsNothing, reason: '标题栏应隐藏');
+    // 再单击 → 恢复。
+    await tester.tap(find.byType(SourceViewer));
+    await tester.pump();
+    await tester.pump(kDoubleTapTimeout + const Duration(milliseconds: 50));
+    await tester.pumpAndSettle();
+    expect(find.text('图片谱'), findsOneWidget);
   });
 
   testWidgets('已识谱：谱面顶部信息条显示调弦/Capo/曲速', (tester) async {

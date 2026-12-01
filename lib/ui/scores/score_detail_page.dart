@@ -70,6 +70,9 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
   /// 播放头拍位（ValueNotifier）：TabView 的播放头 painter repaint 直连。
   final ValueNotifier<double> _playheadBeat = ValueNotifier(0);
 
+  /// 应用内沉浸态（2026-11-30）：pdf/图片查看器单击 → 隐藏顶部标题栏。
+  bool _immersive = false;
+
   /// 插针位置（2026-11-25）：停止态点击曲谱的记忆——点播放跨播放器
   /// 传递（插针落在当时 active 的 KS，播放走采样优先，pendingSeek 不
   /// 跨播放器，实测"点播放从头"根因）。
@@ -625,11 +628,15 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
+    // 沉浸态（2026-11-30 用户需求"单击应用内全屏"）：隐藏顶部标题栏，
+    // 谱面/查看器撑满——不是窗口最大化。仅 pdf/图片源谱查看器单击触发。
     return Scaffold(
       // v2：透明 Scaffold + 统一光晕背景层（独立路由，自带外壳）。
       backgroundColor: Colors.transparent,
       // 曲谱文件名称居中（2026-11-08 用户反馈）。
-      appBar: AppBar(
+      appBar: _immersive
+          ? null
+          : AppBar(
           centerTitle: true,
           title: Text(_row?.title ?? '曲谱'), actions: [
         // 链接备注（2026-11-03 走查三件套）：有链接先显"打开"，编辑钮
@@ -658,7 +665,11 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
             : LayoutBuilder(builder: (ctx, box) {
               final wide = box.maxWidth >= 900; // 与 root.dart 宽窄阈值一致
               final isGtp = _row?.sourceType == 'gtp';
-              final viewer = SourceViewer(pagePngs: _pages!);
+              final viewer = SourceViewer(
+                pagePngs: _pages!,
+                onToggleImmersive: () =>
+                    setState(() => _immersive = !_immersive),
+              );
               final tabArea = (_ir == null)
                   ? Center(
                       child: Text('谱面数据不可用', style: TextStyle(color: p.muted)))
@@ -717,7 +728,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
                 // 13.4：GTP 全屏谱面（右侧"没有页图"空态无意义，删除并排）。
                 if (isGtp) return tabArea;
                 // 图片/PDF 纯查看器；有历史 IR 数据则谱面 + 原图并排保留。
-                if (_ir == null) return viewer;
+                if (_ir == null || _immersive) return viewer;
                 return Row(children: [
                   Expanded(child: tabArea),
                   SizedBox(width: 360, child: viewer),
@@ -726,7 +737,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
               // 窄屏：GTP 无原图直接谱面；未识谱（图片谱）只出查看器；
               // 有 IR 的图片谱 Tab 切换（谱面/原图）。
               if (isGtp) return tabArea;
-              if (_ir == null) return viewer;
+              if (_ir == null || _immersive) return viewer;
               return DefaultTabController(
                 length: 2,
                 child: Column(children: [
@@ -744,7 +755,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
             })), // LayoutBuilder + GbarBackground child 闭合
       // 播放控制条：有谱面数据才显示；进度由 position notifier 50ms 驱动，
       // playing/paused 态经 setState 切换（_togglePlay/_stopPlay）。
-      bottomSheet: (_ir == null)
+      bottomSheet: (_ir == null || _immersive)
           ? null
           // 2026-11-12 四轮根治（用户三轮"背后色块"反馈）：**不加
           // Material 包裹**——Material(transparent) 在 bottomSheet 槽的

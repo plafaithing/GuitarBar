@@ -17,15 +17,28 @@ import '../theme.dart';
 ///   用户需求）：末页右滑回第一页重头查看（PageView 无限页 + 取模显示）。
 /// - 竖看（连续滚动，随时切换）：全部页竖排 fit 宽度，滚轮/拖动连续滚动；
 ///   **滚到底继续滚 → 回第一页重头看**（overscroll 累积阈值跳顶）。
-/// - 缩放（仅横看）：Ctrl+滚轮（锚点视口中心）/ 双指捏合（锚点指间）/
-///   双击（2.5x 居中 ↔ 复位）。竖看为连续流读，不做矩阵缩放。
-/// - 平移：横看缩放态单指/鼠标拖动，clamp 到内容边界。
+///   缩放（2026-11-30）：列表项宽度 = 视口宽 × 比例（不走矩阵 Transform
+///   ——那会让滚动区与视觉错位），纵向仍是 ListView 原生滚动，横向溢出
+///   靠平移看；比例与横向平移存 _matrix（与横看同源：指示/复位共用）。
+/// - 缩放：Ctrl+滚轮（**锚光标位置**）/ 双指捏合（锚指间）/ 双击
+///   （2.5x 锚点击位置 ↔ 复位）。Ctrl+滚轮经 PointerSignalResolver 抢占
+///   ——否则竖看的 ListView 同时收到滚轮信号照常滚动。
+/// - 平移：缩放态单指/鼠标拖动，clamp 到内容边界（竖看只取横向位移）。
+/// - 单击：上报 onToggleImmersive（页面层隐藏/恢复顶部标题栏）。
 /// - gpxSourceText：源文件文本模式（单页等宽文本；滚轮滚动、拖动平移、复制按钮）。
 enum _ViewMode { paged, scroll }
 
 class SourceViewer extends StatefulWidget {
-  const SourceViewer({super.key, required this.pagePngs, this.gpxSourceText});
+  const SourceViewer({
+    super.key,
+    required this.pagePngs,
+    this.gpxSourceText,
+    this.onToggleImmersive,
+  });
   final List<File> pagePngs;
+
+  /// 单击查看区回调（切换应用内沉浸态：隐藏/恢复顶部标题栏）。
+  final VoidCallback? onToggleImmersive;
 
   /// gpx 源文件文本（非空 = 文本查看模式：单页、无翻页控件）。
   final String? gpxSourceText;
@@ -83,6 +96,9 @@ class _SourceViewerState extends State<SourceViewer>
   // 平移（缩放态拖动 / 文本模式拖动）。
   Matrix4? _panStartMatrix;
   Offset? _panStartPos;
+  // 竖看缩放态拖动起始：指针 y 与列表滚动位（纵向位移 → jumpTo）。
+  double? _scrollDragStart;
+  double? _scrollDragPixels;
   // 双指捏合起始（span/focal/矩阵快照）。
   double? _pinchStartSpan;
   Offset? _pinchStartFocal;
@@ -93,6 +109,10 @@ class _SourceViewerState extends State<SourceViewer>
   bool get _isTextMode => widget.gpxSourceText != null;
   int get _pageCount => widget.pagePngs.length;
   bool get _zoomed => _matrix.getMaxScaleOnAxis() > _minScale + 0.001;
+
+  /// 当前缩放比例（竖看列表项宽度 = 视口宽 × 比例）。
+  double get _zoom => _matrix.getMaxScaleOnAxis();
+
   bool get _isScrollMode => _mode == _ViewMode.scroll && !_isTextMode;
 
   @override
@@ -207,11 +227,14 @@ class _SourceViewerState extends State<SourceViewer>
     return Offset((a.dx + it.current.dx) / 2, (a.dy + it.current.dy) / 2);
   }
 
-  /// 单指起始：页模式非缩放态 → 翻页拖动；竖看交给 ListView 原生滚动
-  ///（不做矩阵平移，避免与滚动竞争）；缩放态 / 文本模式 → 平移。
+  /// 单指起始：页模式非缩放态 → 翻页拖动；竖看**未缩放**交给 ListView
+  /// 原生滚动（不做矩阵平移，避免与滚动竞争）；竖看**已缩放** → 记
+  /// 平移起点（横向位移平移、纵向位移驱动列表滚动——见 _onPointerMove，
+  /// 鼠标拖动纵向也不丢：Flutter 桌面鼠标不在 dragDevices）；缩放态 /
+  /// 文本模式 → 平移。
   void _beginDrag(Offset pos, Duration timeStamp) {
-    if (_isScrollMode) return;
-    if (!_isTextMode && !_zoomed) {
+    if (_isScrollMode && !_zoomed) return;
+    if (!_isTextMode && !_zoomed && !_isScrollMode) {
       final pos0 = _controller.position;
       _pageDragStartOffset = pos0.hasContentDimensions ? pos0.pixels : null;
       _pageDragStartPos = pos;
@@ -222,6 +245,13 @@ class _SourceViewerState extends State<SourceViewer>
       _pageDragStartOffset = null;
       _panStartMatrix = _matrix;
       _panStartPos = pos;
+      if (_isScrollMode) {
+        _scrollDragStart = pos.dy;
+        _scrollDragPixels = _scroll.hasClients &&
+                _scroll.position.hasContentDimensions
+            ? _scroll.position.pixels
+            : 0;
+      }
     }
   }
 
@@ -256,10 +286,13 @@ class _SourceViewerState extends State<SourceViewer>
           (_pinchStartFocal!.dy - t0.dy) / s0);
       final f = _focal();
       setState(() {
-        _matrix = _compose(
-            _clampT(Offset(f.dx - c.dx * s, f.dy - c.dy * s), s, vp,
-                content: _isTextMode ? _textContentSize : null),
-            s);
+        _matrix = _isScrollMode
+            // 竖看：只有横向平移（纵向归 ListView 滚动），ty 恒 0。
+            ? _compose(_clampScrollT(Offset(f.dx - c.dx * s, 0), s, vp), s)
+            : _compose(
+                _clampT(Offset(f.dx - c.dx * s, f.dy - c.dy * s), s, vp,
+                    content: _isTextMode ? _textContentSize : null),
+                s);
       });
     } else if (_pageDragStartOffset != null && _pageDragStartPos != null) {
       // 非缩放态横拖 → 驱动翻页（jumpTo，物理关闭；无限页无边界 clamp）
@@ -280,14 +313,39 @@ class _SourceViewerState extends State<SourceViewer>
       final s = _panStartMatrix!.getMaxScaleOnAxis();
       final t0 = _translation(_panStartMatrix!);
       final delta = e.localPosition - _panStartPos!;
-      setState(() {
-        _matrix = _compose(
-            _clampT(Offset(t0.dx + delta.dx, t0.dy + delta.dy), s, vp,
-                content: _isTextMode ? _textContentSize : null),
-            s);
-      });
+      if (_isScrollMode) {
+        // 竖看缩放态：横向位移平移（ty 恒 0）；**纵向位移驱动列表
+        // 滚动**——手指拖动由 ListView 识别器管，但鼠标拖动 Flutter
+        // 桌面默认不进 dragDevices（只能滚轮），这里直接像素级跟随
+        //（jumpTo，无惯性），鼠标/触摸统一行为（2026-11-30 用户实测：
+        // 放大后鼠标拖动只有左右在动）。
+        final dy = _scrollDragStart! - e.localPosition.dy;
+        if (dy != 0 && _scroll.hasClients) {
+          final pos = _scroll.position;
+          if (pos.hasContentDimensions) {
+            pos.jumpTo(_clampD(
+                _scrollDragPixels! + dy, 0, pos.maxScrollExtent));
+          }
+        }
+        setState(() {
+          _matrix = _compose(
+              _clampScrollT(Offset(t0.dx + delta.dx, 0), s, vp), s);
+        });
+      } else {
+        setState(() {
+          _matrix = _compose(
+              _clampT(Offset(t0.dx + delta.dx, t0.dy + delta.dy), s, vp,
+                  content: _isTextMode ? _textContentSize : null),
+              s);
+        });
+      }
     }
   }
+
+  /// 竖看缩放态的横向平移夹取：内容宽 = 视口宽 × 比例（列表项宽度），
+  /// 可左移到右缘贴齐；未溢出时锁 0。
+  Offset _clampScrollT(Offset t, double s, Size vp) =>
+      Offset(_clampD(t.dx, math.min(0, vp.width - vp.width * s), 0), 0);
 
   void _endPointer(PointerEvent e) {
     _pointers.remove(e.pointer);
@@ -301,6 +359,8 @@ class _SourceViewerState extends State<SourceViewer>
     // 全部抬起
     _panStartMatrix = null;
     _panStartPos = null;
+    _scrollDragStart = null;
+    _scrollDragPixels = null;
     _pinchStartMatrix = null;
     if (_pageDragStartOffset != null) {
       _pageDragStartOffset = null;
@@ -308,7 +368,7 @@ class _SourceViewerState extends State<SourceViewer>
       _settlePage();
     }
     // 缩放掉回 1：页模式 snap 回 identity；文本模式保留滚动位（ty 即滚动），
-    // 只按 s=1 重新 clamp。
+    // 只按 s=1 重新 clamp；竖看缩放不走矩阵动画，直接归 identity。
     if (_matrix.getMaxScaleOnAxis() <= _minScale + 0.001) {
       if (_isTextMode) {
         final vp = _viewport;
@@ -319,6 +379,10 @@ class _SourceViewerState extends State<SourceViewer>
                     content: _textContentSize),
                 1);
           });
+        }
+      } else if (_isScrollMode) {
+        if (_matrix != Matrix4.identity()) {
+          setState(() => _matrix = Matrix4.identity());
         }
       } else if (_matrix != Matrix4.identity()) {
         _animateMatrix(Matrix4.identity());
@@ -333,26 +397,44 @@ class _SourceViewerState extends State<SourceViewer>
     if (d == 0) return;
     final vp = _viewport;
     if (vp == Size.zero) return;
+    final ctrl = HardwareKeyboard.instance.isControlPressed;
+    if (ctrl) {
+      // Ctrl+滚轮缩放（2026-11-30 改锚**光标位置**——局部放大：旧版固定
+      // 视口中心；localPosition 即滚轮时的光标点）。
+      // **必须抢占滚轮信号**（2026-11-30 用户报"竖排 Ctrl+滚轮放大时
+      // 还在上下翻图"）：Listener 的 onPointerSignal 不消费事件，ListView
+      // 的 Scrollable 也监听同一信号 → 缩放的同时照常滚动。经
+      // PointerSignalResolver 登记后胜出，输家（Scrollable）不再收到。
+      GestureBinding.instance.pointerSignalResolver.register(event, (e) {
+        // 翻页动画竞态（2026-11-30 用户实测"Ctrl+滚轮概率失效"）：普通
+        // 滚轮翻页的 250ms 动画进行中 Ctrl+滚轮缩放 → 缩放先生效、动画
+        // 随后 onPageChanged 把矩阵复位回 100% → 缩放看起来失效。打断
+        // 方式：jump 对齐最近页——onPageChanged 同步触发复位，之后本回
+        // 调的缩放基于复位后的矩阵，最终态=缩放 ✔。
+        if (!_isScrollMode && !_isTextMode && _controller.hasClients) {
+          final page = _controller.page?.round();
+          if (page != null && (_controller.page! - page).abs() > 0.01) {
+            _controller.jumpTo(page.toDouble());
+          }
+        }
+        final s = _matrix.getMaxScaleOnAxis();
+        final next =
+            _clampD(s + (d > 0 ? -0.1 : 0.1), _minScale, _maxScale);
+        _matrixAnim.stop();
+        setState(() {
+          _matrix = _isScrollMode
+              ? _zoomedScrollMatrix(_matrix, next, event.localPosition, vp)
+              : _zoomedMatrix(_matrix, next, event.localPosition, vp,
+                  content: _isTextMode ? _textContentSize : null);
+        });
+      });
+      return;
+    }
     _matrixAnim.stop();
-    if (HardwareKeyboard.instance.isControlPressed) {
-      // Ctrl+滚轮缩放（锚点视口中心，任务规格）
-      final s = _matrix.getMaxScaleOnAxis();
-      final next = _clampD(s + (d > 0 ? -0.1 : 0.1), _minScale, _maxScale);
-      final content = _isTextMode ? _textContentSize : null;
-      setState(() {
-        _matrix = _zoomedMatrix(
-            _matrix, next, Offset(vp.width / 2, vp.height / 2), vp,
-            content: content);
-      });
-    } else if (_isTextMode || _zoomed) {
-      // 文本模式 / 页模式缩放态：滚轮垂直平移（缩放态翻页锁定）
-      final content = _isTextMode ? _textContentSize : null;
-      setState(() {
-        _matrix = _pannedMatrix(_matrix, Offset(0, -d), vp, content: content);
-      });
-    } else if (_isScrollMode) {
-      // 竖看：滚轮交给内层 ListView 原生滚动；此处只处理**到底循环**——
-      // 已在最大滚动位仍向下滚 → 累积超过阈值回第一页。
+    if (_isScrollMode) {
+      // 竖看（含缩放态）：滚轮交给内层 ListView 纵向滚动（放大后往下
+      // 看的正道）；此处只处理**到底循环**——已在最大滚动位仍向下滚
+      // → 累积超过阈值回第一页。
       if (_scroll.hasClients &&
           _scroll.position.pixels >=
               _scroll.position.maxScrollExtent - 2 &&
@@ -366,24 +448,127 @@ class _SourceViewerState extends State<SourceViewer>
       } else {
         _loopAccum = 0;
       }
+    } else if (_isTextMode || _zoomed) {
+      // 文本模式 / 页模式缩放态：滚轮垂直平移（缩放态翻页锁定）
+      final content = _isTextMode ? _textContentSize : null;
+      setState(() {
+        _matrix = _pannedMatrix(_matrix, Offset(0, -d), vp, content: content);
+      });
     } else {
       _go(d > 0 ? 1 : -1); // 下/右滚 = 下一页（循环）
     }
   }
 
+  /// 竖看列表项内的 Ctrl+滚轮缩放抢占（2026-11-30 定论修复）。
+  ///
+  /// Flutter 命中路径是**内→外**（hitTest 先递归子级、再 add 自身），
+  /// 滚轮信号仲裁"先登记者赢"——ListView 的 Scrollable 监听层比外层
+  /// Listener 深、**先登记**，只要列表在滚动方向有空间就抢走 Ctrl+滚轮
+  /// 照常滚动（2026-11-30 用户实测：列表中部 Ctrl+滚轮只滚动不缩放）。
+  /// 此前用 _CtrlYieldPhysics（shouldAcceptUserOffset 在 Ctrl 时返回
+  /// false）让内层不登记——滚轮是修好了，但该方法同时被
+  /// applyNewDimensions→setCanDrag 引用：Ctrl+滚轮缩放当帧（Ctrl 仍
+  /// 按住）layout 会 setCanDrag(false) **把拖动识别器永久清空**（松开
+  /// Ctrl 后不再有内容尺寸变化来恢复），放大后手指拖动从此不滚。
+  ///
+  /// 现在把抢占 Listener 放进**每个列表项**——比 Scrollable 的监听层
+  /// 更深，Ctrl+滚轮先登记先赢；physics 不再撒谎，拖动识别器恒在。
+  /// （列表下方空白处命中不到 item 时由外层 _onPointerSignal 的 Ctrl
+  /// 分支兜底，两处缩放逻辑一致。）
+  void _onItemPointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent) return;
+    if (!HardwareKeyboard.instance.isControlPressed) return;
+    final root = context.findRenderObject();
+    if (root is! RenderBox) return;
+    final vp = root.size;
+    if (vp == Size.zero) return;
+    final delta = event.scrollDelta;
+    final d = delta.dy != 0 ? delta.dy : delta.dx;
+    if (d == 0) return;
+    GestureBinding.instance.pointerSignalResolver.register(event, (e) {
+      final s = _matrix.getMaxScaleOnAxis();
+      final next = _clampD(s + (d > 0 ? -0.1 : 0.1), _minScale, _maxScale);
+      _matrixAnim.stop();
+      setState(() {
+        _matrix = _zoomedScrollMatrix(
+            _matrix, next, root.globalToLocal(event.position), vp);
+      });
+    });
+  }
+
+  /// 竖看缩放（2026-11-30 用户报"竖排 Ctrl+滚轮只有数字变化"）：竖看
+  /// 内容是 ListView 画的、不走矩阵 Transform——矩阵此前只改了底栏
+  /// 百分比。竖看的缩放态只存两样：比例 s 与**横向**平移 tx（纵向由
+  /// ListView 滚动管，ty 恒 0）。以光标 x 为横向锚：光标下的内容点
+  /// 放大后仍在光标处；tx 夹到溢出范围（未溢出锁 0）。
+  Matrix4 _zoomedScrollMatrix(
+      Matrix4 from, double scale, Offset anchor, Size vp) {
+    final s0 = from.getMaxScaleOnAxis();
+    final t0 = _translation(from);
+    // 光标下的内容点（未缩放坐标系，单位 = 视口宽的比例）。
+    final cx = (anchor.dx - t0.dx) / s0;
+    final tx = anchor.dx - cx * scale;
+    return _compose(_clampScrollT(Offset(tx, 0), scale, vp), scale);
+  }
+
+  /// 双击位置（onDoubleTapDown 记录）：缩放锚点——**点击哪里放大哪里**
+  /// （2026-11-30 用户需求"局部放大"：旧版固定视口中心，想看的局部
+  /// 放大后反而不在视野）。
+  Offset? _doubleTapPos;
+
+  void _onDoubleTapDown(TapDownDetails d) => _doubleTapPos = d.localPosition;
+
   void _onDoubleTap() {
     final vp = _viewport;
-    if (vp == Size.zero || _isScrollMode) return; // 竖看不做矩阵缩放
+    if (vp == Size.zero) return;
     _matrixAnim.stop();
+    final anchor = _doubleTapPos ?? Offset(vp.width / 2, vp.height / 2);
     if (_zoomed) {
-      _animateMatrix(Matrix4.identity());
+      // 竖看缩放态的矩阵 ty 恒 0、tx 可非 0：直接归 identity（无补间
+      // ——竖看缩放不走矩阵动画，列表项宽度随比例即时变化）。
+      if (_isScrollMode) {
+        setState(() => _matrix = Matrix4.identity());
+      } else {
+        _animateMatrix(Matrix4.identity());
+      }
+    } else if (_isScrollMode) {
+      setState(() {
+        _matrix = _zoomedScrollMatrix(_matrix, _doubleTapScale, anchor, vp);
+      });
     } else {
-      // 2.5x 居中：内容点 c（此时 t=0,s=1）放大后仍居中
-      final s = _doubleTapScale;
-      final c = Offset(vp.width / 2, vp.height / 2);
-      _animateMatrix(_compose(Offset(-c.dx * (s - 1), -c.dy * (s - 1)), s));
+      // 2.5x 锚在双击位置（_zoomedMatrix：锚点处内容点保持在原屏幕位）。
+      _animateMatrix(_zoomedMatrix(_matrix, _doubleTapScale, anchor, vp));
     }
   }
+
+  /// 当前缩放比例（百分比，取整）——缩放指示用。
+  int get _zoomPercent =>
+      (_matrix.getMaxScaleOnAxis() * 100).round();
+
+  /// 一键复位到 100%（2026-11-30 用户需求）：页模式 snap 回 identity
+  ///（翻页复位同款补间）；文本模式保留滚动位、只把比例归 1。
+  void _resetZoom() {
+    _matrixAnim.stop();
+    if (_isTextMode) {
+      final vp = _viewport;
+      if (vp == Size.zero) return;
+      setState(() {
+        _matrix = _compose(
+            _clampT(_translation(_matrix), 1, vp, content: _textContentSize),
+            1);
+      });
+    } else if (_isScrollMode) {
+      // 竖看缩放不走矩阵动画：直接归 identity（列表项宽度回视口宽）。
+      setState(() => _matrix = Matrix4.identity());
+    } else {
+      _animateMatrix(Matrix4.identity());
+    }
+  }
+
+  /// 沉浸态切换（2026-11-30 用户需求"单击全屏"= **应用内全屏**：隐藏
+  /// 顶部标题栏、谱面撑满——不是窗口最大化，首轮理解错已改）。页面层
+  /// 持有沉浸态（AppBar 归它管），查看器只上报点击。
+  void _onSingleTap() => widget.onToggleImmersive?.call();
 
   // ---- 翻页（横看 · 无限循环）----
 
@@ -430,6 +615,11 @@ class _SourceViewerState extends State<SourceViewer>
   /// 宽高比估算）。
   void _toggleMode() {
     setState(() {
+      // 横看矩阵的 ty 是纵向平移，对竖看无意义（纵向归 ListView 滚动）
+      // ——切换模式时复位缩放，避免带着错误的平移进入另一模式。
+      _matrixTween = null;
+      _matrixAnim.reset();
+      _matrix = Matrix4.identity();
       if (_mode == _ViewMode.paged) {
         _mode = _ViewMode.scroll;
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -469,7 +659,19 @@ class _SourceViewerState extends State<SourceViewer>
     return Stack(children: [
       Positioned.fill(
         child: _isScrollMode
-            ? NotificationListener<ScrollNotification>(
+            ? GestureDetector(
+                // 竖看单击切换沉浸态（页模式在 item 的 GestureDetector，
+                // 竖看无逐页手势树——外包一层；tap 与 ListView 滚动由竞技
+                // 场区分：无位移的点击才触发）。
+                behavior: HitTestBehavior.opaque,
+                // 竖看的手势树没有逐页 GestureDetector（页模式在 item 里）
+                //——单击切沉浸态、双击缩放/复位都在这层接（2026-11-30
+                // 用户实测：竖看放大后双击没反应——此前只接了 onTap，
+                // 双击手势没注册）。
+                onDoubleTapDown: _onDoubleTapDown,
+                onDoubleTap: _onDoubleTap,
+                onTap: _onSingleTap,
+                child: NotificationListener<ScrollNotification>(
                 onNotification: (n) {
                   // 竖看到底后继续向下滚（ListBody 边界内 overscroll 通知）
                   // → 累积回顶（滚轮与触控拖动统一走此通道）。
@@ -492,17 +694,64 @@ class _SourceViewerState extends State<SourceViewer>
                   onPointerUp: _endPointer,
                   onPointerCancel: _endPointer,
                   onPointerSignal: _onPointerSignal,
-                  child: ListView.builder(
-                    controller: _scroll,
-                    itemCount: _pageCount,
-                    itemBuilder: (ctx, i) => Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: Image.file(widget.pagePngs[i],
-                          fit: BoxFit.fitWidth),
-                    ),
-                  ),
+                  // 竖看缩放（2026-11-30 用户报"竖排 Ctrl+滚轮只有数字
+                  // 变化"）：竖看内容是 ListView 画的，不走矩阵 Transform
+                  // ——矩阵只改了底栏百分比。这里不用矩阵包 ListView
+                  //（Transform 不改布局尺寸，滚动区与视觉错位、命中也
+                  // 偏）：改为**列表项宽度 = 视口宽 × 比例**，图片按宽
+                  // 适配后自然变高，纵向继续走 ListView 原生滚动（惯性
+                  // 免费）；横向溢出用平移位移看。缩放比例/平移仍存
+                  // _matrix（与横看同源：指示、复位、双击、捏合共用）。
+                  // 视口宽取自 LayoutBuilder 约束（context.size 在 build
+                  // 期间不可读——"Cannot get size during build"）。
+                  // 结构要点（2026-11-30 探针实证，三轮试错）：
+                  // ① 列表项要宽于视口 → 须用 OverflowBox **只放开宽度**
+                  //    约束（Align 的松约束最大值仍是父宽，SizedBox 被夹
+                  //    回视口宽）；**高度约束必须保持视口高**——连高度
+                  //    一起放开会把 ListView 撑成无限高、无可滚动距离。
+                  // ② 列表高度有限时图片仍须等解码完成才有确定高度
+                  //    （fitWidth 无限约束解不出，需真实解码回调重布局）。
+                  // ③ ListView 本身保持视口尺寸（纵向滚动区不变）。
+                  child: LayoutBuilder(builder: (ctx, box) {
+                    final vw = box.maxWidth;
+                    return ClipRect(
+                      child: Transform.translate(
+                        offset: Offset(_matrix.getTranslation().x, 0),
+                        child: OverflowBox(
+                          alignment: Alignment.topLeft,
+                          minWidth: 0,
+                          maxWidth: double.infinity,
+                          minHeight: box.minHeight,
+                          maxHeight: box.maxHeight,
+                          child: SizedBox(
+                            width: vw * _zoom,
+                            child: ListView.builder(
+                              controller: _scroll,
+                              padding: EdgeInsets.zero,
+                              itemCount: _pageCount,
+                              // Ctrl+滚轮缩放的抢占 Listener（_onItemPointerSignal
+                              // 注释：命中路径内→外、先登记先赢——列表项比
+                              // Scrollable 的监听层深，Ctrl 时先登记抢走缩放；
+                              // 不用 physics 让路——那会经 setCanDrag 清空拖
+                              // 动识别器，放大后手指拖动不滚）。
+                              itemBuilder: (ctx, i) => Listener(
+                                behavior: HitTestBehavior.opaque,
+                                onPointerSignal: _onItemPointerSignal,
+                                child: Padding(
+                                  padding: const EdgeInsets.only(bottom: 6),
+                                  child: Image.file(widget.pagePngs[i],
+                                      fit: BoxFit.fitWidth),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }),
                 ),
-              )
+              ),
+            )
             : Listener(
                 behavior: HitTestBehavior.opaque,
                 onPointerDown: _onPointerDown,
@@ -541,7 +790,9 @@ class _SourceViewerState extends State<SourceViewer>
                         _pageCount;
                     return GestureDetector(
                       behavior: HitTestBehavior.opaque,
+                      onDoubleTapDown: _onDoubleTapDown,
                       onDoubleTap: _onDoubleTap,
+                      onTap: _onSingleTap, // 单击切换沉浸态（隐藏标题栏）
                       child: Transform(
                         key: SourceViewer.transformKey,
                         transform: _matrix,
@@ -554,69 +805,36 @@ class _SourceViewerState extends State<SourceViewer>
                 ),
               ),
       ),
-      if (multi) ...[
+      if (multi && !_isScrollMode) ...[
         // 左右翻页按钮（横看；循环翻页下恒可用——末页右滑回第一页）。
-        if (!_isScrollMode) ...[
-          Positioned(
-            left: 8,
-            top: 0,
-            bottom: 28,
-            child: Center(
-              child: _PageButton(
-                  enabled: true,
-                  icon: Icons.chevron_left,
-                  onTap: () => _go(-1)),
-            ),
-          ),
-          Positioned(
-            right: 8,
-            top: 0,
-            bottom: 28,
-            child: Center(
-              child: _PageButton(
-                  enabled: true,
-                  icon: Icons.chevron_right,
-                  onTap: () => _go(1)),
-            ),
-          ),
-        ],
-        // 页码 + 横看/竖看切换（随时变更，保留当前页）。
+        // 右侧按钮避开右下角底栏（bottom 留出栏高）。
         Positioned(
-          left: 0,
-          right: 0,
-          bottom: 6,
+          left: 8,
+          top: 0,
+          bottom: _barReserve,
           child: Center(
-            child: Container(
-              padding:
-                  const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-              decoration: BoxDecoration(
-                color: p.panel,
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Text('${_index + 1} / $_pageCount',
-                    style: TextStyle(
-                        fontSize: 12,
-                        color: p.muted,
-                        fontFeatures: const [FontFeature.tabularFigures()])),
-                const SizedBox(width: 10),
-                InkWell(
-                  onTap: _toggleMode,
-                  child: Padding(
-                    padding: const EdgeInsets.all(2),
-                    child: Icon(
-                        _isScrollMode
-                            ? Icons.swap_horiz
-                            : Icons.view_agenda_outlined,
-                        size: 16,
-                        color: p.ink),
-                  ),
-                ),
-              ]),
-            ),
+            child: _PageButton(
+                enabled: true,
+                icon: Icons.chevron_left,
+                onTap: () => _go(-1)),
+          ),
+        ),
+        Positioned(
+          right: 8,
+          top: 0,
+          bottom: _barReserve,
+          child: Center(
+            child: _PageButton(
+                enabled: true,
+                icon: Icons.chevron_right,
+                onTap: () => _go(1)),
           ),
         ),
       ],
+      // 右下角底栏（2026-11-30 用户需求：统一放右下角并放大——原底部
+      // 居中的 12px 小胶囊太小）。三种视图共用：多页显示页码 + 模式
+      // 切换；单页图/文本模式只有缩放指示。
+      _bottomBar(p),
       // 循环回绕轻提醒（横看末页翻回第一页 / 竖看滚到底回顶）：左上角
       // 小胶囊，1s 自动消失——替代竖看旧 SnackBar（横贯底栏观感过大）。
       Positioned(
@@ -645,6 +863,100 @@ class _SourceViewerState extends State<SourceViewer>
     ]);
   }
 
+  /// 右下角底栏距底边距 / 右边距 / 翻页按钮预留高度。
+  static const double _barBottom = 12;
+  static const double _barRight = 12;
+  static const double _barReserve = 56;
+
+  /// 右下角底栏（2026-11-30 用户需求：页码 UI 统一放右下角、放大——原
+  /// 底部居中的 12px 小胶囊太小）。内容按场景拼：
+  /// - 多页：`[缩放 ⟲] 页码 / 总页 | 横竖切换`
+  /// - 单页图 / 文本模式：仅缩放指示（放大时才出现）
+  /// 放大后的"183% ⟲"点整块回 100%（一键复位）。
+  Widget _bottomBar(GuitarBarPalette p) {
+    final multi = _pageCount > 1;
+    final zoom = _zoomed
+        ? GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _resetZoom,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Text('$_zoomPercent%',
+                    style: TextStyle(
+                        fontSize: _barFont,
+                        color: p.ink,
+                        fontFeatures: const [FontFeature.tabularFigures()])),
+                const SizedBox(width: 4),
+                Icon(Icons.restore, size: _barIcon, color: p.ink),
+              ]),
+            ),
+          )
+        : null;
+    final children = <Widget>[
+      if (zoom != null) ...[zoom, if (multi) const _BarDivider()],
+      if (multi) ...[
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+          child: Text('${_index + 1} / $_pageCount',
+              style: TextStyle(
+                  fontSize: _barFont,
+                  color: p.ink,
+                  fontFeatures: const [FontFeature.tabularFigures()])),
+        ),
+        const _BarDivider(),
+        InkWell(
+          onTap: _toggleMode,
+          borderRadius: BorderRadius.circular(6),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+            child: Icon(
+                _isScrollMode ? Icons.swap_horiz : Icons.view_agenda_outlined,
+                size: _barIcon,
+                color: p.ink),
+          ),
+        ),
+      ],
+    ];
+    return Positioned(
+      right: _barRight,
+      bottom: _barBottom,
+      // 底栏是 Stack 上层，命中即止（下层查看器的滚轮收不到）——滚轮
+      // 事件在这里转发给查看器同一处理（2026-11-30 用户实测"Ctrl+滚轮
+      // 概率失效"候选之一：滚轮恰在底栏区域）。localPosition 换成查看
+      // 器根坐标口径（transform = 全局→根局部，transformed 事件的
+      // localPosition 即 transform×position）——底栏局部坐标对锚点
+      // 计算无意义。resolver 的 _isSameEvent 按 original 链比较，
+      // transformed 事件与原始事件匹配、转发 register 安全。
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerSignal: (event) {
+          final root = context.findRenderObject();
+          if (root is! RenderBox || event is! PointerScrollEvent) return;
+          final toRoot = root.getTransformTo(null);
+          _onPointerSignal(event.transformed(
+              toRoot.clone()..invert()) as PointerSignalEvent);
+        },
+        child: AnimatedSize(
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          alignment: Alignment.bottomRight,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            decoration: BoxDecoration(
+              color: p.panel,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(mainAxisSize: MainAxisSize.min, children: children),
+          ),
+        ),
+      ),
+    );
+  }
+
+  static const double _barFont = 15;
+  static const double _barIcon = 20;
+
   /// gpx 源文件文本视图：单页等宽文本，滚轮/拖动平移、捏合/双击/Ctrl+滚轮缩放。
   Widget _buildTextMode(GuitarBarPalette p) {
     return Stack(children: [
@@ -658,7 +970,9 @@ class _SourceViewerState extends State<SourceViewer>
           onPointerSignal: _onPointerSignal,
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
+            onDoubleTapDown: _onDoubleTapDown,
             onDoubleTap: _onDoubleTap,
+            onTap: _onSingleTap, // 单击切换沉浸态（隐藏标题栏）
             child: Transform(
               key: SourceViewer.transformKey,
               transform: _matrix,
@@ -683,6 +997,8 @@ class _SourceViewerState extends State<SourceViewer>
           ),
         ),
       ),
+      // 右下角底栏（文本模式：仅缩放指示）。
+      _bottomBar(p),
       // 底部复制按钮（源文件查看的唯一动作）。
       Positioned(
         left: 0,
@@ -723,6 +1039,21 @@ class _PageButton extends StatelessWidget {
           child: Icon(icon, size: 22, color: p.ink),
         ),
       ),
+    );
+  }
+}
+
+/// 底栏内的竖分隔线（缩放 | 页码 | 模式切换）。
+class _BarDivider extends StatelessWidget {
+  const _BarDivider();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 1,
+      height: 16,
+      margin: const EdgeInsets.symmetric(horizontal: 4),
+      color: context.palette.rule,
     );
   }
 }
