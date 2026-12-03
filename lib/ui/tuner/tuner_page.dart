@@ -13,7 +13,10 @@ import '../../core/music/tuning.dart';
 // drift 生成的数据类 TuningPreset 与 core/music/tuning.dart 重名，hide 之。
 import '../../data/database.dart' hide TuningPreset;
 import '../../state/theme_settings.dart';
+import '../../state/tuning_jump.dart';
 import '../../state/tuning_state.dart';
+import '../scores/score_detail_page.dart';
+import '../scores/scores_page.dart';
 import '../../ui/theme.dart';
 import 'guitar_headstock.dart';
 import 'preset_editor.dart';
@@ -265,19 +268,25 @@ class _TunerPageState extends State<TunerPage> {
           context.watch<ThemeSettingsState>().debugDiagnostics;
       final devBarHeight = 48.0 + (diagnostics ? 40.0 : 0.0);
       const devBarBottom = 12.0;
+      // 调弦直达（2026-12-01）：有会话时设备栏上方多一行「保存调弦 /
+      // 返回曲谱」。保存钮仅当暂存还在时显示——保存流程走完后消失
+      //（用户定稿）；返回钮随会话存在。
+      final jump = context.watch<TuningJump>();
+      final jumpBarHeight = jump.active ? 48.0 : 0.0;
+      final devAreaHeight = devBarHeight + jumpBarHeight;
       // 网格区（表盘）高度 = **吃掉全部剩余视口**（2026-11-12 用户诉求：
       // 「吉他下方至设备栏中间空白很多」→ 放大音准方块区、吉他下移填
       // 充空白——旧 0.14 系数 + 200 封顶在 pad 竖屏留 ~109px 底部空白）。
       // 剩余 = 视口 − 设备栏占位 − 滚动 padding(28: 顶24 底4) − 固定行区
       // (228) − 琴头。窗口矮时 clamp 下限 120 → 整页滚动（保底不溢出）。
       final gaugeHeight =
-          (viewport.maxHeight - (devBarBottom + devBarHeight + 12) - 28 - 228 - headHeight)
+          (viewport.maxHeight - (devBarBottom + devAreaHeight + 12) - 28 - 228 - headHeight)
               .clamp(120.0, 480.0);
       return SizedBox(
         height: viewport.maxHeight,
         child: Stack(children: [
           Positioned.fill(
-            bottom: devBarBottom + devBarHeight + 12,
+            bottom: devBarBottom + devAreaHeight + 12,
             child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(24, 24, 24, 4),
               child: Column(children: [
@@ -301,7 +310,12 @@ class _TunerPageState extends State<TunerPage> {
                       fontFeatures: const [FontFeature.tabularFigures()]))),
           IconButton(
               // 右上 = 一键新建自定义（编辑器）；左上入口 = 选/管预设。
-              onPressed: () => showPresetEditor(context, state),
+              onPressed: () async {
+                final created = await showPresetEditor(context, state);
+                if (created != null && mounted) {
+                  await _afterCreate(this.context, state, created);
+                }
+              },
               tooltip: '新建自定义调弦',
               icon: Icon(Icons.add_circle_outline,
                   color: context.palette.ink)),
@@ -391,6 +405,14 @@ class _TunerPageState extends State<TunerPage> {
       ]),
             ),
           ),
+          // 调弦直达按钮行（2026-12-01）：钉在设备栏正上方，仅会话活跃时。
+          if (jump.active)
+            Positioned(
+              left: 24,
+              right: 24,
+              bottom: devBarBottom + devBarHeight + 8,
+              child: _jumpBar(context, state, jump),
+            ),
           // 设备栏钉底层（2026-11-05 重构）：贴可视底部，诊断行跟随。
           Positioned(
             left: 24,
@@ -653,29 +675,117 @@ class _TunerPageState extends State<TunerPage> {
     ));
   }
 
-  /// 删除前确认；删除后预设面板保持打开（PresetSheet 监听 state 自动刷新）。
-  void _confirmDelete(
-      BuildContext context, TuningState state, TuningPreset t) {
-    showDialog(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-              title: const Text('删除预设'),
-              content: Text('确定删除「${t.name}」？此操作不可撤销。'),
-              actions: [
-                TextButton(
-                    onPressed: () => Navigator.pop(dialogContext),
-                    child: const Text('取消')),
-                FilledButton(
-                    onPressed: () {
-                      state.deleteCustom(t);
-                      Navigator.pop(dialogContext); // 只关确认框
-                    },
-                    child: const Text('删除')),
-              ],
-            ));
+  /// 调弦直达按钮行：右对齐「返回曲谱」，其左「保存调弦」。
+  /// 保存钮仅当暂存还在（保存流程走完后消失——用户定稿）。
+  Widget _jumpBar(BuildContext context, TuningState state, TuningJump jump) {
+    final p = context.palette;
+    final hasStaging = state.staging != null;
+    return Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+      if (hasStaging)
+        OutlinedButton.icon(
+          onPressed: () => _saveStaging(context, state),
+          icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+          label: const Text('保存调弦'),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: p.ink,
+            side: BorderSide(color: p.controlBorder),
+            minimumSize: const Size(0, 40),
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10)),
+          ),
+        ),
+      if (hasStaging) const SizedBox(width: 10),
+      FilledButton.icon(
+        onPressed: () => _returnToScore(context, state, jump),
+        icon: const Icon(Icons.queue_music_outlined, size: 18),
+        label: const Text('返回曲谱'),
+        style: FilledButton.styleFrom(
+          backgroundColor: p.primary,
+          foregroundColor: p.ground,
+          minimumSize: const Size(0, 40),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        ),
+      ),
+    ]);
+  }
+
+  /// 「保存调弦」：编辑器（名称预填曲名、音高锁定）→ 确定后暂存改名转正。
+  /// 取消/关闭编辑器 = 没保存，暂存保持原样（仍可再点保存或返回）。
+  ///
+  /// 编辑器确认时若撞上已有同音高调弦 → **智能复用**（不新建、切到已有
+  /// 的、暂存清掉）：此时返回条目 id ≠ 暂存 id，弹提示告知用户发生了
+  /// 什么——这是全流程唯一"看起来保存成功、实际没新建"的静默分支
+  /// （复核建议：提示加在调用方层，文案避开"保存"字样——本次没有新
+  /// 条目入库）。
+  Future<void> _saveStaging(BuildContext context, TuningState state) async {
+    final s = state.staging;
+    if (s == null) return;
+    final title = s.name.substring(
+        0, s.name.length - TuningState.stagingSuffix.length);
+    final saved = await showPresetEditor(context, state,
+        editing: s, lockNotes: true, initialName: title);
+    if (saved == null || saved.id == s.id) return; // 正常转正或取消
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('已有同音高的调弦，已为你切换：「${saved.name}」'),
+        behavior: SnackBarBehavior.floating));
+  }
+
+  /// 「返回曲谱」：清会话 + 删未保存的暂存，重新打开该曲谱详情页。
+  /// 详情页重建时按当前调弦刷新左上角（watch TuningState）。
+  /// 清理**先于**导航完成：详情页加载会读调弦状态，不让两者赛跑。
+  ///
+  /// 路由栈还原为 [主界面, 曲谱库, 详情页]（与用户原来进入的路径一致）
+  /// ——只 push 详情页的话，用户在曲谱里按返回会直接回主界面、跳过曲谱库。
+  Future<void> _returnToScore(
+      BuildContext context, TuningState state, TuningJump jump) async {
+    final id = jump.scoreId;
+    if (id == null) return;
+    jump.end();
+    await state.clearStaging();
+    if (!context.mounted) return;
+    final nav = Navigator.of(context, rootNavigator: true);
+    nav.push(MaterialPageRoute(builder: (_) => const ScoresPage()));
+    // 连续两次 push 需隔一帧（Navigator 不允许在同一帧内对未就绪的路由
+    // 再 push）；曲谱库的入场动画被详情页立即盖住，视觉上直达曲谱。
+    await WidgetsBinding.instance.endOfFrame;
+    if (!context.mounted) return;
+    nav.push(MaterialPageRoute(builder: (_) => ScoreDetailPage(scoreId: id)));
+  }
+
+  /// 预设面板「新建」后的联动（用户定稿）：用户新建的调弦与暂存**音高
+  /// 一致** = 用户自行保存了它 → 删暂存、当前切到用户新建的、底部提示。
+  /// 保存钮随暂存消失而消失（_jumpBar 按 staging 判定）。
+  Future<void> _afterCreate(
+      BuildContext context, TuningState state, TuningPreset created) async {
+    final s = state.staging;
+    if (s == null) return;
+    final a = [for (final n in s.strings) n.name];
+    final b = [for (final n in created.strings) n.name];
+    if (a.length != b.length || !_listEq(a, b)) return;
+    // 先切换再删暂存：反过来 clearStaging 会把 current 打回 Standard 一帧
+    //（闪一下）再 select。先 select 后，删暂存时 current 已不是它、不动。
+    await state.select(created);
+    await state.clearStaging();
+    if (!context.mounted) return;
+    // 文案（2026-12-01 用户定稿）：说清"它取代了暂存、就是保存的调弦"
+    // ——旧文案"已保存为你新建的"没说清这层。保存钮随暂存清掉而消失，
+    // 用户不需要再点保存。
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(
+            '与你暂存的调弦相同，已用「${created.name}」作为保存的调弦'),
+        behavior: SnackBarBehavior.floating));
+  }
+
+  static bool _listEq(List<String> a, List<String> b) {
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   /// 预设选择浮层：尺寸随窗口取（宽 320~420、高 420~640），超出内部滚动。
+  /// 删除确认走公共 confirmDeletePreset（三处入口统一）。
   void _showPresetSheet(BuildContext context, TuningState state) {
     final mq = MediaQuery.of(context);
     showDialog(
@@ -694,9 +804,31 @@ class _TunerPageState extends State<TunerPage> {
               state.select(t);
               Navigator.pop(dialogContext);
             },
-            onCreate: () => showPresetEditor(dialogContext, state),
-            onDuplicate: (t) => showPresetEditor(dialogContext, state, base: t),
-            onDelete: (t) => _confirmDelete(dialogContext, state, t),
+            // 新建成功后做"自建同调弦 = 用户自行保存"联动（_afterCreate）。
+            onCreate: () async {
+              final created = await showPresetEditor(dialogContext, state);
+              if (created != null && mounted) {
+                await _afterCreate(this.context, state, created);
+              }
+            },
+            onDuplicate: (t) async {
+              final created =
+                  await showPresetEditor(dialogContext, state, base: t);
+              if (created != null && mounted) {
+                await _afterCreate(this.context, state, created);
+              }
+            },
+            // 编辑后同样联动（复核补充）：把已有预设改成与暂存同音高，
+            // 语义上也是"用户保存了这个调弦"。被编辑的若就是暂存本身
+            // （转正），_afterCreate 里 staging 已为 null、直接返回，不误删。
+            onEdit: (t) async {
+              final saved =
+                  await showPresetEditor(dialogContext, state, editing: t);
+              if (saved != null && mounted) {
+                await _afterCreate(this.context, state, saved);
+              }
+            },
+            onDelete: (t) => confirmDeletePreset(dialogContext, state, t),
           ),
         ),
       ),

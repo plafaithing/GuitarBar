@@ -11,7 +11,7 @@ import '../../state/practice_timer.dart';
 import '../../state/theme_settings.dart';
 import '../../ui/theme.dart';
 
-/// 个人中心：练琴打卡（计时/统计/热力图/补卡）+ 外观与调试设置 + 数据导出/导入。
+/// 个人中心：练琴打卡（计时/统计/热力图/补卡）+ 外观/调试/播放设置 + 数据导出/导入。
 class ProfilePage extends StatefulWidget {
   const ProfilePage({super.key});
 
@@ -107,6 +107,37 @@ class _ProfilePageState extends State<ProfilePage> {
                   Switch(
                     value: theme.debugDiagnostics,
                     onChanged: (_) => theme.toggleDebugDiagnostics(),
+                  ),
+                ]),
+                const Divider(),
+                const SizedBox(height: 4),
+                // 循环间预备拍（2026-12-02 用户需求，用户选定放设置页）：
+                // AB 循环回到 A 点前是否再打一小节打点。开 = 每次回到 A
+                // 前都打；关 = 每次开始播放后只在第一次回到 A 时打，之后
+                // 直接续播（渐进提速换档时同样不再打）。曲谱页起播时读取
+                // 同一设置。
+                Row(children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                          Text('循环间预备拍',
+                              style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w500,
+                                  color: p.ink)),
+                          const SizedBox(height: 2),
+                          Text(
+                              theme.countInOnLoops
+                                  ? '每次回到 A 点前打一小节'
+                                  : '只在第一次回到 A 点前打一小节',
+                              style:
+                                  TextStyle(fontSize: 12, color: p.muted)),
+                        ]),
+                  ),
+                  Switch(
+                    value: theme.countInOnLoops,
+                    onChanged: theme.setCountInOnLoops,
                   ),
                 ]),
               ],

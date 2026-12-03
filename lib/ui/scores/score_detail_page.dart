@@ -13,24 +13,36 @@ import '../../audio/score_player.dart';
 import '../../audio/score_renderer.dart';
 import '../../audio/sound_engine.dart';
 import '../../core/music/builtin_tunings.dart';
+import '../../core/music/tuning.dart';
+import '../../state/tuning_jump.dart';
+import '../../state/tuning_state.dart';
 import '../../core/score/score_ir.dart';
 import '../../core/score/score_repository.dart';
-import '../../data/database.dart';
+import '../../data/database.dart' hide TuningPreset;
 import '../gbar_background.dart';
 import '../theme.dart';
 import 'note_edit_sheet.dart';
 import 'play_bar.dart';
+import 'play_start.dart';
 import 'source_viewer.dart';
 import 'tab_view.dart';
 
 /// 曲谱详情（13.4 通道二选一）：GTP = 谱面全屏；图片/PDF = 纯查看器，
 /// 历史 IR 数据仍可显示谱面。识谱 UI 已随 AI 通道放弃移除。
 class ScoreDetailPage extends StatefulWidget {
-  const ScoreDetailPage({super.key, required this.scoreId, this.repoFactory});
+  const ScoreDetailPage(
+      {super.key,
+      required this.scoreId,
+      this.repoFactory,
+      this.players});
   final int scoreId;
 
   // widget 测试注入用；null = 走默认 path_provider 路径。
   final ScoreRepository Function()? repoFactory;
+
+  /// 播放器对（采样 / 合成音色），widget 测试注入用；null = 页面自建。
+  /// 两个播放器必须由同一个声音引擎驱动。
+  final ({SampleScorePlayer sample, ScorePlayer ks})? players;
 
   @override
   State<ScoreDetailPage> createState() => _ScoreDetailPageState();
@@ -52,9 +64,12 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
   void initState() {
     super.initState();
     // 构造不触引擎（loadPcm/play 才会），initState 初始化安全。
-    _player = ScorePlayer(SoundEngine.I, onEnded: _onPlayEnded);
+    // 播放器对可由 widget 测试注入；生产环境不注入，页面自建。
+    final injected = widget.players;
+    _player = injected?.ks ??
+        ScorePlayer(SoundEngine.I, onEnded: _onPlayEnded);
     _sampleBank = SteelSampleBank(SoundEngine.I);
-    _samplePlayer =
+    _samplePlayer = injected?.sample ??
         SampleScorePlayer(SoundEngine.I, _sampleBank, onEnded: _onPlayEnded);
     // 播放头拍位直连（2026-11-24 跟随针重构）：positionSeconds 变化
     // → 线性拍 → _playheadBeat（painter repaint 直连，不走 build）。
@@ -65,6 +80,49 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
     // 渐进提速自动档回调（两播放器同接；KS 路径不触发渐进）。
     _samplePlayer.onAutoRate = _showAutoRate;
     _player.onAutoRate = _showAutoRate;
+    _loadPlayMetronome();
+  }
+
+  // —— 播放打点（2026-12-01 跟练）——
+  // 开关持久化（settings，默认开——用户定稿"声音默认开"）；运行时作用于
+  // 采样播放器（KS 降级路径无打点）。下次 play 时 _buildTicks 按开关铺轨
+  //（播放中切换：调度处 metronomeOn=false 快进跳响/true 恢复，即开即生效）。
+  bool _playMetronome = true;
+
+  Future<void> _loadPlayMetronome() async {
+    try {
+      final db = context.read<AppDatabase>();
+      final row = await (db.select(db.settings)
+            ..where((t) => t.key.equals('playMetronome')))
+          .getSingleOrNull();
+      final on = row?.value != '0'; // 缺省 = 开
+      // 循环间预备拍（2026-12-02）：设置页的开关（ThemeSettingsState 写入
+      // 同一 key）；曲谱页起播时读取——关 = 每次开始播放后只在第一次
+      // 回到 A 点时打一小节，之后回 A 直接续播。
+      final countIn = await (db.select(db.settings)
+            ..where((t) => t.key.equals('countInOnLoops')))
+          .getSingleOrNull();
+      if (!mounted) return;
+      setState(() {
+        _playMetronome = on;
+        _samplePlayer.metronomeOn = on;
+        _samplePlayer.countInOnLoops = countIn?.value != '0';
+      });
+    } catch (_) {
+      // settings 读取失败维持默认开
+    }
+  }
+
+  void _togglePlayMetronome() {
+    final next = !_playMetronome;
+    setState(() => _playMetronome = next);
+    unawaited(context
+        .read<AppDatabase>()
+        .into(context.read<AppDatabase>().settings)
+        .insertOnConflictUpdate(
+            SettingsCompanion.insert(key: 'playMetronome', value: next ? '1' : '0')));
+    // 播放中切换即时生效（关态起播后打开需重建时间轴+音源——复核中5）。
+    unawaited(_samplePlayer.setMetronomeOn(next));
   }
 
   /// 播放头拍位（ValueNotifier）：TabView 的播放头 painter repaint 直连。
@@ -72,11 +130,6 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
 
   /// 应用内沉浸态（2026-11-30）：pdf/图片查看器单击 → 隐藏顶部标题栏。
   bool _immersive = false;
-
-  /// 插针位置（2026-11-25）：停止态点击曲谱的记忆——点播放跨播放器
-  /// 传递（插针落在当时 active 的 KS，播放走采样优先，pendingSeek 不
-  /// 跨播放器，实测"点播放从头"根因）。
-  double? _insertedSeek;
 
   /// 秒 → 展开拍 → 线性谱面拍（与旧 builder 同款换算，移出 build）。
   // 播放头显示延迟（2026-11-25 用户实测"指针比播放快"）：轴对齐插桩
@@ -118,6 +171,18 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
           ? _samplePlayer
           : _player;
 
+  /// "播放状态"（渐进提速、当前速度）所属的播放器：正在播放或暂停中的
+  /// 那个；都没有（停止态）= 采样播放器——下次起播走它。
+  ///
+  /// 不能用 [_activePlayer]：停止态它是合成音色播放器，把渐进状态写在
+  /// 它上面，起播后采样播放器上的渐进仍是关的（2026-12-03 用户实测
+  /// "未播放时打开渐进，点播放后渐进被关闭了"）。
+  ScorePlayback get _statePlayer {
+    if (_samplePlayer.playing || _samplePlayer.paused) return _samplePlayer;
+    if (_player.playing || _player.paused) return _player;
+    return _samplePlayer;
+  }
+
   /// 秒 ↔ 拍换算用的播放器（时间轴播放器，2026-11-27）：必须与**将来
   /// 实际发声**的轴同源。播放/暂停中 = 活动播放器（它在响）；停止态 =
   /// 采样播放器（采样优先策略下下次播放走采样，其轴含延长记号顺延，
@@ -129,6 +194,34 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
     if (active.playing || active.paused) return active;
     return _samplePlayer.timelineReady ? _samplePlayer : active;
   }
+
+  // —— AB 循环两点（2026-12-03 起由页面统一保存）——
+  // 此前两点分别存在两个播放器上：停止态的"活动播放器"是合成音色播放
+  // 器，点记在它上面；而实际起播走采样播放器，上面没有这两点——按钮亮
+  // 了但循环不成立（2026-12-02 用户实测）。现在页面是唯一数据源，改动
+  // 后同步给两个播放器，起播走哪条路径都生效。
+  double? _loopA;
+  double? _loopB;
+  /// 自上次起播/恢复以来，AB 两点是否被设置或修改过——暂停中的修改要
+  /// 让下一次"点播放"从 A 点重新开始循环（见 _togglePlay）。
+  bool _loopDirty = false;
+
+  /// 把页面保存的 AB 两点同步到两个播放器。
+  void _syncLoopToPlayers() {
+    for (final p in [_samplePlayer, _player]) {
+      p.loopA = _loopA;
+      p.loopB = _loopB;
+    }
+  }
+
+  /// 停止态的插针位置（秒）：没有插针返回 null。
+  ///
+  /// 插针只记在**将要起播的采样播放器**的"待起播记忆"里：起播时消费、
+  /// 停止时清除、起播失败时清除，不会残留。合成音色播放器是采样失败
+  /// 时的兜底，页面会把起播点在它起播后明确传给它，不需要提前记
+  /// （12-03 复核探针实锤：提前写进去的记忆无人清除，停止后再点播放
+  /// 会从上一次的位置开始）。
+  double? get _needleSeconds => _samplePlayer.pendingSeek;
 
   /// 曲终自动停止：tick 已同步清理播放态，这里只刷新按钮/进度。
   void _onPlayEnded() {
@@ -263,24 +356,21 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
       // 音符精确秒（与 _playFromNote 同款换算：展开结构取首次遍次）。
       // 秒值经 _axisPlayer（时间轴播放器）——与将来的发声轴同源。
       final axis = _axisPlayer;
-      final active = _activePlayer;
       final start = axis.startSecondsForBeat(m, n.beat);
       // 无展开结构 fallback：per-measure 四分拍累计（2026-11-19 X/8
       // 拍号口径统一——分子计拍此前 6/8 秒位 2x）。
       final secs =
           start ??
           (_linearMeasureBeat(ir, m) + n.beat) * 60.0 / ir.tempo;
+      // 写页面统一保存的 AB 两点（与 A/B 按钮同一份数据源）。
       if (action == 'a') {
-        active.loopA = secs;
+        _loopA = secs;
       } else {
-        active.loopB = secs;
+        _loopB = secs;
       }
-      // 误序容错（与 _setLoop 同款）。
-      final a = active.loopA, b = active.loopB;
-      if (a != null && b != null && b < a) {
-        active.loopA = b;
-        active.loopB = a;
-      }
+      _normalizeLoop();
+      _syncLoopToPlayers();
+      _loopDirty = true;
       setState(() {});
       return;
     }
@@ -333,12 +423,18 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
     }
   }
 
-  /// 信息条调弦文案：IR 调弦与 20 组内置预设比对（音名集合），命中显示
-  /// 预设名（如"标准调弦 Standard"），未命中显示音名（走查反馈：识别
-  /// 出的调弦若在预设库中应标注）。
-  String _tuningLabel(ScoreIr ir) {
+  /// 信息条调弦文案：IR 调弦与预设比对（音名集合）——内置 20 组 +
+  /// **用户自定义预设**（TuningState.custom，2026-12-01 用户实测 bug：
+  /// 自定义调弦导入曲谱不匹配——此前只查内置）。命中显示预设名（如
+  /// "调弦 Standard"），未命中显示音名；自定义与内置同调弦时内置优先。
+  String _tuningLabel(ScoreIr ir, List<TuningPreset> customPresets) {
     final names = [for (final s in ir.tuning) s.toUpperCase()];
-    for (final preset in builtinTunings) {
+    // IR tuning 与 TuningPreset.strings 同为低音弦 → 高音弦序（IR string
+    // 1 = 最细高音弦，列表尾），逐一音名比对（大写归一）。
+    // 暂存调弦（"-暂存"）不参与：它是调音器页的临时调弦，曲谱左上角
+    // 只认真实预设（否则调弦直达后回到曲谱会显示"曲名-暂存"）。
+    for (final preset in [...builtinTunings, ...customPresets]) {
+      if (preset.name.endsWith(TuningState.stagingSuffix)) continue;
       final presetNames = [
         for (final n in preset.strings) n.name.toUpperCase()
       ];
@@ -356,6 +452,35 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
     return '调弦 ${ir.tuning.join(' - ')}';
   }
 
+  /// 正在发起跳转（防重入：applyScoreTuning 是异步库操作，快速双击会
+  /// 并发跑两轮、产生两条同名暂存——复核发现）。
+  bool _jumping = false;
+
+  /// 调弦直达（2026-12-01）：点左上角调弦 → 当前调弦设为曲谱调弦 → 回
+  /// 主界面并切到调音器页签。未匹配预设时建 "曲名-暂存"，调音器页据此
+  /// 显示「保存调弦」「返回曲谱」。
+  Future<void> _jumpToTuner() async {
+    final ir = _ir;
+    if (ir == null || ir.tuning.isEmpty || _jumping) return;
+    _jumping = true;
+    try {
+      await context.read<TuningState>().applyScoreTuning(ir.title, ir.tuning);
+    } catch (_) {
+      _jumping = false; // 库操作失败：页面还在，允许重试
+      rethrow;
+    }
+    if (!mounted) return;
+    // 成功路径页面即将 pop，_jumping 无需复位。
+    context.read<TuningJump>().begin(widget.scoreId);
+    // 回主界面；RootPage 监听到会话即切调音器页签。路由栈是
+    // [主界面, 曲谱库, 详情页]（曲谱库在工具箱页签里 push 进来）——必须
+    // **popUntil 回到第一层**：只 pop 一层会停在曲谱库，它还盖在主界面
+    // 上，切了页签也看不见（2026-12-01 用户实测"只是返回到曲谱库"）。
+    // 详情页做根路由时（canPop=false）不动。
+    final nav = Navigator.of(context);
+    if (nav.canPop()) nav.popUntil((route) => route.isFirst);
+  }
+
   /// 播放/暂停切换（走查反馈 ①）：未播放 → 采样优先起播（预载失败降级
   /// 离线 KS 渲染）；在播 → 暂停（采样路径切声部冻结时间轴，PCM 路径
   /// soloud 冻结在暂停点）；暂停中 → 从暂停点继续。
@@ -365,7 +490,13 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
     if (ir == null || _rendering) return;
     final active = _activePlayer;
     if (active.paused) {
-      active.resume();
+      // 暂停期间设置（或修改）了 AB 两点：点播放 = 重新开始这段循环——
+      // 打一小节预备拍、从 A 点起（2026-12-03 用户确认）。没有改动 AB 的
+      // 普通恢复，仍从暂停位置直接继续、不打预备拍。
+      final a = _loopA, b = _loopB;
+      final restart = _loopDirty && a != null && b != null && b > a;
+      _loopDirty = false;
+      active.resume(fromLoopStart: restart);
       if (mounted) setState(() {});
       return;
     }
@@ -374,6 +505,9 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
       if (mounted) setState(() {});
       return;
     }
+    // 从停止态起播：起播点已按"AB 优先"规则取过，之前的 AB 改动到此
+    // 消费完毕（之后的普通暂停恢复不应再被当成"刚设置过 AB"）。
+    _loopDirty = false;
     setState(() => _rendering = true);
     // 同步渲染会阻塞主 isolate（0.3-1s）：先让 busy 帧（spinner）上屏
     // 再渲染，否则 spinner 与播放态同帧出现、忙碌反馈形同虚设。
@@ -382,15 +516,15 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
       // 采样优先：制谱基准 真录钢弦逐音调度；返回 false（预载失败/无可发
       // 音符）降级离线 KS 渲染——"还没有可演奏的音符"提示也由该路径出。
       // startAt 先记入播放器的 pendingSeek（播放器内部 start 时生效）。
-      // 插针跨播放器（2026-11-25）：停止态点击的 _insertedSeek 落在
-      // 当时 active 的播放器——实际起播走采样优先，位置显式带到两个
-      // 播放器（KS 的 pendingSeek 不跨切换）。
-      final insert = startAt ?? _insertedSeek;
-      _insertedSeek = null;
-      if (insert != null) {
-        // KS 兜底路径的位置记忆（采样成功时 startAt 随 play 原子传入）。
-        await _player.seekToSecond(insert);
-      }
+      // 起播点（2026-12-03 用户需求：AB 段播放优先级最高）：
+      // ① 进度条拖到的位置（用户明确指定）→ ② 已设好 A、B 两点：从 A 点
+      // 开始，插针在哪里都不影响 → ③ 插针位置（没有插针则曲谱开头）。
+      // 此前只看插针，停止态设好的 AB 不参与起播。
+      // 插针位置统一取播放器的待起播记忆（见 _needleSeconds），与设 AB
+      // 打点取位用同一份。
+      final insert = startAt ??
+          playStartSeconds(
+              loopA: _loopA, loopB: _loopB, needle: _needleSeconds);
       if (!await _samplePlayer.play(ir, startAt: insert)) {
         // 渲染在主 isolate 直接做（0.3-1s）：忙碌态由 _rendering 承担；
         // M5 变速重渲染时再 Isolate.run（Task 15 备案）。
@@ -411,13 +545,9 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
           return;
         }
         await _player.load(rendered);
-        if (insert != null) {
-          // KS 路径：start 后立即 seek 到插针/传入位置。
-          await _player.start();
-          await _player.seekToSecond(insert);
-        } else {
-          await _player.start();
-        }
+        // KS 路径：start 后立即定位到起播点（AB 优先，否则插针/曲首）。
+        await _player.start();
+        await _player.seekToSecond(insert);
       }
       if (mounted) setState(() {});
     } catch (e) {
@@ -449,10 +579,14 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
     // 2026-11-27"停止态插针显示错位/起播偏早"根因）。
     final start = _axisPlayer.startSecondsForBeat(m, n.beat);
     // 插针语义（2026-11-25 用户需求）：播放中点击 = 跳转；暂停/停止
-    // = **只插针不播**——位置记忆（未播放 seek 存 _pendingSeek、暂停
-    // seek 更新续播点）+ 指针插在该处，点播放即从此起。
-    await active.seekToSecond(start ?? seconds);
-    _insertedSeek = start ?? seconds;
+    // = **只插针不播**——位置记在播放器的待起播记忆里 + 指针插在该处，
+    // 点播放即从此起（起播点与设 AB 打点的取位都读它）。
+    // 停止态的插针记在**将要起播的采样播放器**上（此时"活动播放器"是
+    // 合成音色那个，记在它上面会与实际起播的播放器对不上）；播放中/
+    // 暂停中记在正在响的那个上。
+    final target =
+        (active.playing || active.paused) ? active : _samplePlayer;
+    await target.seekToSecond(start ?? seconds);
     _setPlayheadFromSeconds(start ?? seconds);
     if (mounted) setState(() {});
   }
@@ -502,25 +636,53 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
     if (mounted) setState(() {});
   }
 
-  /// AB 打点：A=当前位记起点，B=当前位记终点；再点同钮清除。
+  /// AB 打点：A=记起点，B=记终点；再点同钮清除。
   /// B < A 时交换（误序容错）。两钮均设 = 循环中。
+  /// 取位（2026-12-03）：播放中/暂停中取当前播放位置；停止态没有实时
+  /// 位置，取插针位置（没有插针则曲谱开头）——此前停止态恒取到 0。
   void _onLoopA() => _setLoop(isA: true);
 
   void _onLoopB() => _setLoop(isA: false);
 
-  void _setLoop({required bool isA}) {
+  /// 当前打点应取的位置（秒）。
+  double _loopMarkPosition() {
     final active = _activePlayer;
-    if (isA) {
-      active.loopA = active.loopA == null ? active.positionSeconds.value : null;
-    } else {
-      active.loopB = active.loopB == null ? active.positionSeconds.value : null;
+    final live = active.playing || active.paused;
+    return loopMarkSeconds(
+        playing: live,
+        position: active.positionSeconds.value,
+        needle: _needleSeconds);
+  }
+
+  void _setLoop({required bool isA}) {
+    final mark = _loopMarkPosition();
+    final nextA = isA ? (_loopA == null ? mark : null) : _loopA;
+    final nextB = isA ? _loopB : (_loopB == null ? mark : null);
+    // 两点相同成不了循环（如停止态没有插针时连点 A、B，都是曲首）：
+    // 不接受这次点按——否则两个按钮都亮着却不循环。
+    if (nextA != null && nextB != null && nextA == nextB) return;
+    _loopA = nextA;
+    _loopB = nextB;
+    _normalizeLoop();
+    _syncLoopToPlayers();
+    // 循环被清除（两点不再成段）时渐进提速一并关闭：渐进依赖 AB 循环；
+    // 留着它开着，倍速下拉会一直被锁住（12-03 用户实测"关闭 AB 段后
+    // 没法调整倍速"）。速度保持在关闭时的数值。
+    if (!(_loopA != null && _loopB != null)) {
+      _samplePlayer.progressiveOn = false;
+      _player.progressiveOn = false;
     }
-    final a = active.loopA, b = active.loopB;
-    if (a != null && b != null && b < a) {
-      active.loopA = b;
-      active.loopB = a;
-    }
+    _loopDirty = true;
     setState(() {});
+  }
+
+  /// 误序容错：B < A 时交换。
+  void _normalizeLoop() {
+    final a = _loopA, b = _loopB;
+    if (a != null && b != null && b < a) {
+      _loopA = b;
+      _loopB = a;
+    }
   }
 
   /// 停止按钮：归零回开头（暂停只是冻结位置，停止才是归零）。
@@ -680,17 +842,32 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
                       Padding(
                         // 左缩进 16 与谱面 TabLayout.leftPad 对齐。
                         padding: const EdgeInsets.only(left: 16, bottom: 8),
-                        child: Text(
-                            '${_tuningLabel(_ir!)}'
-                            ' · ${_ir!.tempo.round()} BPM',
-                            // Capo 标注已在谱面第 1 小节上方（capo:N，
-                            // 制谱基准 同位置）——信息条不再重复（2026-11-08）。
-                            style: TextStyle(
-                                fontSize: 12,
-                                color: p.muted,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures()
-                                ])),
+                        // 调弦直达（2026-12-01）：左上角调弦可点 → 跳到调音器
+                        // 照着调弦。当前调弦 = 曲谱调弦（未匹配预设则建
+                        // "曲名-暂存"）。热区：整条文字 + 右侧小箭头。
+                        child: InkWell(
+                          onTap: _jumpToTuner,
+                          borderRadius: BorderRadius.circular(6),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(0, 4, 6, 4),
+                            child: Row(mainAxisSize: MainAxisSize.min, children: [
+                              Text(
+                                  '${_tuningLabel(_ir!, context.watch<TuningState>().custom)}'
+                                  ' · ${_ir!.tempo.round()} BPM',
+                                  // Capo 标注已在谱面第 1 小节上方（capo:N，
+                                  // 制谱基准 同位置）——信息条不再重复（2026-11-08）。
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      color: p.muted,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures()
+                                      ])),
+                              const SizedBox(width: 2),
+                              Icon(Icons.chevron_right,
+                                  size: 14, color: p.muted),
+                            ]),
+                          ),
+                        ),
                       ),
                       Expanded(
                         child: Builder(builder: (ctx) {
@@ -700,8 +877,10 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
                           // 展开拍位（含反复跳回）→ 线性谱面拍位换算移到
                           // _syncPlayheadBeat（listener，不走 build）；AB
                           // 标记同样经 playBeatAt（延长记号顺延）。
+                          // AB 标记读页面统一保存的两点（与按钮/起播同一
+                          // 份数据源），同样经 playBeatAt（延长记号顺延）。
                           final p = _axisPlayer;
-                          final (loopA, loopB) = (p.loopA, p.loopB);
+                          final (loopA, loopB) = (_loopA, _loopB);
                           return TabView(
                             ir: _ir!,
                             positionListenable: _playheadBeat,
@@ -775,25 +954,50 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
                 onToggle: () => _togglePlay(),
                 onStop: _stopPlay,
                 onSeek: _onSeek,
-                rate: _activePlayer.rate,
+                rate: _statePlayer.rate,
                 onRateChanged: _onRateChanged,
-                loopA: _activePlayer.loopA,
-                loopB: _activePlayer.loopB,
+                loopA: _loopA,
+                loopB: _loopB,
                 onLoopA: _onLoopA,
                 onLoopB: _onLoopB,
-                progressiveOn: _activePlayer.progressiveOn,
+                progressiveOn: _statePlayer.progressiveOn,
                 onToggleProgressive: () {
-                  final opening = !_activePlayer.progressiveOn;
-                  setState(() => _activePlayer.progressiveOn = opening);
+                  // 渐进状态属于正在播放 / 将要播放的播放器。停止态两个
+                  // 播放器都设——起播走采样，采样失败时走合成音色，两条
+                  // 路径都要生效。
+                  final target = _statePlayer;
+                  final opening = !target.progressiveOn;
+                  setState(() {
+                    target.progressiveOn = opening;
+                    if (!target.playing && !target.paused) {
+                      _player.progressiveOn = opening;
+                      _player.rate = target.rate;
+                    }
+                  });
                   if (opening && mounted) {
-                    // 开启反馈：原速开启时播放器自动降 0.75 起步。
+                    // 开启反馈：原速开启时播放器自动降 0.75 起步；正在
+                    // 播放时还会回到 A 点、按新速度打一小节预备拍。
+                    final fromA = target.playing && !target.paused;
                     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                         content: Text(
-                            '渐进提速已开：当前 ${_activePlayer.rate.toStringAsFixed(2)}x，'
+                            '渐进提速已开：当前 ${target.rate.toStringAsFixed(2)}x，'
+                            '${fromA ? '从 A 点重新开始，' : ''}'
                             '每 3 遍 +5% 到原速自动停'),
                         duration: const Duration(seconds: 2)));
                   }
                 },
+                // 播放打点（2026-12-01 跟练）：开关是"下次播放的偏好"，
+                // **恒显示**（12-02 用户实测：未播放时开关消失不合理——
+                // 用户应自行选择播放时开不开打点）；状态持久化到 settings
+                //（默认开）。灯排仅采样路径有能力（KS 降级不显示）。
+                metronomeOn: _playMetronome,
+                onToggleMetronome: _togglePlayMetronome,
+                tickBeat: _activePlayer is SampleScorePlayer
+                    ? (_activePlayer as SampleScorePlayer).tickBeat
+                    : null,
+                tickPerBar: _activePlayer is SampleScorePlayer
+                    ? (_activePlayer as SampleScorePlayer).tickPerBar
+                    : null,
               ),
             ),
     );

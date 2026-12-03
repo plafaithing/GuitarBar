@@ -36,4 +36,45 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 10));
   });
+
+  testWidgets('循环间预备拍开关：默认开；点按后关闭并落库', (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    await tester.pumpWidget(MultiProvider(providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+    ], child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: const Scaffold(body: ProfilePage()))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('循环间预备拍'), findsOneWidget);
+    expect(find.text('每次回到 A 点前打一小节'), findsOneWidget,
+        reason: '缺省 = 开（与 12-01 定稿的循环间预备拍一致）');
+    // 设置面板里"调试模式"也有一枚 Switch——按所在行定位本项的开关。
+    final row = find
+        .ancestor(of: find.text('循环间预备拍'), matching: find.byType(Row))
+        .first;
+    final switchFinder = find.descendant(of: row, matching: find.byType(Switch));
+    expect(tester.widget<Switch>(switchFinder).value, isTrue);
+    // 该行在练习面板下方，默认 600 高的测试窗口里落在屏幕外——先滚进
+    // 可视区再点（否则 tap 落空）。
+    await tester.ensureVisible(switchFinder);
+    await tester.pump();
+    await tester.tap(switchFinder);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(theme.countInOnLoops, isFalse);
+    expect(find.text('只在第一次回到 A 点前打一小节'), findsOneWidget);
+    final saved = await (db.select(db.settings)
+          ..where((t) => t.key.equals('countInOnLoops')))
+        .getSingleOrNull();
+    expect(saved?.value, '0', reason: '设置需落库，下次打开仍生效');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 10));
+  });
 }

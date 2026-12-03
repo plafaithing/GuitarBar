@@ -5,17 +5,28 @@ import '../../core/music/tuning.dart';
 import '../../state/tuning_state.dart';
 import '../theme.dart';
 
-/// 打开「新建 / 复制」自定义调弦编辑器。
+/// 打开「新建 / 复制 / 编辑」自定义调弦编辑器。
 ///
-/// 新建或复制成功后写入 [TuningState.custom] 并关闭浮层；名称为空就地报错，
-/// 不静默吞掉（旧版用 SnackBar，浮层一关就看不见了）。
-Future<void> showPresetEditor(
+/// - [base] 非空且 [editing] 为 false：复制该预设为新的自定义预设。
+/// - [editing] 非空：**编辑已有**的自定义调弦（2026-12-01 补齐）——保存
+///   是更新原条目，不新建。
+/// - [lockNotes] 为 true：六根弦音高**锁定不可改**（调弦直达的「保存
+///   调弦」：音高来自曲谱，只让用户改名）。
+///
+/// 名称为空就地报错，不静默吞掉（旧版用 SnackBar，浮层一关就看不见了）。
+///
+/// 返回保存后的调弦（新建 = 新条目；编辑 = 更新后的条目）；取消/关闭
+/// 返回 null。调用方据此做联动（如调弦直达的"自建同调弦"判定）。
+Future<TuningPreset?> showPresetEditor(
   BuildContext context,
   TuningState state, {
   TuningPreset? base,
+  TuningPreset? editing,
+  bool lockNotes = false,
+  String initialName = '',
 }) async {
   final mq = MediaQuery.of(context);
-  await showDialog<void>(
+  return showDialog<TuningPreset>(
     context: context,
     barrierColor: Colors.black.withValues(alpha: 0.42),
     builder: (_) => Dialog(
@@ -25,20 +36,65 @@ Future<void> showPresetEditor(
       child: SizedBox(
         // 只限宽：高度由内容决定（6 行弦 + 页头页脚，不撑满屏幕）。
         width: (mq.size.width * 0.9).clamp(320.0, 420.0),
-        child: PresetEditor(state: state, base: base),
+        child: PresetEditor(
+          state: state,
+          base: base ?? editing,
+          editing: editing,
+          lockNotes: lockNotes,
+          initialName: initialName,
+        ),
       ),
     ),
   );
 }
 
+/// 删除自定义调弦前的确认（三处预设面板入口共用——2026-12-01 统一：
+/// 此前调音器页有确认、和弦库/指板页直接删，行为不一致；删除不可撤销）。
+/// 确认后删除；取消不动。预设面板本身保持打开（它监听 state 自动刷新）。
+Future<void> confirmDeletePreset(
+    BuildContext context, TuningState state, TuningPreset t) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('删除预设'),
+      content: Text('确定删除「${t.name}」？此操作不可撤销。'),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消')),
+        FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('删除')),
+      ],
+    ),
+  );
+  if (ok == true) await state.deleteCustom(t);
+}
+
 /// 自定义调弦编辑面板：名称 + 六根弦逐弦选音高。
 class PresetEditor extends StatefulWidget {
-  const PresetEditor({super.key, required this.state, this.base});
+  const PresetEditor({
+    super.key,
+    required this.state,
+    this.base,
+    this.editing,
+    this.lockNotes = false,
+    this.initialName = '',
+  });
 
   final TuningState state;
 
-  /// 非空 = 复制该预设为新的自定义预设。
+  /// 非空 = 以该预设为底（复制，或被编辑的原条目）。
   final TuningPreset? base;
+
+  /// 非空 = 编辑这条已有调弦（保存 = 更新）。
+  final TuningPreset? editing;
+
+  /// 六根弦音高锁定不可改。
+  final bool lockNotes;
+
+  /// 名称输入框初始值（空 = 按 base/editing 推导）。
+  final String initialName;
 
   @override
   State<PresetEditor> createState() => _PresetEditorState();
@@ -54,8 +110,7 @@ class _PresetEditorState extends State<PresetEditor> {
   @override
   void initState() {
     super.initState();
-    _name = TextEditingController(
-        text: widget.base != null ? '${widget.base!.name} 副本' : '');
+    _name = TextEditingController(text: _initialName());
     _picked = List<Note>.from(widget.base?.strings ??
         [
           Note.parse('E2'),
@@ -73,15 +128,67 @@ class _PresetEditorState extends State<PresetEditor> {
     super.dispose();
   }
 
-  void _save() {
+  /// 名称初值：显式指定 > 编辑/复制对象的名 > 空。
+  String _initialName() {
+    if (widget.initialName.isNotEmpty) return widget.initialName;
+    final b = widget.base;
+    if (b == null) return '';
+    return widget.editing != null ? b.name : '${b.name} 副本';
+  }
+
+  bool get _isEditing => widget.editing != null;
+
+  /// 编辑已有调弦时保存 = 更新原条目；音高锁定时不改音高。
+  Future<void> _save() async {
     final trimmed = _name.text.trim();
     if (trimmed.isEmpty) {
       setState(() => _nameError = '给它起个名字');
       return;
     }
-    widget.state
-        .addCustom(trimmed, _picked.map((n) => n.name).toList());
-    Navigator.pop(context);
+    // "-暂存" 是调弦直达的临时调弦保留后缀（暂存识别靠它）：用户正式
+    // 预设用这个后缀会被当成暂存误删（复核发现的数据丢失路径）。
+    // 暂存转正（lockNotes）时初值已去掉后缀，正常不会触发。
+    if (trimmed.endsWith(TuningState.stagingSuffix)) {
+      setState(() => _nameError = '名字不能以「${TuningState.stagingSuffix}」结尾');
+      return;
+    }
+    final editing = widget.editing;
+    final notes = widget.lockNotes
+        ? (editing?.strings ?? _picked).map((n) => n.name).toList()
+        : _picked.map((n) => n.name).toList();
+    // 查重（2026-12-01 用户定稿：音高 + 名字都查，命中即拦）。编辑时排除
+    // 自己；暂存不参与（见 TuningState.findConflict）。
+    final conflict =
+        widget.state.findConflict(trimmed, notes, excludeId: editing?.id);
+    if (conflict != null) {
+      // 暂存转正撞上已有同音高调弦 = 这个调弦用户早就存过：不报错，
+      // 直接复用已有的（切过去、暂存清掉）——用户定稿的智能复用。
+      final sameNotes = conflict.strings.length == notes.length &&
+          List.generate(notes.length, (i) => i)
+              .every((i) => conflict.strings[i].name == notes[i]);
+      if (widget.lockNotes && sameNotes) {
+        await widget.state.select(conflict);
+        await widget.state.clearStaging();
+        if (mounted) Navigator.pop(context, conflict);
+        return;
+      }
+      // 音高相同与名字相同分别提示。
+      setState(() => _nameError = sameNotes
+          ? '已有相同音高的调弦：「${conflict.name}」'
+          : '名字已被使用：「${conflict.name}」是另一个调弦');
+      return;
+    }
+    final TuningPreset saved;
+    if (editing != null) {
+      await widget.state.updateCustom(editing,
+          name: trimmed, notes: widget.lockNotes ? null : notes);
+      // updateCustom 后 custom 里 id 相同的那条即更新后的对象。
+      saved = widget.state.custom.firstWhere((c) => c.id == editing.id);
+    } else {
+      saved = await widget.state
+          .addCustom(trimmed, _picked.map((n) => n.name).toList());
+    }
+    if (mounted) Navigator.pop(context, saved);
   }
 
   @override
@@ -114,7 +221,13 @@ class _PresetEditorState extends State<PresetEditor> {
                   },
                   decoration: InputDecoration(
                     isDense: true,
-                    hintText: widget.base != null ? '给副本起个名字' : '例如：我常用的 Open C',
+                    hintText: widget.lockNotes
+                        ? '例如：${widget.base?.name.replaceAll(TuningState.stagingSuffix, '') ?? '我的调弦'}'
+                        : widget.editing != null
+                            ? '给它换个名字'
+                            : widget.base != null
+                                ? '给副本起个名字'
+                                : '例如：我常用的 Open C',
                     errorText: _nameError,
                     filled: true,
                     fillColor: p.ground,
@@ -133,7 +246,7 @@ class _PresetEditorState extends State<PresetEditor> {
                 Row(children: [
                   _label(context, '六根弦音高'),
                   const SizedBox(width: 8),
-                  Text('从低音到高音',
+                  Text(widget.lockNotes ? '音高由曲谱决定，不可修改' : '从低音到高音',
                       style: TextStyle(fontSize: 11, color: p.muted)),
                 ]),
                 const SizedBox(height: 8),
@@ -159,13 +272,23 @@ class _PresetEditorState extends State<PresetEditor> {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(widget.base != null ? '复制为新调弦' : '新建调弦',
+              Text(
+                  _isEditing
+                      ? (widget.lockNotes ? '给这个调弦起个名字' : '编辑调弦')
+                      : (widget.base != null ? '复制为新调弦' : '新建调弦'),
                   style: TextStyle(
                       fontSize: 22,
                       height: 1.1,
                       color: p.ink)),
               const SizedBox(height: 3),
-              Text('保存后出现在「自定义」组，数量不限',
+              Text(
+                  _isEditing
+                      ? (widget.lockNotes
+                          ? '音高来自曲谱，只需给它起个名字'
+                          : '改名或调整各弦音高')
+                      : (widget.base != null
+                          ? '保存后出现在「自定义」组'
+                          : '保存后出现在「自定义」组，数量不限'),
                   style: TextStyle(fontSize: 12, color: p.muted)),
             ],
           ),
@@ -188,20 +311,28 @@ class _PresetEditorState extends State<PresetEditor> {
           color: context.palette.muted));
 
   /// 单根弦一行：弦序标签 + 音高下拉。第 0 行是 6 弦（最低音）。
+  /// 音高锁定时（lockNotes）下拉换只读文本行——禁用态下拉看着仍像可操作。
   Widget _stringRow(BuildContext context, int i) {
     final p = context.palette;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Row(children: [
-        SizedBox(
-          width: 52,
-          child: Text('${6 - i} 弦',
-              style: TextStyle(
-                  fontSize: 15,
-                  color: p.ink)),
+    final Widget picker;
+    if (widget.lockNotes) {
+      picker = Container(
+        height: 40,
+        alignment: Alignment.centerLeft,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        decoration: BoxDecoration(
+          color: p.ground,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: p.controlBorder),
         ),
-        Expanded(
-          child: DropdownButtonFormField<Note>(
+        child: Text(_picked[i].name,
+            style: TextStyle(
+                fontSize: 14,
+                color: p.muted,
+                fontFeatures: const [FontFeature.tabularFigures()])),
+      );
+    } else {
+      picker = DropdownButtonFormField<Note>(
             // Flutter 3.47：value 已弃用，改用 initialValue。
             initialValue: _picked[i],
             isDense: true,
@@ -233,8 +364,19 @@ class _PresetEditorState extends State<PresetEditor> {
             onChanged: (n) => setState(() {
               if (n != null) _picked[i] = n;
             }),
-          ),
+          );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(children: [
+        SizedBox(
+          width: 52,
+          child: Text('${6 - i} 弦',
+              style: TextStyle(
+                  fontSize: 15,
+                  color: p.ink)),
         ),
+        Expanded(child: picker),
       ]),
     );
   }

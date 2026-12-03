@@ -60,7 +60,8 @@ void main() {
   test('sample 播放：6/8 小节 2.4s，m2 首事件 2.4s，无小节末空白', () async {
     final engine = FakeEngine();
     final bank = SteelSampleBank(engine, assetLoader: (_) async => ByteData(4));
-    final player = SampleScorePlayer(engine, bank);
+    final player = SampleScorePlayer(engine, bank)
+      ..metronomeOn = false; // 本测试聚焦音符调度；count-in/打点另测
     final ok = await player.play(ir68());
     expect(ok, isTrue);
     // 全曲驱动（0.5s 步进推引擎时钟 → 前瞻窗口全部调度入 log）。
@@ -160,7 +161,8 @@ void main() {
     );
     final engine = FakeEngine();
     final bank = SteelSampleBank(engine, assetLoader: (_) async => ByteData(4));
-    final player = SampleScorePlayer(engine, bank);
+    final player = SampleScorePlayer(engine, bank)
+      ..metronomeOn = false; // 本测试聚焦音符调度；count-in/打点另测
     expect(await player.play(ir), isTrue);
     for (var t = 0.0; t <= player.durationSeconds; t += 0.5) {
       engine.engineTimeValue = Duration(microseconds: (t * 1e6).round());
@@ -206,7 +208,8 @@ void main() {
     );
     final engine = FakeEngine();
     final bank = SteelSampleBank(engine, assetLoader: (_) async => ByteData(4));
-    final player = SampleScorePlayer(engine, bank);
+    final player = SampleScorePlayer(engine, bank)
+      ..metronomeOn = false; // 本测试聚焦音符调度；count-in/打点另测
     expect(await player.play(ir), isTrue);
     for (var t = 0.0; t <= player.durationSeconds; t += 0.5) {
       engine.engineTimeValue = Duration(microseconds: (t * 1e6).round());
@@ -250,7 +253,8 @@ void main() {
     );
     final engine = FakeEngine();
     final bank = SteelSampleBank(engine, assetLoader: (_) async => ByteData(4));
-    final player = SampleScorePlayer(engine, bank);
+    final player = SampleScorePlayer(engine, bank)
+      ..metronomeOn = false; // 本测试聚焦音符调度；count-in/打点另测
     expect(await player.play(ir), isTrue);
     player.setRate(0.85);
     player.loopA = 0;
@@ -258,9 +262,9 @@ void main() {
     player.progressiveOn = true;
 
     var rateTrail = <double>[];
-    // 推时钟跨 12 个潜在边界（4.8s 时长 / 2.4s AB 段 = 每 2.4s 一边界；
-    // rate 变化改变 duration 轴——用固定步数推进，每步 onTick 自判）。
-    for (var step = 0; step < 60 && player.playing; step++) {
+    // 推时钟跨 12 个潜在边界（2.4s 的 AB 段每遍按当前速率播满：
+    // 0.85/0.90/0.95 各 3 遍 ≈ 24.1s——用固定步数推进，每步 onTick 自判）。
+    for (var step = 0; step < 80 && player.playing; step++) {
       engine.engineTimeValue =
           Duration(microseconds: (step * 0.4 * 1e6).round());
       final before = player.rate;

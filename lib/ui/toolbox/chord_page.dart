@@ -89,9 +89,9 @@ class _ChordPageState extends State<ChordPage> {
             },
             onCreate: () => showPresetEditor(dialogContext, state),
             onDuplicate: (t) => showPresetEditor(dialogContext, state, base: t),
-            // 和弦库入口的删除暂无确认弹窗（直接删，可撤销性依赖重进）；
-            // 调音器入口带确认，差异待统一。
-            onDelete: (t) => state.deleteCustom(t),
+            onEdit: (t) => showPresetEditor(dialogContext, state, editing: t),
+            // 删除确认已三处统一（confirmDeletePreset，2026-12-01）。
+            onDelete: (t) => confirmDeletePreset(dialogContext, state, t),
           ),
         ),
       ),

@@ -48,4 +48,19 @@ void main() {
     await s3.load();
     expect(s3.debugDiagnostics, isFalse);
   });
+
+  test('循环间预备拍开关：默认开，往返持久化', () async {
+    final s = ThemeSettingsState(db);
+    await s.load();
+    expect(s.countInOnLoops, isTrue, reason: '缺省 = 每次回 A 前都打一小节');
+    await s.setCountInOnLoops(false);
+    expect(s.countInOnLoops, isFalse);
+    final s2 = ThemeSettingsState(db);
+    await s2.load();
+    expect(s2.countInOnLoops, isFalse);
+    await s2.setCountInOnLoops(true);
+    final s3 = ThemeSettingsState(db);
+    await s3.load();
+    expect(s3.countInOnLoops, isTrue);
+  });
 }

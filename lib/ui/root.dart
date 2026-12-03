@@ -11,6 +11,8 @@ import '../core/hard_exit.dart';
 import '../core/watchdog.dart';
 import '../data/database.dart';
 import '../state/practice_timer.dart';
+import '../state/tuning_jump.dart';
+import '../state/tuning_state.dart';
 import 'gbar_background.dart';
 import 'profile/profile_page.dart';
 import 'theme.dart';
@@ -43,15 +45,32 @@ class _RootPageState extends State<RootPage> with WindowListener {
   // 切页淡入：动效只做反馈（app 屏规则 150-200ms）。
   static const Duration _fadeDuration = Duration(milliseconds: 150);
 
+  late final TuningJump _jump;
+
   @override
   void initState() {
     super.initState();
     windowManager.addListener(this);
     _loadCollapsed();
+    // 调弦直达：曲谱详情页发起会话（它会 pop 回主界面）→ 切到调音器页签。
+    // 详情页 pop 与切页签之间隔一帧（pop 动画进行中页签先变会闪）。
+    _jump = context.read<TuningJump>();
+    _jump.addListener(_onJumpChanged);
+  }
+
+  void _onJumpChanged() {
+    if (!_jump.active || _tab == 0) return;
+    // 等详情页的 pop 动画先走起来再切页签（否则 pop 进行中底下页签已变
+    // 会闪）。用 endOfFrame 而非 addPostFrameCallback：后者只在"恰好有
+    // 帧被调度"时才执行，前者保证会等到下一帧。
+    unawaited(WidgetsBinding.instance.endOfFrame.then((_) {
+      if (mounted) setState(() => _tab = 0);
+    }));
   }
 
   @override
   void dispose() {
+    _jump.removeListener(_onJumpChanged);
     windowManager.removeListener(this);
     super.dispose();
   }
@@ -118,6 +137,19 @@ class _RootPageState extends State<RootPage> with WindowListener {
         key: 'sidebarCollapsed', value: _collapsed ? '1' : '0'));
   }
 
+  /// 页签切换的唯一入口（侧栏与底栏共用，2026-12-01 收口）。
+  ///
+  /// 离开调音器页签时结束「调弦直达」会话并清掉未保存的暂存——"只有
+  /// 真正点保存才算保存"。曲谱直达（跳到调音器）不经过这里：那是从
+  /// 别的页签**进入**调音器，不触发清理。
+  void _selectTab(int i) {
+    if (_tab == 0 && i != 0 && _jump.active) {
+      _jump.end();
+      unawaited(context.read<TuningState>().clearStaging());
+    }
+    setState(() => _tab = i);
+  }
+
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(builder: (context, c) {
@@ -177,7 +209,7 @@ class _RootPageState extends State<RootPage> with WindowListener {
                     activeIcons: _activeIcons,
                     activeIndex: _tab,
                     collapsed: _collapsed,
-                    onSelect: (i) => setState(() => _tab = i),
+                    onSelect: _selectTab,
                     onToggleCollapse: _toggleCollapsed,
                   ),
                   Expanded(child: body),
@@ -194,7 +226,7 @@ class _RootPageState extends State<RootPage> with WindowListener {
                 ),
                 child: NavigationBar(
                   selectedIndex: _tab,
-                  onDestinationSelected: (i) => setState(() => _tab = i),
+                  onDestinationSelected: _selectTab,
                   destinations: const [
                     NavigationDestination(
                       icon: Icon(Icons.music_note_outlined),

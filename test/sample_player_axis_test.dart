@@ -58,7 +58,9 @@ const _beatOf = [0.0, 1.0, 4.0, 5.0, 6.0, 7.0, 8.0];
 (SampleScorePlayer, FakeEngine) _make() {
   final engine = FakeEngine();
   final bank = SteelSampleBank(engine, assetLoader: (_) async => ByteData(4));
-  return (SampleScorePlayer(engine, bank), engine);
+  return (
+        SampleScorePlayer(engine, bank)..metronomeOn = false, // 轴契约测试，打点另测
+        engine);
 }
 
 void main() {

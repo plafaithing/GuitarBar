@@ -39,6 +39,7 @@ void main() {
               onCreate: () {},
               onDuplicate: (t) => selected.add(t),
               onDelete: (t) => selected.add(t),
+              onEdit: (t) => selected.add(t),
             ),
           ),
         ),
@@ -84,13 +85,14 @@ void main() {
     expect(selected.single.name, 'Drop D');
   });
 
-  testWidgets('内置行菜单只有「复制」，自定义行菜单只有「删除」', (tester) async {
+  testWidgets('内置行菜单只有「复制」，自定义行菜单有「编辑」「删除」', (tester) async {
     await state.addCustom('我的 Open C', ['C2', 'G2', 'C3', 'G3', 'C4', 'E4']);
     await pumpSheet(tester);
 
     // 自定义行（列表最上方）的「更多」。
     await tester.tap(find.byIcon(Icons.more_horiz).first);
     await tester.pumpAndSettle();
+    expect(find.text('编辑这个预设'), findsOneWidget);
     expect(find.text('删除这个预设'), findsOneWidget);
     expect(find.text('复制为新预设'), findsNothing);
     await tester.tapAt(const Offset(20, 20)); // 关菜单
@@ -101,6 +103,37 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('复制为新预设'), findsOneWidget);
     expect(find.text('删除这个预设'), findsNothing);
+  });
+
+  testWidgets('当前选中的自定义调弦：勾标与「更多」并存，可编辑/删除', (tester) async {
+    // 2026-12-01 用户反馈的交互缺陷：此前勾标替换了菜单 → 当前选中的
+    // 调弦永远没法编辑/删除。
+    final t = await state.addCustom('我的 Open C', ['C2', 'G2', 'C3', 'G3', 'C4', 'E4']);
+    await state.select(t);
+    await pumpSheet(tester);
+
+    // 勾标在该行，「更多」也在该行。
+    expect(find.byIcon(Icons.check_circle_rounded), findsOneWidget);
+    final row = find.ancestor(
+        of: find.text('我的 Open C'), matching: find.byType(InkWell)).first;
+    expect(
+        find.descendant(of: row, matching: find.byIcon(Icons.more_horiz)),
+        findsOneWidget,
+        reason: '当前选中项也必须保留「更多」菜单');
+
+    await tester.tap(find.descendant(
+        of: row, matching: find.byIcon(Icons.more_horiz)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('编辑这个预设'));
+    await tester.pumpAndSettle();
+    expect(selected.single.id, t.id, reason: '编辑回调拿到该预设');
+  });
+
+  testWidgets('暂存调弦在面板里带「未保存」标记', (tester) async {
+    await state.applyScoreTuning('曲名', ['E2', 'A2', 'D3', 'G3', 'B3', 'F#4']);
+    await pumpSheet(tester);
+    expect(find.text('曲名-暂存'), findsOneWidget);
+    expect(find.text('未保存'), findsOneWidget);
   });
 
   testWidgets('渲染预览图（浅/深色，供人工比对）', (tester) async {
@@ -137,6 +170,7 @@ void main() {
                       onCreate: () {},
                       onDuplicate: (_) {},
                       onDelete: (_) {},
+                      onEdit: (_) {},
                     ),
                   ),
                 ),

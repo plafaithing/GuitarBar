@@ -20,6 +20,7 @@ class PresetSheet extends StatefulWidget {
     required this.onCreate,
     required this.onDuplicate,
     required this.onDelete,
+    required this.onEdit,
   });
 
   final TuningState state;
@@ -27,6 +28,9 @@ class PresetSheet extends StatefulWidget {
   final VoidCallback onCreate;
   final ValueChanged<TuningPreset> onDuplicate;
   final ValueChanged<TuningPreset> onDelete;
+
+  /// 编辑自定义调弦（2026-12-01 补齐的能力：此前只能建/复制/删）。
+  final ValueChanged<TuningPreset> onEdit;
 
   @override
   State<PresetSheet> createState() => _PresetSheetState();
@@ -250,12 +254,31 @@ class _PresetSheetState extends State<PresetSheet> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(t.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                            fontSize: 17,
-                            color: p.ink)),
+                    Row(mainAxisSize: MainAxisSize.min, children: [
+                      Flexible(
+                        child: Text(t.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 17,
+                                color: p.ink)),
+                      ),
+                      // 暂存标记（2026-12-01 调弦直达）：名尾 "-暂存"，
+                      // 提示这是未保存的临时调弦。
+                      if (isCustom && t.name.endsWith(TuningState.stagingSuffix))
+                        Padding(
+                          padding: const EdgeInsets.only(left: 6),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 1),
+                            decoration: BoxDecoration(
+                                color: p.activePill,
+                                borderRadius: BorderRadius.circular(4)),
+                            child: Text('未保存',
+                                style: TextStyle(fontSize: 10, color: p.muted)),
+                          ),
+                        ),
+                    ]),
                     const SizedBox(height: 3),
                     Text(
                       t.strings.map((n) => n.name).join('  '),
@@ -268,11 +291,33 @@ class _PresetSheetState extends State<PresetSheet> {
                   ],
                 ),
               ),
+              // 勾标与「更多」**并存**（2026-12-01 用户反馈的交互缺陷：
+              // 此前勾标替换了菜单 → 当前选中的调弦永远没法编辑/删除）。
               if (current)
                 Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  padding: const EdgeInsets.only(left: 10, right: 2),
                   child: Icon(Icons.check_circle_rounded,
                       size: 18, color: p.positive),
+                ),
+              if (isCustom)
+                PopupMenuButton<String>(
+                  tooltip: '更多',
+                  icon: Icon(Icons.more_horiz, size: 18, color: p.muted),
+                  splashRadius: 18,
+                  padding: EdgeInsets.zero,
+                  itemBuilder: (context) => const [
+                    PopupMenuItem(
+                        value: 'edit',
+                        child: Text('编辑这个预设',
+                            style: TextStyle(fontSize: 14))),
+                    PopupMenuItem(
+                        value: 'delete',
+                        child: Text('删除这个预设',
+                            style: TextStyle(fontSize: 14))),
+                  ],
+                  onSelected: (v) => v == 'delete'
+                      ? widget.onDelete(t)
+                      : widget.onEdit(t),
                 )
               else
                 PopupMenuButton<String>(
@@ -280,20 +325,13 @@ class _PresetSheetState extends State<PresetSheet> {
                   icon: Icon(Icons.more_horiz, size: 18, color: p.muted),
                   splashRadius: 18,
                   padding: EdgeInsets.zero,
-                  itemBuilder: (context) => [
-                    if (isCustom)
-                      const PopupMenuItem(
-                          value: 'delete',
-                          child: Text('删除这个预设',
-                              style: TextStyle(fontSize: 14)))
-                    else
-                      const PopupMenuItem(
-                          value: 'copy',
-                          child: Text('复制为新预设',
-                              style: TextStyle(fontSize: 14))),
+                  itemBuilder: (context) => const [
+                    PopupMenuItem(
+                        value: 'copy',
+                        child: Text('复制为新预设',
+                            style: TextStyle(fontSize: 14))),
                   ],
-                  onSelected: (v) =>
-                      v == 'delete' ? widget.onDelete(t) : widget.onDuplicate(t),
+                  onSelected: (v) => widget.onDuplicate(t),
                 ),
             ]),
           ),

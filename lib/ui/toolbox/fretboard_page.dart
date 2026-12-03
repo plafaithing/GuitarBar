@@ -68,8 +68,9 @@ class _FretboardPageState extends State<FretboardPage> {
             },
             onCreate: () => showPresetEditor(dialogContext, state),
             onDuplicate: (t) => showPresetEditor(dialogContext, state, base: t),
-            // 指板入口的删除暂无确认弹窗（与和弦库入口一致，待统一）。
-            onDelete: (t) => state.deleteCustom(t),
+            onEdit: (t) => showPresetEditor(dialogContext, state, editing: t),
+            // 删除确认已三处统一（confirmDeletePreset，2026-12-01）。
+            onDelete: (t) => confirmDeletePreset(dialogContext, state, t),
           ),
         ),
       ),

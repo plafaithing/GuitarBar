@@ -259,6 +259,43 @@ void main() {
     await player.stop();
   });
 
+  test('KS 播放中开启渐进提速：回到 A 点（合成音色无打点，直接从 A 开始）',
+      () async {
+    final engine = FakeEngine();
+    final player = ScorePlayer(engine);
+    await player.load(_score(20));
+    await player.start();
+    player.loopA = 4;
+    player.loopB = 10;
+    engine.positionValue = const Duration(seconds: 7); // 循环段内
+    player.onTick();
+    player.progressiveOn = true;
+    expect(player.rate, 0.75);
+    expect(engine.lastSeek, const Duration(seconds: 4),
+        reason: '开启渐进 = 从 A 点重新开始循环（与采样路径同语义）');
+    await player.stop();
+  });
+
+  test('KS 暂停中设置 AB 后恢复（fromLoopStart）：回到 A 点；普通恢复不跳转',
+      () async {
+    final engine = FakeEngine();
+    final player = ScorePlayer(engine);
+    await player.load(_score(20));
+    await player.start();
+    player.pause();
+    // 普通恢复：不跳转。
+    player.resume();
+    expect(engine.lastSeek, Duration.zero, reason: '普通恢复不应定位');
+    player.pause();
+    player.loopA = 4;
+    player.loopB = 10;
+    player.resume(fromLoopStart: true);
+    expect(player.paused, isFalse);
+    expect(engine.lastSeek, const Duration(seconds: 4),
+        reason: '暂停期间设置了 AB：恢复时回到 A 点');
+    await player.stop();
+  });
+
   test('pause/resume 空操作守卫：未播放/重复调用不触引擎', () async {
     final engine = FakeEngine();
     final player = ScorePlayer(engine);

@@ -7,8 +7,10 @@ import 'package:flutter_soloud/flutter_soloud.dart';
 
 import '../core/music/note.dart';
 import '../core/score/score_ir.dart';
+import 'play_metronome.dart';
 import 'sample_bank.dart';
 import 'score_player.dart' show ScorePlayback;
+import 'synth.dart' show click;
 import 'sound_engine.dart';
 
 /// 实时采样播放（制谱基准 真录钢弦音色）：不走离线渲染，事件按绝对拍排好，
@@ -51,19 +53,22 @@ class SampleScorePlayer implements ScorePlayback {
 
   /// 未播放时的 seek 记忆：play 后从该处起播（点音起播用）。
   double? _pendingSeek;
+  @override
+  double? get pendingSeek => _pendingSeek;
 
   // —— 跟练三件套（2026-11-01 走查定案：变速 + AB 循环；多音轨指弹用不上）——
 
-  /// 速度倍率（1.0 = 原速）。事件时间轴（_pending.time）始终是**原速秒**，
-  /// 调度/位置读数按 rate 换算：engine 时刻 = t0 + time/rate，
-  /// 位置 = (now-t0)。变速即重锚时间轴（保持当前位置无缝续走）。
+  /// 速度倍率（1.0 = 原速）。事件时间轴（_pending.time）始终是**原速秒**
+  ///（= 谱面秒，下同），调度/位置读数按 rate 换算：engine 时刻 =
+  /// t0 + time/rate，位置 = (now-t0)×rate。变速即重锚时间轴（保持当前
+  /// 谱面位置无缝续走）。
   double _rate = 1.0;
   @override
   double get rate => _rate;
   @override
   set rate(double r) => setRate(r);
 
-  /// AB 循环区间（变速后秒，null = 未设）。pos ≥ b 时重锚回 a。
+  /// AB 循环区间（谱面秒，null = 未设；不随变速漂移）。pos ≥ b 时重锚回 a。
   @override
   double? loopA;
   @override
@@ -86,8 +91,44 @@ class SampleScorePlayer implements ScorePlayback {
     _progCount = 0;
     // 开启时若已是原速 → **主动降速起步**（0.75，用户实测反馈"点击后
     // 速度没有变化"——渐进语义 = 从慢练爬升，不是在原速原地计数）。
-    // 已在慢速（<1.0）则保持当前速度爬升。
-    if (v && _rate >= 1.0 - 1e-9) setRate(0.75);
+    // 已在慢速（<1.0）则保持当前速度爬升。正在播放且 AB 成段时只换
+    // 速率——重锚交给下面的 restartLoopFromA 统一做（先按当前位置重锚
+    // 会排入一批立刻被切的音）。
+    if (v && _rate >= 1.0 - 1e-9) {
+      final a = loopA, b = loopB;
+      final restarting = _playing && !_paused && a != null && b != null && b > a;
+      if (restarting) {
+        _rate = 0.75;
+      } else {
+        setRate(0.75);
+      }
+    }
+    // 开启渐进 = 从 A 点重新开始循环练习（2026-12-03 用户需求：此前只把
+    // 速度降下来、从当前位置接着播；用户期望"打点 → A 段循环提速"）。
+    if (v) restartLoopFromA();
+  }
+
+  /// 回到 A 点重新开始循环：打点开着时先按当前速度打一小节预备拍。
+  /// 正在播放且 AB 成段才做（未播放：起播时自然从 A 开始；暂停中见
+  /// resume 的 fromLoopStart）。
+  @override
+  void restartLoopFromA() {
+    if (!_playing || _paused) return;
+    _jumpToLoopStart();
+  }
+
+  /// 回到 A 点（调用方保证正在播放、未暂停、AB 成段）：打点开着且音源
+  /// 就绪时先按当前速度打一小节预备拍，否则直接从 A 点续播。
+  void _jumpToLoopStart() {
+    final a = loopA, b = loopB;
+    if (a == null || b == null || b <= a) return;
+    final fullSec = _tickPerBar * _tickMusicBeatSeconds;
+    if (metronomeOn && _ticksLoaded && fullSec > 0) {
+      _loopCountInDone = true; // 这次预备拍就是本次播放的"第一次"
+      _beginCountIn(a, fullSec);
+    } else {
+      _reanchor(a, keepPause: false);
+    }
   }
 
   @override
@@ -231,35 +272,54 @@ class SampleScorePlayer implements ScorePlayback {
     });
   }
 
-  /// 变速：播放/暂停中重锚时间轴保持当前位置；未播放直接生效。
-  /// 变速（2026-11-10 实时变速重构）：时间轴重锚 + **声部速率同步**
-  /// ——scale 传 e.speed×_rate（采样变速自然变调，制谱基准 同行为；注释中
-  /// "天然保调"的旧复核结论是错的：scale 恒 1 时采样原速播，调度时刻
-  /// 压缩只造成提前结束，速率从未变化）。KS 降级路径由上层重渲染接续。
+  /// 变速：播放/暂停中重锚时间轴保持当前**谱面位置**；未播放直接生效。
+  /// 位置轴 = 谱面秒（2026-12-02 根治，与页面层/KS 路径同口径）：rate 只
+  /// 决定谱面秒走多快——AB 点、点音起播、播放头都不随变速漂移，变速瞬间
+  /// 音乐位置连续（此前位置 = 流逝秒÷rate、重锚又按 位置×rate 取事件，
+  /// 两条公式互相矛盾：0.75x 下回 A 实际落在 A×0.75、每个重锚点后先静音
+  /// 位置×(1-rate) 秒——渐进提速"无声音、片段反复"的真根因）。
+  /// 声部速率同步——scale 传 e.speed×_rate（采样变速自然变调，制谱基准
+  /// 同行为）。KS 降级路径由上层重渲染接续。
   void setRate(double r) {
     _progCount = 0; // 手动变速接管：渐进计数清零（重新练熟起点）
-    // 先算再设：pos 是变速后秒（_positionSeconds ÷ 旧 rate）——**必须
-    // 在 _rate 赋值前算**（轴依赖旧 rate）；换挡后零点以旧轴 pos 重锚
-    // （_t0 = now - pos×新rate），听感连续（2026-11-11 轴一致化）。
-    final pos = _playing ? _positionSeconds() : (_pendingSeek ?? 0);
+    // 先算再设：位置按旧零点读，必须在 _t0 重排前算。**暂停中引擎时钟
+    // 仍在走**，_positionSeconds() 会把暂停时长算进去（续播点被推到曲
+    // 外、恢复即曲终——dsh 终测实锤）——暂停态读暂停点。
+    final pos = !_playing
+        ? (_pendingSeek ?? 0)
+        : _paused
+            ? _pausedAt
+            : _positionSeconds();
+    // 预备中变速（起播/AB 回跳的 count-in 尚未结束）：预备拍按新速从此
+    // 刻重铺，音乐仍从起播点开始——预备的作用是给**新速度**一个拍速
+    // 参照；此时位置停在起播点，按它重锚会让音乐跳过预备立即起播。
+    // 暂停中不重铺（恢复时直接从暂停点续播）。
+    final countStart = _countInUntilRaw ?? 0.0;
+    final countLen = _playing && !_paused && _inCountIn()
+        ? countStart - _countInFromRaw!
+        : 0.0;
     _rate = r.clamp(0.25, 3.0);
     // 手动调整到 ≥1.0：渐进停止增加（用户语义；渐进自身提到 1.0 也
     // 走此路径同样停）。
     if (_rate >= 1.0 - 1e-9) _progOn = false;
     if (_playing) {
-      _reanchor(pos, keepPause: _paused);
-    } else {
-      _pendingSeek = pos;
+      if (countLen > 0) {
+        _beginCountIn(countStart, countLen);
+      } else {
+        _reanchor(pos, keepPause: _paused);
+      }
     }
-    // duration 轴同步（2026-11-11）：pos 是变速后秒（连续轴），时长
-    // 以新 rate 换算——变速中/后 onTick 的曲终判定两轴一致。
-    durationSeconds = _rawDurationSeconds / _rate + 1.2;
   }
 
-  /// 时间轴重锚：当前位置 [pos]（变速后秒）不变，零点/指针重排。
+  /// 时间轴重锚：当前**谱面位置** [pos]（秒）不变，零点/指针重排——谱面
+  /// 秒 pos 的音此刻发声（at = _t0 + pos/rate = now）。
   /// [keepPause] 暂停中只重排暂停点（恢复时按新零点续走）。
-  void _reanchor(double pos, {required bool keepPause}) {
+  /// [t0OffsetSec] 零点真实秒推迟量（预备拍用，见 _beginCountIn：必须在
+  /// 内部递归 onTick 调度之前生效，否则音乐会被排进预备区间）。
+  void _reanchor(double pos,
+      {required bool keepPause, double t0OffsetSec = 0}) {
     _killVoices(); // 现场 + 预调度声部全切（重排后重调度）
+    _clearCountIn(); // 重锚 = 不在预备中（需要预备的调用方随后重铺）
     if (keepPause) {
       _pausedAt = pos;
       // 暂停态 seek 播放头即时跟随（2026-11-04 用户实测实锤：点音定位
@@ -267,26 +327,71 @@ class SampleScorePlayer implements ScorePlayback {
       // 看上去就是"跳到前一小节最后位置"；恢复播放前的 UI 全错）。
       positionSeconds.value = pos;
     } else {
-      // 轴一致（2026-11-11）：pos 变速后秒，_t0 = now - pos×rate。
+      // 谱面秒 pos 此刻发声：_t0 = now - pos/rate（再按需推迟）。
       _t0 = _sound.engineNow() -
-          Duration(microseconds: (pos * _rate * 1e6).round());
+          Duration(microseconds: (pos / _rate * 1e6).round()) +
+          Duration(microseconds: (t0OffsetSec * 1e6).round());
     }
-    final rawPos = pos * _rate; // 事件轴（原速秒）
-    while (_pointer > 0 && _pending[_pointer - 1].time >= rawPos - 1e-9) {
+    while (_pointer > 0 && _pending[_pointer - 1].time >= pos - 1e-9) {
       _pointer--;
     }
     while (_pointer < _pending.length &&
-        _pending[_pointer].time < rawPos - 1e-9) {
+        _pending[_pointer].time < pos - 1e-9) {
       _pointer++;
     }
-    if (!keepPause) {
-      positionSeconds.value = pos;
-      onTick(); // 立即调度 pos 起的音（不等 50ms tick）
-      // 重锚后读回（2026-11-11）：onTick 内部曲终判定/AB 检查都
-      // 用 _positionSeconds()，确保 notifier 与轴一致（变速后
-      // _t0 已按新 rate 重设，读回即 pos）。
-      positionSeconds.value = _positionSeconds();
+    // 打点指针同款重定位（打点与音符同轴：变速/seek 后不漏拍不重响）。
+    while (_tickPointer > 0 &&
+        _tickTimeline.isNotEmpty &&
+        _tickTimeline[_tickPointer - 1].time >= pos - 1e-9) {
+      _tickPointer--;
     }
+    while (_tickPointer < _tickTimeline.length &&
+        _tickTimeline[_tickPointer].time < pos - 1e-9) {
+      _tickPointer++;
+    }
+    if (!keepPause) {
+      onTick(); // 立即调度 pos 起的音（不等 50ms tick）
+      if (_playing) _publishPosition();
+    }
+  }
+
+  /// 进入预备（起播 count-in / AB 回跳 / 预备中变速重铺）：音乐从谱面
+  /// [startRaw] 起，之前先打一小节预备拍——零点推迟 lenRaw/rate **真实
+  /// 秒**（拍距随 rate 缩放，与音乐一致；lenRaw = 预备的谱面秒长度），
+  /// 预备拍落在 [now, now+lenRaw/rate)、全在未来；预备拍不占谱面时间轴
+  /// （A 点靠前也不会把拍挤到过去）。
+  void _beginCountIn(double startRaw, double lenRaw) {
+    _reanchor(startRaw, keepPause: false, t0OffsetSec: lenRaw / _rate);
+    _scheduleCountIn(startRaw);
+    _publishPosition();
+  }
+
+  /// 预备区间（谱面秒）：[起播点 − 预备长, 起播点)。null = 不在预备。
+  bool _inCountIn() =>
+      _countInUntilRaw != null && _rawNow() < _countInUntilRaw! - 1e-9;
+
+  void _clearCountIn() {
+    _countInFromRaw = null;
+    _countInUntilRaw = null;
+  }
+
+  /// 事件轴（谱面秒）上的当前位置——at(谱面秒) = _t0 + 谱面秒/rate 的逆。
+  /// 预备中落在起播点之前（可为负），不钳 0：调度窗口与预备判定用它。
+  double _rawNow() =>
+      (_sound.engineNow().inMicroseconds - _t0.inMicroseconds) /
+          1e6 *
+          _rate;
+
+  /// 播放头发布（UI 契约：恒 ≥ 0）：预备中停在**音乐起播点**（预备拍
+  /// 不占谱面时间轴，灯排全闪表示预备中），其余时刻 = 当前谱面秒。
+  /// 返回发布值（调用方按需封顶）。
+  double _publishPosition() {
+    final until = _countInUntilRaw;
+    final shown = until != null && _rawNow() < until - 1e-9
+        ? until
+        : _positionSeconds();
+    positionSeconds.value = shown;
+    return shown;
   }
 
   @override
@@ -324,6 +429,16 @@ class SampleScorePlayer implements ScorePlayback {
     if (startAt != null) {
       _pendingSeek = startAt;
     }
+    final ok = await _startPreloaded(ir);
+    // 起播失败（降级 KS）时清掉起播记忆：页面已把起播点显式带给 KS，
+    // 这份记忆若残留，停止后会被当成"插针"（12-03 复核探针实锤：预载
+    // 失败后，没有新插针时下一次起播仍从旧位置开始）。
+    if (!ok) _pendingSeek = null;
+    return ok;
+  }
+
+  /// play 的主体（停止清理与起播记忆写入之后）。
+  Future<bool> _startPreloaded(ScoreIr ir) async {
     final gen = _gen;
     try {
       if (!_collectEvents(ir)) {
@@ -378,32 +493,40 @@ class SampleScorePlayer implements ScorePlayback {
     // 新音直接不出声。上限翻倍余量；同弦打断（制谱基准 同款：新拨停旧振）
     // 是治本方案，待办。
     _sound.setMaxActiveVoiceCount(128);
-    // 未播放时的 seek 记忆（点音起播）：时间轴零点前移到起点，
-    // 指针跳过起点前的事件。
-    final seek = _pendingSeek;
+    // 打点音源预载（节拍器页同款 click）：count-in 调度前必须就绪。
+    await _loadTickSources();
+    // 未播放时的 seek 记忆（点音起播）：音乐起播点（谱面秒），指针跳过
+    // 起点之前的事件。
+    // AB 已设且起播点在 B 之后：起播后第一拍就会回到 A——直接从 A 起播
+    //（那一小节预备拍就是这次播放的"第一次"）。不在 B 之后再铺一层起播
+    // 预备拍：它会被紧接着的回跳改写零点，落进 A 之后的音乐中间（复核
+    // 探针实锤的幽灵打点）。
+    var rawSeek = _pendingSeek ?? 0;
     _pendingSeek = null;
-    if (seek != null) {
-      // 轴一致（2026-11-11）：_positionSeconds = 引擎流逝/rate——
-      // _t0 = now - seek×rate 使其读回 seek（变速后秒）。
-      _t0 = _sound.engineNow() -
-          Duration(microseconds: (seek * _rate * 1e6).round());
-      // 事件轴原速秒 = 变速后秒 × rate。
-      final rawSeek = seek * _rate;
-      while (_pointer < _pending.length &&
-          _pending[_pointer].time < rawSeek - 1e-9) {
-        _pointer++;
-      }
-    } else {
-      _t0 = _sound.engineNow();
-    }
+    final a0 = loopA, b0 = loopB;
+    if (a0 != null && b0 != null && rawSeek >= b0) rawSeek = a0;
+    // 起播点在循环段 [A, B) 内：起播预备拍就是这次播放的"第一次"。
+    _loopCountInDone = a0 != null && b0 != null && rawSeek >= a0 && rawSeek < b0;
     _playing = true;
     _paused = false;
     _pausedAt = 0;
-    onTick(); // 立即调度开头的音，不等首个 tick（50ms 延迟可闻）
+    // 起播 count-in（2026-12-01）：音乐起播点前打一小节预备拍（点音
+    // 起播/从头播都给，主流制谱软件同款）；打点关闭/音源缺失则直接
+    // 从起播点开播。**预备拍必须排在音乐之前**——2026-12-01 用户实测
+    // "第一小节直接被略过去"的根因是零点符号写反让音乐从预备段之后起。
+    final (countFrom, _) = _countInTicks(rawSeek);
+    final countLen = rawSeek - countFrom;
+    if (metronomeOn && _ticksLoaded && countLen > 0) {
+      _beginCountIn(rawSeek, countLen);
+    } else {
+      _reanchor(rawSeek, keepPause: false);
+    }
+    // （_reanchor / _beginCountIn 内部已立即调度开头的音，不等首个 tick。）
     _timer = Timer.periodic(const Duration(milliseconds: 50), (_) => onTick());
     _posTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
       if (_playing && !_paused) {
-        positionSeconds.value = _positionSeconds();
+        _publishPosition();
+        _updateTickBeat();
         _advanceSlides(); // 滑音/揉弦 ramp 16ms 平滑（50ms 主 tick 卡顿致滑音卡）
         _advanceVolumeRamps();
       }
@@ -728,16 +851,205 @@ class SampleScorePlayer implements ScorePlayback {
     _staggerArpeggios();
     _attachSlideTargets();
     // 时长含尾音（与渲染器同款 1.2s）：末音采样自然衰减不受限，
-    // 越线余振由下一轮 play/stop 收割（见 stop）。变速后秒（rate 换算）；
-    // 延长记号的总顺延秒同步计入（rate 换算同式）。
-    // 原速轴总时长（2026-11-11 抽出：setRate 时直接换算变速后秒）。
+    // 越线余振由下一轮 play/stop 收割（见 stop）。延长记号的总顺延秒
+    // 同步计入。位置/时长都是谱面秒，与 rate 无关（12-02 位置轴统一）。
     _rawDurationSeconds = endBeat * beatSeconds + fermataExtra;
-    durationSeconds = _rawDurationSeconds / _rate + 1.2;
+    // 时长 = 谱面秒 + 1.2s 尾音，与 rate 无关（位置轴同口径）。
+    durationSeconds = _rawDurationSeconds + 1.2;
+    _lastIr = ir;
+    _buildTicks(ir); // 播放打点时间轴（与音符同轴；metronomeOn 关时空）
     return true;
   }
 
-  /// 原速轴总时长（不含 1.2 尾音）：duration = _raw/rate + 1.2。
+  /// 谱面总时长（不含 1.2 尾音）：duration = _raw + 1.2。
   double _rawDurationSeconds = 0;
+
+  // —— 播放打点（2026-12-01 跟练，主流制谱软件同款）——
+  // 打点与音符同一事件轴（原速秒）：变速只重锚不重排 → 打点频率随
+  // rate 自动同步变化（渐进提速跟随免费）。KS 降级路径无打点（离线
+  // 渲染混音待补）。
+  bool metronomeOn = true; // UI 开关（播放条按钮），默认开（用户定稿）
+  bool countInOnLoops = true; // AB 循环回 A 前给一小节预备拍
+  /// 开关关（countInOnLoops=false）时：每次开始播放后只在**第一次**回到 A
+  /// 时打一小节，之后回 A 直接续播（用户口径"只有第一次打点多一小节，
+  /// 其余循环没有"——"第一次"指第一次回到 A）。本标记 = 这次播放已经
+  /// 打过；从循环段内起播时，起播那一小节就是"第一次"。
+  bool _loopCountInDone = false;
+  List<TickPoint> _tickTimeline = const [];
+  int _tickPointer = 0;
+  /// 视觉打点（播放条灯排）：当前拍在小节内的位（0 基；-1 无；-2 =
+  /// count-in 预备中——灯排全闪）。按**播放位置**每帧反查（见
+  /// _updateTickBeat），与听觉同步。
+  final ValueNotifier<int> tickBeat = ValueNotifier(-1);
+  /// 当前小节打点拍数（灯排个数；随拍号变化的小节在铺轨时更新）。
+  final ValueNotifier<int> tickPerBar = ValueNotifier(4);
+  AudioSource? _tickDownSrc; // 小节首拍重音（高音 tick）
+  AudioSource? _tickSrc; // 其余强拍
+  bool _ticksLoaded = false; // tick 音源就绪（metronomeOn 时随 play 预载）
+  /// 已排入的打点句柄（前瞻窗内 + 预备拍）：关打点时即时切掉——即关即停。
+  final List<SoundHandle> _tickVoices = [];
+  /// 预备区间（谱面秒；null = 无）：[起播点 − 预备长, 起播点)——"预备中"
+  /// 判定与灯排全闪用。播放头在预备中停在起播点。
+  double? _countInFromRaw;
+  double? _countInUntilRaw;
+  /// 上次铺轨的 IR（播放中打开打点时重建时间轴用）。
+  ScoreIr? _lastIr;
+
+  /// 全曲打点口径（音乐拍）：小节级拍号差异的谱，count-in 统一按首小节
+  /// 口径（绝大多数谱全曲同拍号）。
+  double _tickPerBar = 4;
+  double _tickMusicBeatSeconds = 0;
+
+  /// 铺打点时间轴（_buildAxis 之后调用）：反复展开序逐小节，重音在小节
+  /// 第 1 拍，延长记号顺延与音符同规则。
+  void _buildTicks(ScoreIr ir) {
+    _tickTimeline = const [];
+    _tickPointer = 0;
+    _tickPerBar = 4;
+    _tickMusicBeatSeconds = 0;
+    if (!metronomeOn || _beatsOfMeasures.isEmpty) return;
+    _tickTimeline = buildTickTimeline(
+        measures: ir.tracks.first.measures,
+        globalSignature: ir.timeSignature,
+        order: playbackOrderMeasures,
+        starts: playbackOrderStarts,
+        beatsOfMeasures: _beatsOfMeasures,
+        beatSeconds: _beatSeconds);
+    if (_tickTimeline.isEmpty) return;
+    final first = playbackOrderMeasures.first;
+    final perBar = metronomeBeatsPerBar(
+        ir.tracks.first.measures[first].timeSignature ?? '4/4');
+    _tickPerBar = perBar.toDouble();
+    _tickMusicBeatSeconds =
+        _beatsOfMeasures[first] / perBar * _beatSeconds;
+    tickPerBar.value = perBar;
+  }
+
+  /// 起播点 [startRaw]（事件轴原速秒）之前的一小节预备拍。返回
+  /// (预备区间起点, 逐拍时刻——时间升序)。
+  /// 拍型：按"往回数到小节首拍"重音——即预备拍的最后一拍若是小节首拍
+  /// 则为重音，其余强拍（与正常打点同款听感）。
+  (double, List<TickPoint>) _countInTicks(double startRaw) {
+    if (!metronomeOn || _tickMusicBeatSeconds <= 0) {
+      return (startRaw, const []);
+    }
+    final n = _tickPerBar.round().clamp(1, 16);
+    final beatSec = _tickMusicBeatSeconds;
+    var t = startRaw;
+    final ticks = <TickPoint>[];
+    // 从起播点往回铺 n 拍；第 i 拍（自后往前数）是否落在小节首拍：
+    // 起播点本身在小节内的拍位 off = (startRaw/beatSec) mod perBar ——
+    // 精确算需要展开轴；简化为"最后一拍重音"（预告即将开始，主流
+    // count-in 常见做法是整小节按重音规律，此简化听感等价）。
+    for (var i = 0; i < n; i++) {
+      t -= beatSec;
+      ticks.add(TickPoint(t, i == n - 1));
+    }
+    final out = ticks.reversed.toList(); // 时间升序
+    return (startRaw - n * beatSec, out);
+  }
+
+  /// 一次性铺（scheduleAt）count-in 的全部 tick——一小节 ≤16 拍，无前瞻
+  /// 必要。零点由调用方（_beginCountIn）推迟到位，预备拍 at = _t0 +
+  /// 谱面秒/rate 落在 [now, now + 一小节/rate)：首拍立即、拍距与音乐一致、
+  /// 全在未来。音乐本身由 _pending 常规调度，count-in 只多打前面的拍。
+  void _scheduleCountIn(double startRaw) {
+    final (_, ticks) = _countInTicks(startRaw);
+    if (ticks.isEmpty) return;
+    _countInFromRaw = ticks.first.time;
+    _countInUntilRaw = startRaw;
+    for (final tp in ticks) {
+      final src = tp.downbeat ? _tickDownSrc : _tickSrc;
+      if (src == null) return; // 音源未就绪（理论不可达：play 已预载）
+      _scheduleTick(src, tp.time);
+    }
+  }
+
+  /// 打点入队（句柄记入 _tickVoices，关打点时即时切）。单次失败不抛。
+  void _scheduleTick(AudioSource src, double rawTime) {
+    try {
+      final h = _sound.scheduleAt(src,
+          atTime:
+              _t0 + Duration(microseconds: (rawTime / _rate * 1e6).round()),
+          duration: Duration.zero,
+          volume: 1.0);
+      _tickVoices.add(h);
+    } catch (_) {
+      // tick 调度失败不影响音符播放
+    }
+  }
+
+  /// 切掉已排入的打点（关打点即关即停）。
+  void _stopTickVoices() {
+    _stopVoices(_tickVoices);
+    _tickVoices.clear();
+  }
+
+  /// 视觉打点反查（posTimer 每帧）：按**播放位置**（非调度序号——调度
+  /// 是 2s 前瞻，直接用会领先声音 2 秒，复核实证）在打点时间轴上定位
+  /// 当前拍。二分查找（timeline 有序，每帧 log n）。
+  void _updateTickBeat() {
+    if (!metronomeOn || _tickTimeline.isEmpty) {
+      tickBeat.value = -1;
+      return;
+    }
+    // 预备中（按未钳位的谱面位置判，A 点在曲首时同样成立）：全闪。
+    if (_inCountIn()) {
+      tickBeat.value = -2;
+      return;
+    }
+    final rawPos = _positionSeconds();
+    if (rawPos < _tickTimeline.first.time - 1e-9) {
+      tickBeat.value = -1; // 尚未到第一个打点（AB 重锚回退段）
+      return;
+    }
+    var lo = 0, hi = _tickTimeline.length - 1;
+    while (lo < hi) {
+      final mid = (lo + hi + 1) ~/ 2;
+      if (_tickTimeline[mid].time <= rawPos + 1e-9) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    tickBeat.value = _tickTimeline[lo].beatInBar;
+  }
+
+  /// 播放中切换打点开关（UI 即时生效，复核中5：关态起播后播放中打开
+  /// 需重建时间轴+音源——此前只改字段，表为空、按钮亮但无声）。
+  Future<void> setMetronomeOn(bool on) async {
+    if (metronomeOn == on) return;
+    metronomeOn = on;
+    if (!_playing || _lastIr == null) return;
+    if (on) {
+      _buildTicks(_lastIr!); // metronomeOn 已 true → 正常铺轨
+      await _loadTickSources();
+      // 指针定位到当前位置之后的第一个打点（不重放已过的拍）；预备中
+      // = 起播点之后（预备不补铺，音乐照常从起播点开始）。
+      final rawPos = _inCountIn() ? _countInUntilRaw! : _positionSeconds();
+      _tickPointer = 0;
+      while (_tickPointer < _tickTimeline.length &&
+          _tickTimeline[_tickPointer].time < rawPos - 1e-9) {
+        _tickPointer++;
+      }
+    } else {
+      // 关闭：已排入的打点（前瞻窗内 + 预备拍）即时切掉；后续由 onTick
+      // 指针快进跳响。时间轴保留（重开重建）。
+      _stopTickVoices();
+      tickBeat.value = -1;
+    }
+  }
+
+  /// tick 音源预载（play 内、音符采样之后）：节拍器页同款合成 click。
+  Future<void> _loadTickSources() async {
+    if (_ticksLoaded) return;
+    _tickDownSrc = null;
+    _tickSrc = null;
+    if (!metronomeOn) return;
+    _tickDownSrc = await _sound.loadPcm(click(0));
+    _tickSrc = await _sound.loadPcm(click(1));
+    _ticksLoaded = _tickDownSrc != null && _tickSrc != null;
+  }
 
   /// Dynamic 力度记号 → 发声音量系数（制谱基准 MIDI 力度带惯例）。无记号
   /// 维持原音量 1.0（GP 默认力度=f）；显示层已画行底力度字，此处是发声
@@ -821,9 +1133,8 @@ class SampleScorePlayer implements ScorePlayback {
     if (!_playing || _paused) return;
     final pos = _positionSeconds();
     // AB 循环（2026-11-01 跟练）：越 B 点重锚回 A（A/B 均设才生效）。
-    // 渐进提速在边界计数（每 3 遍 +5%）；setRate 内部重锚会递归 onTick
-    //（pos 仍在 b 附近会再进本分支）——_inLoopBoundary 守卫防计数双计，
-    // 递归期间照常调度（重锚回 a 前不漏音）。
+    // 渐进提速在边界计数（每 3 遍 +5%）；回 A 的重锚内部会递归 onTick
+    //（此刻 pos 仍 ≥ b 会再进本分支）——_inLoopBoundary 守卫防计数双计。
     final a = loopA, b = loopB;
     if (a != null && b != null && b > a && pos >= b && !_inLoopBoundary) {
       _inLoopBoundary = true;
@@ -833,7 +1144,9 @@ class SampleScorePlayer implements ScorePlayback {
           if (_progCount >= _progEvery) {
             _progCount = 0;
             final next = (_rate + _progStep).clamp(0.25, 1.0).toDouble();
-            setRate(next);
+            // 只换速率，不在这里重锚：下方回 A 会统一重锚（先按 B 点
+            // 重锚会排入一批立刻被切的音）。
+            _rate = next;
             onAutoRate?.call(next); // UI 提示「渐进提速至 x.xx」
             if (next >= 1.0 - 1e-9) _progOn = false; // 达原速自动停
           }
@@ -843,12 +1156,47 @@ class SampleScorePlayer implements ScorePlayback {
       } finally {
         _inLoopBoundary = false;
       }
-      _reanchor(a, keepPause: false);
+      // 循环间预备拍（2026-12-01 用户需求，主流制谱软件同款）：回 A 前
+      // 打一小节（与起播 count-in 同构，见 _beginCountIn：预备拍铺在
+      // [now, now+一小节/rate)、音乐从 A 点紧随其后——A 点的音不会被排进
+      // 预备区间，也不会把指针回卷到 A 之前）。设置页开关关 = 每次开始
+      // 播放后只在第一次回到 A 时打（12-02 用户口径）；打点关闭则直接
+      // 从 A 续播。
+      final fullSec = _tickPerBar * _tickMusicBeatSeconds;
+      final countIn = countInOnLoops || !_loopCountInDone;
+      if (countIn && metronomeOn && _ticksLoaded && fullSec > 0) {
+        _loopCountInDone = true;
+        _beginCountIn(a, fullSec);
+      } else {
+        _reanchor(a, keepPause: false);
+      }
       return;
     }
-    // 前瞻调度：窗口内事件全部钉到引擎时钟（事件轴原速秒 → engine 时刻
-    // = t0 + time/rate）。
-    final rawHorizon = (pos + _horizonSeconds) * _rate;
+    // 前瞻调度：窗口内事件全部钉到引擎时钟（谱面秒 → engine 时刻 =
+    // _t0 + 谱面秒/rate）。窗口 = 未来 _horizonSeconds **真实秒**对应的
+    // 谱面范围（预备中按未钳位的谱面位置算：音乐入窗才排）。
+    final rawHorizon = _rawNow() + _horizonSeconds * _rate;
+    // 打点并行调度（与音符同轴同窗口）：tick 无移调/时长语义，恒
+    // duration zero + 满音量。metronomeOn 运行中被关掉 → 指针快进到
+    // 窗口（不再响）；重新打开 → 指针已快进到当前，之后的拍继续响。
+    if (!metronomeOn) {
+      while (_tickPointer < _tickTimeline.length &&
+          _tickTimeline[_tickPointer].time <= rawHorizon) {
+        _tickPointer++;
+      }
+    } else {
+      while (_tickPointer < _tickTimeline.length &&
+          _tickTimeline[_tickPointer].time <= rawHorizon) {
+        final tp = _tickTimeline[_tickPointer];
+        _tickPointer++;
+        // tickBeat（灯排）不在此更新——调度是 2s 前瞻，直接用会领先声
+        // 音 2 秒（复核实证）；灯排由 posTimer 按**播放位置**反查（见
+        // _updateTickBeat），与听觉同步。
+        final src = tp.downbeat ? _tickDownSrc : _tickSrc;
+        if (src == null) continue;
+        _scheduleTick(src, tp.time);
+      }
+    }
     while (_pointer < _pending.length && _pending[_pointer].time <= rawHorizon) {
       final e = _pending[_pointer];
       _pointer++;
@@ -958,7 +1306,6 @@ class SampleScorePlayer implements ScorePlayback {
         // 单音调度失败不致命：跳过该音。
       }
     }
-    positionSeconds.value = pos > durationSeconds ? durationSeconds : pos;
     if (pos >= durationSeconds) {
       // 曲终：状态清理；余振不切（自然衰减），下一轮 play/stop 统一收割。
       _playing = false;
@@ -967,9 +1314,16 @@ class SampleScorePlayer implements ScorePlayback {
       _timer = null;
       _posTimer?.cancel();
       _posTimer = null;
+      _clearCountIn();
+      _tickVoices.clear(); // 曲终不再切声部，仅释放记账
       positionSeconds.value = 0;
+      tickBeat.value = -1; // 灯排全灭（复核低11：曲终后最后一拍的灯常亮）
       onEnded?.call();
+      return;
     }
+    // 播放头（预备中停在起播点，见 _publishPosition）；到曲尾封顶。
+    final shown = _publishPosition();
+    if (shown > durationSeconds) positionSeconds.value = durationSeconds;
   }
 
   /// 定位（2026-11-01 走查：进度条拖动 + 点音起播）。三种态：
@@ -1004,24 +1358,27 @@ class SampleScorePlayer implements ScorePlayback {
   }
 
   @override
-  void resume() {
+  void resume({bool fromLoopStart = false}) {
     if (!_playing || !_paused) return;
-    // 时间轴零点搬到现在-暂停点×速率（_positionSeconds 返回
-    // 引擎流逝/rate = 变速后秒；_t0 设 now - pausedAt×rate 使其读回
-    // pausedAt——2026-11-11 轴一致化）。
-    _t0 = _sound.engineNow() -
-        Duration(microseconds: (_pausedAt * _rate * 1e6).round());
-    // 指针回卷：暂停时窗口内已排事件被切，恢复需从暂停点起重排
-    //（事件轴原速秒 = 变速后秒 × rate）。
-    final rawPos = _pausedAt * _rate;
-    while (_pointer > 0 && _pending[_pointer - 1].time >= rawPos - 1e-9) {
-      _pointer--;
-    }
+    // 从暂停点续播：零点搬到 now − 暂停点/rate（谱面秒暂停点此刻发声），
+    // 指针回卷到暂停点重排被切掉的窗口内事件（音符与打点同款）。暂停
+    // 发生在预备中时暂停点 = 音乐起播点（预备中播放头停在那里）→ 恢复
+    // = 直接从音乐开始，不再补预备拍。
     _paused = false;
+    final a = loopA, b = loopB;
+    if (fromLoopStart && a != null && b != null && b > a) {
+      // 暂停期间设置/修改了 AB 两点：恢复 = 回到 A 点重新开始循环（打
+      // 一小节预备拍，2026-12-03 用户确认）。直接按 A 重锚——先按暂停
+      // 点重排再回 A，会排入一批立刻被切的音。
+      _jumpToLoopStart();
+    } else {
+      _reanchor(_pausedAt, keepPause: false);
+    }
     _timer = Timer.periodic(const Duration(milliseconds: 50), (_) => onTick());
     _posTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
       if (_playing && !_paused) {
-        positionSeconds.value = _positionSeconds();
+        _publishPosition();
+        _updateTickBeat();
         _advanceSlides();
         _advanceVolumeRamps();
       }
@@ -1040,32 +1397,34 @@ class SampleScorePlayer implements ScorePlayback {
     _pending.clear();
     _pointer = 0;
     _pendingSeek = null; // 停止=回开头，清未生效的 seek 记忆
+    _clearCountIn(); // 预备状态不跨轮残留
     positionSeconds.value = 0;
+    tickBeat.value = -1; // 灯排全灭
     _killVoices();
   }
 
-  /// 停掉全部活动句柄（预调度中 + 余振）。已自然失效的句柄跳过。
-  void _killVoices() {
-    _slides.clear(); // 滑音/揉弦 ramp 随声部全切
-    _volumeRamps.clear(); // 淡入出 ramp 同切
-    final voices = List.of(_voices);
-    _voices.clear();
+  /// 停掉一批句柄（native 立即生效，Future 仅回执）。已失效的跳过。
+  void _stopVoices(Iterable<SoundHandle> voices) {
     for (final h in voices) {
       if (_sound.getIsValidVoiceHandle(h)) {
-        unawaited(_sound.stop(h)); // native 立即生效，Future 仅回执
+        unawaited(_sound.stop(h));
       }
     }
   }
 
-  double _positionSeconds() {
-    final raw = (_sound.engineNow().inMicroseconds - _t0.inMicroseconds) / 1e6;
-    if (raw < 0) return 0;
-    // 位置轴（谱面秒 V）：引擎流逝 ÷ 当前 rate——与 duration 同轴
-    //（2026-11-11 轴定案：V 连续——变速瞬间数值不变、比例变，因为
-    // duration 同步 = raw/rate；此前混轴导致变速后 pos > duration 误判
-    // 曲终→播放停止，⑤ 的根因）。
-    return raw / _rate;
+  /// 停掉全部活动句柄（音符预调度 + 余振 + 打点）。
+  void _killVoices() {
+    _slides.clear(); // 滑音/揉弦 ramp 随声部全切
+    _volumeRamps.clear(); // 淡入出 ramp 同切
+    _stopVoices(_voices);
+    _stopVoices(_tickVoices);
+    _voices.clear();
+    _tickVoices.clear();
   }
+
+  /// 当前谱面秒（位置轴；播放头、AB 点、定位、曲终判定同口径）。
+  /// 预备中（起播点之前）钳 0。
+  double _positionSeconds() => math.max(0.0, _rawNow());
 }
 
 /// 解析期事件：src 在预载后回填；调度期按 time 升序走指针。

@@ -65,6 +65,9 @@ void main() {
   setUpAll(loadScoreFonts);
   const w = 904.0;
   test('fold scan v4 (solver)', () {
+  // 数据守卫（2026-12-01）：调查谱（Like A Star, id 99）被用户删除后
+  // 目录不存在——工具型测试无对象即跳过，不误报。
+  if (!Directory('$_root/scores/99').existsSync()) return;
     final dbList = (jsonDecode(
             File('tasks/_db_scores.json').readAsStringSync())
         as List);

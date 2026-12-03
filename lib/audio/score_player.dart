@@ -15,12 +15,26 @@ abstract interface class ScorePlayback {
   double get durationSeconds;
   ValueNotifier<double> get positionSeconds;
   void pause();
-  void resume();
+
+  /// 恢复播放。[fromLoopStart] = true 且 AB 成段时，恢复后不是从暂停点
+  /// 继续，而是**回到 A 点重新开始循环**（采样路径先打一小节预备拍；
+  /// 合成音色路径直接回到 A 点）——用于"暂停期间设置/修改了 AB 两点，
+  /// 再点播放"的场景（2026-12-03 用户确认）。
+  void resume({bool fromLoopStart = false});
   Future<void> stop();
 
   /// 定位到 [s] 秒（2026-11-01 走查：进度条拖动 + 点音起播）：
   /// 播放中即时跳转（现场声部切清重排），未播放则记住起点、start 后生效。
   Future<void> seekToSecond(double s);
+
+  /// 回到 A 点重新开始循环：采样路径打点开着时先按当前速度打一小节
+  /// 预备拍；合成音色路径直接回到 A 点。正在播放（未暂停）且 AB 成段
+  /// 才做。开启渐进提速时会调用。
+  void restartLoopFromA();
+
+  /// 未起播时记住的定位（点音插针；null = 没有插针）。起播后清空。
+  /// 页面层用它取"停止态的插针位置"（设 AB 打点、决定起播点）。
+  double? get pendingSeek;
 
   /// 速度倍率（2026-11-01 跟练三件套：0.25-3.0，1.0 = 原速）。
   double get rate;
@@ -80,6 +94,8 @@ class ScorePlayer implements ScorePlayback {
 
   /// 未播放时的 seek 记忆：start 后立即定位到该处（点音起播用）。
   double? _pendingSeek;
+  @override
+  double? get pendingSeek => _pendingSeek;
 
   // —— 跟练：变速 + AB（KS 路径的变速在下次 start 生效——重渲染需
   // Isolate 级重算，降级路径少用不做在线重锚；AB 走 position 轮询截断）。
@@ -130,6 +146,9 @@ class ScorePlayer implements ScorePlayback {
     _progCount = 0;
     // 开启时若已是原速 → 主动降速起步 0.75（sample 路径同款语义）。
     if (v && _rate >= 1.0 - 1e-9) rate = 0.75;
+    // 开启渐进 = 从 A 点重新开始循环练习（2026-12-03 用户需求，与采样
+    // 路径同语义；合成音色没有打点，直接回到 A 点）。
+    if (v) restartLoopFromA();
   }
   @override
   void Function(double newRate)? onAutoRate;
@@ -208,13 +227,23 @@ class ScorePlayer implements ScorePlayback {
     _paused = true;
   }
 
-  /// 恢复：从暂停点继续播。
+  /// 恢复：从暂停点继续播；[fromLoopStart] 见接口说明。
   @override
-  void resume() {
+  void resume({bool fromLoopStart = false}) {
     final h = _handle;
     if (h == null || !_paused) return;
     _sound.setPause(h, false);
     _paused = false;
+    if (fromLoopStart) restartLoopFromA();
+  }
+
+  /// 回到 A 点重新开始循环（正在播放且 AB 成段才做）。合成音色路径没有
+  /// 打点，直接定位到 A 点。
+  @override
+  void restartLoopFromA() {
+    final a = _loopA, b = _loopB;
+    if (_handle == null || _paused || a == null || b == null || b <= a) return;
+    unawaited(seekToSecond(a));
   }
 
   Future<void> load(RenderedScore r) async {

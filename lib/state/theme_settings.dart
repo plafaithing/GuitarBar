@@ -12,6 +12,11 @@ class ThemeSettingsState extends ChangeNotifier {
   /// 调试诊断显示开关（调音页诊断行默认隐藏，开关打开才显示）。
   bool debugDiagnostics = false;
 
+  /// 循环间预备拍（2026-12-02 用户需求）：AB 循环回到 A 点前是否再打
+  /// 一小节打点。开 = 每次回到 A 前都打；关 = 每次开始播放后只在**第一次**
+  /// 回到 A 时打，之后直接续播（渐进提速换档时同样不再打）。默认开。
+  bool countInOnLoops = true;
+
   Future<void> load() async {
     final row = await (_db.select(_db.settings)
             ..where((t) => t.key.equals('themeMode')))
@@ -25,6 +30,11 @@ class ThemeSettingsState extends ChangeNotifier {
             ..where((t) => t.key.equals('debugDiagnostics')))
         .getSingleOrNull();
     debugDiagnostics = dbg?.value == '1';
+    // 缺省 = 开（与曲谱页直读同一 key 的口径一致：只有存了 '0' 才算关）。
+    final countIn = await (_db.select(_db.settings)
+          ..where((t) => t.key.equals('countInOnLoops')))
+        .getSingleOrNull();
+    countInOnLoops = countIn?.value != '0';
     notifyListeners();
   }
 
@@ -40,6 +50,14 @@ class ThemeSettingsState extends ChangeNotifier {
     await _db.into(_db.settings).insertOnConflictUpdate(
         SettingsCompanion.insert(
             key: 'debugDiagnostics', value: debugDiagnostics ? '1' : '0'));
+    notifyListeners();
+  }
+
+  Future<void> setCountInOnLoops(bool on) async {
+    countInOnLoops = on;
+    await _db.into(_db.settings).insertOnConflictUpdate(
+        SettingsCompanion.insert(
+            key: 'countInOnLoops', value: on ? '1' : '0'));
     notifyListeners();
   }
 }

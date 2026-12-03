@@ -124,6 +124,119 @@ void main() {
         )),
         lessThan(100));
   });
+
+  testWidgets('渐进提速开启：倍速下拉置灰不可选、显示实际速度；关闭后恢复',
+      (tester) async {
+    Widget barWith(bool progressive) => MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: Scaffold(
+            bottomSheet: PlayBar(
+                playing: true,
+                paused: false,
+                positionSeconds: 1.0,
+                durationSeconds: 100.0,
+                onToggle: _noop,
+                onStop: _noop,
+                onSeek: _noopSeek,
+                rate: 0.85, // 渐进档位：不在固定 8 档里
+                onRateChanged: _noopRate,
+                onLoopA: _noop,
+                onLoopB: _noop,
+                progressiveOn: progressive,
+                onToggleProgressive: _noop)));
+
+    await tester.pumpWidget(barWith(true));
+    await tester.pumpAndSettle();
+    // 锁定期间没有可操作的下拉，显示的是实际速度（下拉只能显示固定档，
+    // 会误显示 1.0x）。
+    expect(find.byType(DropdownButton<double>), findsNothing);
+    expect(find.text('0.85x'), findsOneWidget);
+    // 点它不会弹出档位菜单。
+    await tester.tap(find.text('0.85x'));
+    await tester.pumpAndSettle();
+    expect(find.text('0.50x'), findsNothing);
+    expect(find.text('1.00x'), findsNothing);
+
+    await tester.pumpWidget(barWith(false));
+    await tester.pumpAndSettle();
+    expect(find.byType(DropdownButton<double>), findsOneWidget,
+        reason: '渐进关闭后倍速下拉恢复');
+
+    // 实际会出现的最窄宽度（iPad 竖屏 834；桌面窗口最小宽 900）：锁定态
+    // 与下拉态都不得把播放条挤出界。锁定态显示实际速度（如 0.85x），
+    // 比下拉里较短的 1.0x 多一个字符——窄屏下要看它不溢出。
+    tester.view.physicalSize = const Size(834, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(barWith(true));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull, reason: '锁定态 834 宽不应溢出');
+    await tester.pumpWidget(barWith(false));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull, reason: '下拉态 834 宽不应溢出');
+  });
+
+  testWidgets('当前速度不在固定档位里（如渐进中途关闭后停在 0.8x）：下拉显示实际速度',
+      (tester) async {
+    // 12-03 用户实测：0.8x 时关闭渐进提速，左侧倍速显示 1.0x，但实际
+    // 播放速度仍是 0.8x——显示与实际不符。应显示实际速度。
+    await tester.pumpWidget(MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: Scaffold(
+            bottomSheet: PlayBar(
+                playing: true,
+                paused: false,
+                positionSeconds: 1.0,
+                durationSeconds: 100.0,
+                onToggle: _noop,
+                onStop: _noop,
+                onSeek: _noopSeek,
+                rate: 0.8,
+                onRateChanged: _noopRate,
+                onLoopA: _noop,
+                onLoopB: _noop,
+                progressiveOn: false,
+                onToggleProgressive: _noop))));
+    await tester.pumpAndSettle();
+    final dd =
+        tester.widget<DropdownButton<double>>(find.byType(DropdownButton<double>));
+    expect(dd.value, 0.8,
+        reason: '下拉显示的应是实际速度，而不是回落成 1.0x');
+    expect(dd.items!.any((i) => i.value == 0.8), isTrue,
+        reason: '实际速度作为一项出现在下拉里，才能被显示');
+  });
+
+  testWidgets('渐进开启期间即使 AB 被清除，渐进按钮仍可点（否则无法关闭渐进）',
+      (tester) async {
+    // 12-03 用户实测：关闭 AB 段后渐进按钮变灰不能点，倍速下拉又被渐进
+    // 锁住——卡在中间。渐进开着时按钮必须保持可点。
+    var toggles = 0;
+    await tester.pumpWidget(MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: Scaffold(
+            bottomSheet: PlayBar(
+                playing: true,
+                paused: false,
+                positionSeconds: 1.0,
+                durationSeconds: 100.0,
+                onToggle: _noop,
+                onStop: _noop,
+                onSeek: _noopSeek,
+                rate: 0.8,
+                onRateChanged: _noopRate,
+                loopA: null,
+                loopB: null,
+                onLoopA: _noop,
+                onLoopB: _noop,
+                progressiveOn: true,
+                onToggleProgressive: () => toggles++))));
+    await tester.pumpAndSettle();
+    // 开启态的图标位显示当前速度数字。
+    await tester.tap(find.text('0.80'));
+    await tester.pumpAndSettle();
+    expect(toggles, 1, reason: '渐进开着时按钮应可点');
+  });
 }
 
 void _noop() {}
