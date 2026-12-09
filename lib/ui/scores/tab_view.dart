@@ -546,6 +546,11 @@ class _ScorePainter extends CustomPainter {
       // T 椭圆同拍去重状态（和弦 tap 群一个 T）+ 相邻拍合并游标。
       final tapTDrawn = <String>{};
       double? lastTapTx;
+      // 本行 T 标记的中心 x（跳转记号在小节号同一行落位时避让用）。
+      final tapTCenters = <double>[];
+      // 本行已画的跳转记号占用的横向范围（文字借用邻小节空位后不得
+      // 与它们重叠）。
+      final markSpans = <(double, double)>[];
       for (final fl in flow) {
         final n = fl.note;
         // 闷击（gpif Muted）：制谱基准
@@ -612,6 +617,7 @@ class _ScorePainter extends CustomPainter {
             if (!merged) {
               lastTapTx = tx;
               final c = Offset(tx, rowTop - 30);
+              tapTCenters.add(c.dx);
               canvas.drawOval(
                   Rect.fromCenter(center: c, width: 13, height: 10),
                   Paint()
@@ -662,6 +668,12 @@ class _ScorePainter extends CustomPainter {
           _text(canvas, tech, Offset(fl.x + 9, fl.y - 8),
               TextStyle(fontSize: 9, color: pageNum));
         }
+      }
+      // 跳转记号（2026-12-07）：本行各小节的 D.C. / D.S. / Segno / Coda /
+      // Fine 等。画在音符与 T 标记之后——落位要避让本行已画的 T。
+      for (var k = 0; k < rows[r].length; k++) {
+        _paintDirections(canvas, measures[rows[r][k]], rows[r], k, rowTop,
+            layout, layoutWidth, tapTCenters, markSpans);
       }
       // 行末收尾竖线（最后一小节的右边界）。
       // 2026-11-12 修复 Flower m39 双点：旧代码在此对 lastM.repeatEnd
@@ -858,7 +870,9 @@ class _ScorePainter extends CustomPainter {
           if (n.pickStroke != null && n.brush == null) {
             // 拨片方向小箭头（2026-11-17 图 3 用户实证：扫弦杆自带
             // 端点箭头，顶上再画拨片小 V = 方向指示重复——制谱基准 的 TAB
-            // 层不单独画拨片方向；brush 存在时省略，数据保留）。
+            // 层不单独画拨片方向；brush 存在时省略，数据保留）。朝向口径
+            // 与扫弦箭头相同：'down' = 尖端朝下 = 向上扫（解析层已按文件
+            // 的方向定义换算）。
             final cy = yMin - 16;
             final path = Path()
               ..moveTo(x - 4, n.pickStroke == 'down' ? cy - 4 : cy + 4)
@@ -1268,6 +1282,212 @@ class _ScorePainter extends CustomPainter {
             )..layout());
   }
 
+  /// 跳转记号的显示文字（2026-12-07 制谱基准 画法对照）：单独的回头指令
+  /// 写全称，带收束方式的用缩写；"去尾声"写作 Da Coda；Fine 小写。
+  static const Map<String, String> _directionTexts = {
+    'daCapo': 'Da Capo',
+    'daCapoAlCoda': 'D.C. al Coda',
+    'daCapoAlDoubleCoda': 'D.C. al Double Coda',
+    'daCapoAlFine': 'D.C. al Fine',
+    'daSegno': 'Dal Segno',
+    'daSegnoAlCoda': 'D.S. al Coda',
+    'daSegnoAlDoubleCoda': 'D.S. al Double Coda',
+    'daSegnoAlFine': 'D.S. al Fine',
+    'daSegnoSegno': 'Dal Segno Segno',
+    'daSegnoSegnoAlCoda': 'D.S.S. al Coda',
+    'daSegnoSegnoAlDoubleCoda': 'D.S.S. al Double Coda',
+    'daSegnoSegnoAlFine': 'D.S.S. al Fine',
+    'daCoda': 'Da Coda',
+    'daDoubleCoda': 'Da Double Coda',
+    'fine': 'fine',
+  };
+
+  /// 画成符号的记号位置（其余记号都画成文字）。
+  static const _directionSigns = ['segno', 'segnoSegno', 'coda', 'doubleCoda'];
+
+  /// 记号文字的字号（制谱基准 里记号文字比品位数字大约 1.3 倍；本谱
+  /// 15 号字约为品位数字的 1.1 倍——再大则长文字在多数小节里放不下）。
+  static const _directionFontSize = 15.0;
+
+  /// 记号符号整盒的半宽（[scale] = 1 为常规尺寸；见 [_drawSign]）。
+  static double _signHalfWidth(String sign, [double scale = 1]) => switch (sign) {
+        'segno' => 8.0 * scale,
+        'segnoSegno' => 17.5 * scale,
+        'coda' => 10.0 * scale,
+        _ => 19.0 * scale, // doubleCoda
+      };
+
+  /// 小节的跳转记号（2026-12-07，制谱基准 画法对照）。制谱基准 把它们画
+  /// 在谱表上方：符号（Segno / Coda）靠小节左端，文字在小节内大致居中
+  ///（fine 靠小节末端），比小节宽时可以伸到相邻小节上空。本谱只有六线
+  /// 谱、行间更紧凑，落位：
+  /// - 普通小节：弦线上方 45px 一行（小节号在 26px、结尾括号横线在
+  ///   40px，都在它下面）；符号中心 48.5px（比文字高，底部不压 T 标记）。
+  /// - 带结尾括号的小节：括号占了那一行，改画在括号下方、小节号同一行
+  ///   的右侧，并避让点弦 T。
+  /// 文字放得下才画：先在本小节内（扣掉符号）居中，放不下再借用同一行
+  /// 相邻的、没有记号也没有结尾括号的小节空位；仍放不下或会与本行已
+  /// 画的记号重叠（[markSpans]，画的过程中逐个登记）则不画。
+  void _paintDirections(
+      Canvas canvas,
+      MeasureIr m,
+      List<int> row,
+      int k,
+      double rowTop,
+      TabLayout layout,
+      double layoutWidth,
+      List<double> tapTCenters,
+      List<(double, double)> markSpans) {
+    if (m.directions.isEmpty) return;
+    final sign =
+        m.directions.where((d) => _directionSigns.contains(d)).firstOrNull;
+    final text =
+        m.directions.map((d) => _directionTexts[d]).nonNulls.firstOrNull;
+    final mx = layout.measureX(m.index, layoutWidth);
+    final mw = layout.measureWidthAt(m.index, layoutWidth);
+    bool clean(int j) {
+      final o = layout.measures[row[j]];
+      return o.directions.isEmpty && o.endings.isEmpty;
+    }
+
+    if (m.endings.isEmpty) {
+      final right = mx + mw - 4.0;
+      var textLeft = mx + 4.0;
+      if (sign != null) {
+        final half = _signHalfWidth(sign);
+        final c = Offset(mx + 4 + half, rowTop - 48.5);
+        _drawSign(canvas, sign, c, 1.0);
+        markSpans.add((c.dx - half, c.dx + half));
+        textLeft = c.dx + half + 6;
+      }
+      if (text != null) {
+        final half = TabLayout.textInkWidth(text, _directionFontSize) / 2;
+        var left = textLeft, r = right;
+        if (textLeft + half * 2 > right) {
+          // 自身小节放不下：借相邻小节的空位。符号画在本小节左端，有
+          // 符号时文字必须留在符号右侧，左侧邻小节的空位用不上。
+          if (k > 0 && clean(k - 1) && sign == null) {
+            left = layout.measureX(row[k - 1], layoutWidth) + 4.0;
+          }
+          if (k + 1 < row.length && clean(k + 1)) {
+            r += layout.measureWidthAt(row[k + 1], layoutWidth);
+          }
+        }
+        _drawDirectionText(canvas, text, left, r, rowTop - 45, const [],
+            markSpans: markSpans, rightAligned: text == 'fine');
+      }
+      return;
+    }
+    // 结尾括号小节：括号下方，与小节号同一行。
+    final numHalf = TabLayout.textInkWidth('${m.index + 1}', 10) / 2;
+    var textLeft = mx + numHalf + 10;
+    final right = mx + mw - 6;
+    if (sign != null) {
+      final half = _signHalfWidth(sign, 0.55);
+      final c = Offset(textLeft + half, rowTop - 26);
+      _drawSign(canvas, sign, c, 0.55);
+      textLeft = c.dx + half + 6;
+    }
+    if (text != null) {
+      _drawDirectionText(
+          canvas, text, textLeft, right, rowTop - 26, tapTCenters);
+    }
+  }
+
+  /// 记号文字在 [left, right] 内居中（[rightAligned] 时靠右）；放不下不
+  /// 画。[tapTCenters] 非空时（与小节号同一行）右移避让点弦 T（T 是
+  /// 13×10 的椭圆）。[markSpans] 是本行已画的记号占用的横向范围：文字
+  /// 右移避让，避不开则不画；画出后登记自己的范围。
+  void _drawDirectionText(Canvas canvas, String text, double left, double right,
+      double y, List<double> tapTCenters,
+      {List<(double, double)>? markSpans, bool rightAligned = false}) {
+    final half = TabLayout.textInkWidth(text, _directionFontSize) / 2;
+    if (half * 2 > right - left) return;
+    var cx = rightAligned ? right - half : (left + right) / 2;
+    for (final tx in [...tapTCenters]..sort()) {
+      if ((tx - cx).abs() < half + 6.5 + 1.5) cx = tx + half + 6.5 + 2.5;
+    }
+    final busy = [...?markSpans]..sort((a, b) => a.$1.compareTo(b.$1));
+    for (final (l, r) in busy) {
+      if (cx + half > l - 2 && cx - half < r + 2) cx = r + 2 + half;
+    }
+    if (cx + half > right) return;
+    markSpans?.add((cx - half, cx + half));
+    _text(canvas, text, Offset(cx, y),
+        TextStyle(
+            fontSize: _directionFontSize,
+            fontWeight: FontWeight.w600,
+            color: fretText));
+  }
+
+  /// 记号符号（制谱基准 同款形状，墨盒登记进重叠探针）：
+  /// - segno：S 形曲线 + 从左下到右上穿过中心的斜线 + 两颗独立的圆点
+  ///   （右上、左下各一颗，不与笔画相连）；segnoSegno = 两个并排；
+  /// - coda：竖长的椭圆 + 十字（十字四端略伸出椭圆，笔画比椭圆粗）；
+  /// - doubleCoda：两个之间留空隙，十字横线把两个椭圆连通。
+  /// [scale] = 1 为常规尺寸（Coda 整盒 20×27、Segno 16×22）。
+  void _drawSign(Canvas canvas, String sign, Offset c, double scale) {
+    final outline = Paint()
+      ..color = fretText
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.6 * scale
+      ..strokeCap = StrokeCap.round;
+    final cross = Paint()
+      ..color = fretText
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.4 * scale
+      ..strokeCap = StrokeCap.round;
+    final fill = Paint()..color = fretText;
+    final isSegno = sign.startsWith('segno');
+    final count = sign == 'segno' || sign == 'coda' ? 1 : 2;
+    final halfW = _signHalfWidth(sign, scale);
+    final halfH = (isSegno ? 11.0 : 13.5) * scale;
+    // 单元主体：Segno 16×22；Coda 椭圆 14×21（竖长；两椭圆间隙 4）。
+    final uw = (isSegno ? 16.0 : 14.0) * scale;
+    final uh = (isSegno ? 22.0 : 21.0) * scale;
+    final gap = (isSegno ? 3.0 : 4.0) * scale;
+    final ext = isSegno ? 0.0 : 3.0 * scale; // 十字伸出量
+    for (var i = 0; i < count; i++) {
+      final ox = c.dx + (i - (count - 1) / 2) * (uw + gap);
+      if (isSegno) {
+        final x0 = ox - uw / 2, y0 = c.dy - halfH;
+        Offset pt(double u, double v) => Offset(x0 + u * uw, y0 + v * uh);
+        final s = Path()
+          ..moveTo(pt(0.80, 0.12).dx, pt(0.80, 0.12).dy)
+          ..cubicTo(
+              pt(0.62, 0.00).dx, pt(0.62, 0.00).dy,
+              pt(0.14, 0.05).dx, pt(0.14, 0.05).dy,
+              pt(0.17, 0.33).dx, pt(0.17, 0.33).dy)
+          ..cubicTo(
+              pt(0.19, 0.56).dx, pt(0.19, 0.56).dy,
+              pt(0.83, 0.44).dx, pt(0.83, 0.44).dy,
+              pt(0.85, 0.70).dx, pt(0.85, 0.70).dy)
+          ..cubicTo(
+              pt(0.87, 0.96).dx, pt(0.87, 0.96).dy,
+              pt(0.40, 1.00).dx, pt(0.40, 1.00).dy,
+              pt(0.18, 0.86).dx, pt(0.18, 0.86).dy);
+        canvas.drawPath(s, outline);
+        canvas.drawLine(pt(0.04, 0.96), pt(0.96, 0.04), outline);
+        // 两颗圆点：右上（S 上弯右侧、斜线之下）、左下（对称）。
+        canvas.drawCircle(pt(0.88, 0.36), 1.9 * scale, fill);
+        canvas.drawCircle(pt(0.12, 0.64), 1.9 * scale, fill);
+      } else {
+        final box =
+            Rect.fromCenter(center: Offset(ox, c.dy), width: uw, height: uh);
+        canvas.drawOval(box, outline);
+        canvas.drawLine(
+            Offset(ox, box.top - ext), Offset(ox, box.bottom + ext), cross);
+        if (i > 0) continue;
+        // 十字横线：单 Coda 左右各伸出 [ext]；双 Coda 从最左伸到最右。
+        final lx = count == 1 ? box.left - ext : c.dx - halfW;
+        final rx = count == 1 ? box.right + ext : c.dx + halfW;
+        canvas.drawLine(Offset(lx, c.dy), Offset(rx, c.dy), cross);
+      }
+    }
+    TabViewDebug.lastPaintedTexts
+        .add(TabPaintedText(sign, c.dx, c.dy, halfW, halfH));
+  }
+
   void _text(Canvas canvas, String s, Offset at, TextStyle style) {
     // 谱面文字统一主题字体（与 ThemeData 全局应用 kUiFontFamily 一致）。
     // 2026-11-16 重叠探针实证：无 family 时测试环境落到 Ahem（每字形
@@ -1475,9 +1695,9 @@ class _PlayheadPainter extends CustomPainter {
     if (playheadBeat == null) return;
     // 变拍号修复（2026-11-19）：measure 反查用实际拍累计表（_beatPos
     // 同款——全局 4 除错小节）。
-    final measure = layout.measureAtBeat(playheadBeat!);
+    final measure = layout.measureAtBeat(playheadBeat);
     final inMeasure =
-        playheadBeat! - layout.linearStarts[measure.clamp(0, rows.last.last)];
+        playheadBeat - layout.linearStarts[measure.clamp(0, rows.last.last)];
     var row = 0, found = false;
     for (var r = 0; r < rows.length && !found; r++) {
       if (rows[r].contains(measure)) {

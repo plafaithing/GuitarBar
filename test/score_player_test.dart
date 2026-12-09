@@ -1,6 +1,9 @@
-import 'dart:typed_data';
+
+import 'dart:async';
 
 import 'package:flutter_soloud/flutter_soloud.dart';
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/audio/score_player.dart';
 import 'package:guitarbar/audio/score_renderer.dart';
@@ -26,6 +29,10 @@ class FakeEngine implements SoundEngine {
   /// loadPcm 抛错开关（验证失败不留脏时长）。
   bool throwOnLoad = false;
 
+  /// loadPcm 的闸门：非 null 时先等它放行再返回（模拟"装载期间页面
+  /// 关闭"的用例）。
+  Completer<void>? loadPcmGate;
+
   /// scheduleAt 最后一次入参（采样调度接线断言用）。
   Duration lastAt = Duration.zero;
   double lastScale = 1;
@@ -42,6 +49,7 @@ class FakeEngine implements SoundEngine {
   Future<AudioSource> loadPcm(Int16List samples) async {
     loadCount++;
     if (throwOnLoad) throw Exception('load failed');
+    await loadPcmGate?.future;
     // AudioSource/SoundHash 构造为 @internal：测试替身必须构造，
     // 局部 ignore（仅本文件）。
     // ignore: invalid_use_of_internal_member
@@ -74,11 +82,15 @@ class FakeEngine implements SoundEngine {
     lastDuration = duration;
     // 全量记录（2026-11-19 Prologue 覆盖诊断用：atTime + duration）。
     scheduleLog.add((atTime, duration));
+    scheduleVolumes.add(volume);
     return const SoundHandle(3);
   }
 
   /// scheduleAt 全量记录（诊断覆盖地图用）。
   final List<(Duration, Duration?)> scheduleLog = [];
+
+  /// 各次 scheduleAt 的入队音量（曲谱播放总音量测试用，2026-12-07）。
+  final List<double> scheduleVolumes = [];
 
   @override
   Duration engineNow() => engineTimeValue;
@@ -129,6 +141,27 @@ class FakeEngine implements SoundEngine {
   void setVoiceVolume(SoundHandle h, double v) =>
       lastVoiceVolume[h.hashCode] = v;
 
+  /// setDeviceKeepAlive 最后一次写入值（播放期间输出设备保持运行）。
+  bool keepAlive = false;
+  int startDeviceCalls = 0;
+
+  /// startDevice 抛错开关（输出设备启动失败的用例）。
+  bool failStartDevice = false;
+
+  /// startDevice 的闸门：非 null 时先等它放行再返回（模拟"启动设备期间
+  /// 被停止"的用例）。
+  Completer<void>? startDeviceGate;
+
+  @override
+  void setDeviceKeepAlive(bool on) => keepAlive = on;
+
+  @override
+  Future<void> startDevice() async {
+    startDeviceCalls++;
+    if (failStartDevice) throw const OutputDeviceStartFailure();
+    await startDeviceGate?.future;
+  }
+
   @override
   Future<void> init() async {}
 
@@ -156,6 +189,17 @@ void main() {
     player.onTick();
     expect(player.positionSeconds.value, 12.5);
     await player.stop(); // 取消 Timer（测试收尾无 pending timer）
+  });
+
+  test('已装载但未起播时 stop：释放音源，不留到进程结束', () async {
+    // 2026-12-09：合成音色装载期间曲谱页关闭——页面不出声并调用 stop，
+    // 此时没有句柄可停，已装载的音源必须直接释放。
+    final engine = FakeEngine();
+    final player = ScorePlayer(engine);
+    await player.load(_score(10));
+    await player.stop();
+    expect(engine.stopCount, 0, reason: '从未起播：没有句柄要停');
+    expect(engine.disposeCount, 1, reason: '已装载的音源被释放');
   });
 
   test('stop：playing 归假、position 归零、句柄被释放；可重新 load 再播（置序回归）',

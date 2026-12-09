@@ -251,8 +251,7 @@ class _NoteButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
-    // 按配色本体的明度判断深浅：theme.dart 的 ColorScheme 明暗与色板是反着
-    // 建的（深色板用 ColorScheme.light），所以不能读 Theme.brightness。
+    // 按配色本体的明度判断深浅：直接与色板同源，不依赖主题的明暗标记。
     final dark = p.ground.computeLuminance() < 0.5;
     // 按钮只显示音名本身（不带八度）：八度对调音没有作用，反而挤小字号。
     final letter = _pitchClass(label);

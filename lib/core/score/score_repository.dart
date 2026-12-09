@@ -183,7 +183,7 @@ class ScoreRepository {
 
   /// 解析器版本升级后的重解析（2026-11-25）：GTP 系谱 ir.version 落后
   /// irParserVersion 时打开曲谱自动调用——复用导入的魔数路由，源文件
-  /// 按 id 从 scores/<id>/ 取，解析结果回写 ir_json/tuning。非 GTP
+  /// 按 id 从 scores/`<id>`/ 取，解析结果回写 ir_json/tuning。非 GTP
   /// （pdf/image 无确定性 IR）或源文件缺失返回 null。
   Future<ScoreIr?> reparseGtp(int id) async {
     final row = await (_db.select(_db.scores)..where((s) => s.id.equals(id)))

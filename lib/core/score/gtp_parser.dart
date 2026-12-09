@@ -48,8 +48,9 @@ Uint8List gpifBytes(Uint8List bytes) {
 /// 最粗（其 tunings 低→高索引），与 GuitarBar IR（string 1 = 最细）相反，
 /// 故 IR string = 6 - gp（2026-10-31 修正，原 gp+1 造成谱面与音高双镜像）。
 /// v1 只取第一轨（多轨文件其余轨忽略），不做反复（repeat）展开。
-/// [sourceName] 源文件名（已知源数据修正的触发条件用——部分 gpx 的
-/// gpif Title 为空，制谱基准 界面显示的是文件名，见 parseGpif 内修正表）。
+/// [sourceName] 源文件名。解析本身不依赖它——此前有一条按文件名触发的
+/// 特例修正（某一份谱第 2 小节的低音位置），2026-12-09 撤除；参数保留
+/// 是因为调用方与测试都在传。
 ScoreIr parseGpxBytes(Uint8List bytes, {String? sourceName}) =>
     parseGpif(utf8.decode(gpifBytes(bytes)), sourceName: sourceName);
 
@@ -241,6 +242,22 @@ ScoreIr parseGpif(String xml, {String? sourceName}) {
         if (v != null) endings.add(v);
       }
     }
+    // 跳转记号（2026-12-07 补齐）：MasterBar → Directions。Target = 记号
+    // 位置（Segno / SegnoSegno / Coda / DoubleCoda / Fine），Jump = 回头
+    // 指令（DaCapo / DaSegno / DaSegnoSegno 及带 AlCoda / AlFine /
+    // AlDoubleCoda 的形式）与"去尾声"（DaCoda / DaDoubleCoda）。名称转
+    // 小驼峰入 IR，按出现顺序。
+    final directions = <String>[];
+    final directionsEl = masterBar.findElements('Directions').firstOrNull;
+    if (directionsEl != null) {
+      for (final d in directionsEl.childElements) {
+        final raw = d.innerText.trim();
+        if ((d.localName == 'Target' || d.localName == 'Jump') &&
+            raw.isNotEmpty) {
+          directions.add('${raw[0].toLowerCase()}${raw.substring(1)}');
+        }
+      }
+    }
     // 延长记号（2026-11-07 制谱基准 对照补完）：MasterBar → Fermatas → Fermata
     //（月下之恋 8 处真值形态：Offset 分数拍位 "2/1"、Type Short/Medium/
     // Long、Length 延长比例 0.46）。
@@ -272,23 +289,10 @@ ScoreIr parseGpif(String xml, {String? sourceName}) {
       _readVoice(
           voice, beatsById, rhythmsById, notesById, tieOrigins, capo, notes);
     }
-    // 已知源数据修正（2026-11-08 用户听感实锤，见 .claude 数据修正原则）：
-    // Like A Star 第 2 小节（index 1）的 6 弦 0 空弦低音 gpif 写在
-    // beat 0.125（十六分错位）——制谱基准 显示/听感中它与同小节 `<12>` 泛音
-    // 同拍（beat 0.0，低音与泛音同时发声，随后连线到 2 品 tap 实音）。
-    // 触发条件用**源文件名**（该 gpif 的 Title 本为空，制谱基准 界面显示的是
-    // 文件名；ir.title 不可用）。特例修正：该位置 beat → 0.0。
-    if (sourceName != null &&
-        sourceName.contains('Like A Star') &&
-        measureIndex == 1) {
-      for (var i = 0; i < notes.length; i++) {
-        final n = notes[i];
-        if (n.string == 6 && n.fret == 0 && (n.beat - 0.125).abs() < 1e-6) {
-          notes[i] = n.copyWith(beat: 0.0);
-          break;
-        }
-      }
-    }
+    // （此处曾有一条"已知源数据修正"：把 Like A Star 第 2 小节 6 弦空弦
+    // 低音从 0.125 拍挪到 0 拍。2026-12-09 用户对照同一份谱的第 83 小节
+    // ——两个小节在文件里写法完全相同——确认第 83 小节的位置是对的，第
+    // 2 小节应与它一致，修正已撤除。）
     measures.add(MeasureIr(
         index: measureIndex++,
         confidence: 0,
@@ -298,7 +302,8 @@ ScoreIr parseGpif(String xml, {String? sourceName}) {
         repeatEnd: repeatEnd,
         repeatCount: repeatCount,
         endings: endings,
-        fermatas: fermatas));
+        fermatas: fermatas,
+        directions: directions));
   }
   if (measures.isEmpty) throw const FormatException('gpif 无小节');
 
@@ -436,9 +441,19 @@ void _readVoice(
     // Beat 级标注（2026-10-31 走查补齐；Like A Star 实测结构）：
     // <Arpeggio>Down</Arpeggio>（Beat 子元素）、Brush/PickStroke
     // （Beat Properties，<Direction>Up|Down</Direction>）。挂该拍全部音。
+    //
+    // 扫弦与琶音的方向按文件格式的方向定义换算（2026-12-07 核对）：文件
+    // 里 Down = 向下扫（手从低音弦扫向高音弦，低音弦先响），Up = 向上扫。
+    // IR 的 brush / arpeggio 记的是**六线谱上箭头的朝向**：高音弦在谱面
+    // 上方，向下扫在谱面上是从下往上走的 → 箭头尖端朝上 'up'；向上扫
+    // → 'down'。两者是同一个方向定义，换算一致。
+    // 另：扫弦属性 / 琶音元素**存在**时，只有值为 Up 才是向上扫，其余
+    // 取值（未知值、空、缺少 Direction）一律按向下扫处理。拨片方向
+    // （PickStroke 属性）也是同一个 Direction 取值，换算相同。
     final arpeggioEl = beat.findElements('Arpeggio').firstOrNull;
-    final arpeggio =
-        arpeggioEl == null ? null : _upDown(arpeggioEl.innerText);
+    final arpeggio = arpeggioEl == null
+        ? null
+        : (arpeggioEl.innerText.trim() == 'Up' ? 'down' : 'up');
     String? brush;
     String? pickStroke;
     final beatProps = _child(beat, 'Properties');
@@ -446,10 +461,17 @@ void _readVoice(
       for (final prop in beatProps.findElements('Property')) {
         switch (prop.getAttribute('name')) {
           case 'Brush':
-            brush = _upDown(_childText(prop, 'Direction') ?? '');
+            // 方向换算见上方（文件 Down = 向下扫 → 'up'；只有 Up 是向上扫）。
+            brush = (_childText(prop, 'Direction') ?? '').trim() == 'Up'
+                ? 'down'
+                : 'up';
             break;
           case 'PickStroke':
-            pickStroke = _upDown(_childText(prop, 'Direction') ?? '');
+            // 拨片方向与扫弦是同一个方向定义、同一种换算（2026-12-08 审查
+            // 修正：此前原样读入，同一个 Up 在扫弦与拨片上画成相反的箭头）。
+            pickStroke = (_childText(prop, 'Direction') ?? '').trim() == 'Up'
+                ? 'down'
+                : 'up';
             break;
         }
       }
@@ -703,14 +725,6 @@ class _NoteMarks {
 bool _propEnabled(XmlElement note, String name) => note
     .findAllElements('Property')
     .any((p) => p.getAttribute('name') == name && p.findElements('Enable').isNotEmpty);
-
-/// gpif 方向值（"Up"/"Down"）→ 小写规范形；空/未知返回 null。
-String? _upDown(String raw) {
-  final t = raw.trim().toLowerCase();
-  if (t == 'up') return 'up';
-  if (t == 'down') return 'down';
-  return null;
-}
 
 _NoteMarks _noteMarks(XmlElement note) {
   final m = _NoteMarks();

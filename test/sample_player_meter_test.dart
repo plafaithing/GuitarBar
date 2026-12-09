@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/audio/sample_bank.dart';
 import 'package:guitarbar/audio/sample_player.dart';
+import 'package:guitarbar/audio/play_metronome.dart';
 import 'package:guitarbar/audio/score_renderer.dart';
 import 'package:guitarbar/core/score/score_ir.dart';
 import 'package:guitarbar/ui/scores/tab_layout.dart';
@@ -61,7 +62,7 @@ void main() {
     final engine = FakeEngine();
     final bank = SteelSampleBank(engine, assetLoader: (_) async => ByteData(4));
     final player = SampleScorePlayer(engine, bank)
-      ..metronomeOn = false; // 本测试聚焦音符调度；count-in/打点另测
+      ..tickMode = TickMode.off; // 本测试聚焦音符调度；count-in/打点另测
     final ok = await player.play(ir68());
     expect(ok, isTrue);
     // 全曲驱动（0.5s 步进推引擎时钟 → 前瞻窗口全部调度入 log）。
@@ -162,7 +163,7 @@ void main() {
     final engine = FakeEngine();
     final bank = SteelSampleBank(engine, assetLoader: (_) async => ByteData(4));
     final player = SampleScorePlayer(engine, bank)
-      ..metronomeOn = false; // 本测试聚焦音符调度；count-in/打点另测
+      ..tickMode = TickMode.off; // 本测试聚焦音符调度；count-in/打点另测
     expect(await player.play(ir), isTrue);
     for (var t = 0.0; t <= player.durationSeconds; t += 0.5) {
       engine.engineTimeValue = Duration(microseconds: (t * 1e6).round());
@@ -209,7 +210,7 @@ void main() {
     final engine = FakeEngine();
     final bank = SteelSampleBank(engine, assetLoader: (_) async => ByteData(4));
     final player = SampleScorePlayer(engine, bank)
-      ..metronomeOn = false; // 本测试聚焦音符调度；count-in/打点另测
+      ..tickMode = TickMode.off; // 本测试聚焦音符调度；count-in/打点另测
     expect(await player.play(ir), isTrue);
     for (var t = 0.0; t <= player.durationSeconds; t += 0.5) {
       engine.engineTimeValue = Duration(microseconds: (t * 1e6).round());
@@ -254,7 +255,7 @@ void main() {
     final engine = FakeEngine();
     final bank = SteelSampleBank(engine, assetLoader: (_) async => ByteData(4));
     final player = SampleScorePlayer(engine, bank)
-      ..metronomeOn = false; // 本测试聚焦音符调度；count-in/打点另测
+      ..tickMode = TickMode.off; // 本测试聚焦音符调度；count-in/打点另测
     expect(await player.play(ir), isTrue);
     player.setRate(0.85);
     player.loopA = 0;

@@ -9,6 +9,7 @@ import '../../core/vision/vision_model.dart';
 import '../../data/database.dart';
 import '../gbar_background.dart';
 import '../theme.dart';
+import '../tip_bar.dart';
 
 /// 识谱模型配置：卡片列表，可增删改、单选启用、测试连接。
 /// key 本地存储不上传（设计文档 §8）。
@@ -168,9 +169,9 @@ class _VisionModelsPageState extends State<VisionModelsPage> {
       await client.complete(
           baseUrl: c.baseUrl, apiKey: c.apiKey, model: c.model,
           prompt: 'ping', png: png);
-      messenger.showSnackBar(const SnackBar(content: Text('连接成功')));
+      messenger.showSnackBar(tipBar(Text('连接成功')));
     } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('失败：$e')));
+      messenger.showSnackBar(tipBar(Text('失败：$e')));
     } finally {
       client.close();
       if (mounted) setState(() => _testing.remove(c.id));

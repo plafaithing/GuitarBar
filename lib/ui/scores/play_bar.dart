@@ -1,6 +1,6 @@
-import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter/material.dart';
 
+import '../../audio/play_metronome.dart';
 import '../theme.dart';
 
 /// 播放控制条（v1：播放/暂停/停止 + 进度；变速/AB/多轨为 M5）。
@@ -25,10 +25,12 @@ class PlayBar extends StatefulWidget {
       this.progressiveOn,
       this.onToggleProgressive,
       this.busy = false,
-      this.metronomeOn = false,
-      this.onToggleMetronome,
+      this.tickMode = TickMode.off,
+      this.onToggleTickMode,
       this.tickBeat,
-      this.tickPerBar});
+      this.tickPerBar,
+      this.volume,
+      this.onVolumeChanged});
   final bool playing;
 
   /// 暂停中（playing 仍为真）：主按钮显示 play（恢复语义）。
@@ -64,15 +66,21 @@ class PlayBar extends StatefulWidget {
   /// 并禁点（onPressed: null），视觉与交互一致。
   final bool busy;
 
-  /// 播放打点（2026-12-01 跟练）：开关状态与回调。开关是"下次播放的
-  /// 偏好"，未播放时也显示（12-02 用户实测：未播放时开关消失不合理）。
-  final bool metronomeOn;
-  final VoidCallback? onToggleMetronome;
+  /// 播放打点模式（2026-12-01 跟练；12-07 改三选）与循环切换回调。模式
+  /// 是"下次播放的偏好"，未播放时也显示（12-02 用户实测：未播放时开关
+  /// 消失不合理）。
+  final TickMode tickMode;
+  final VoidCallback? onToggleTickMode;
 
   /// 视觉打点（形态 A·灯排）：当前拍在小节内的位（0 基；-1 无；-2 =
   /// count-in 预备中全闪）与每小节拍数。null = 不显示灯排。
   final ValueNotifier<int>? tickBeat;
   final ValueNotifier<int>? tickPerBar;
+
+  /// 曲谱播放音量（0–1）与调整回调（2026-12-08 用户需求：放在曲谱页里，
+  /// 随时可调，不必切到设置页）。null = 不显示音量按钮。
+  final double? volume;
+  final ValueChanged<double>? onVolumeChanged;
 
   @override
   State<PlayBar> createState() => _PlayBarState();
@@ -82,6 +90,95 @@ class _PlayBarState extends State<PlayBar> {
   /// 拖动中的临时值（0-1 比例）：非空时进度条显示它而非实时 position，
   /// 50ms tick 的回拉被压制；松手 seek 后清空回归实时。
   double? _dragRatio;
+
+  /// 音量按钮的位置锚点：竖向滑杆从它正上方弹出。
+  final _volumeKey = GlobalKey();
+
+  OverlayEntry? _volumeEntry;
+
+  @override
+  void dispose() {
+    _closeVolume();
+    super.dispose();
+  }
+
+  void _closeVolume() {
+    _volumeEntry?.remove();
+    _volumeEntry = null;
+  }
+
+  /// 音量滑杆（2026-12-08 用户需求，参照常见视频播放器的音量键）：点
+  /// 音量按钮，在按钮**正上方**弹出一条竖向滑杆——浮层实现，不占播放
+  /// 条的位置；拖动即时生效，点别处关闭。
+  void _toggleVolume() {
+    if (_volumeEntry != null) {
+      _closeVolume();
+      return;
+    }
+    final overlay = Overlay.of(context);
+    final overlayBox = overlay.context.findRenderObject() as RenderBox;
+    final button = _volumeKey.currentContext!.findRenderObject() as RenderBox;
+    final origin = button.localToGlobal(Offset.zero, ancestor: overlayBox);
+    // 面板底边停在播放条上沿之上（留一点间隙），不压在播放条上。
+    final barTop = (context.findRenderObject() as RenderBox)
+        .localToGlobal(Offset.zero, ancestor: overlayBox)
+        .dy;
+    final p = context.palette;
+    // 按色板本身判断深浅：与配色直接同源。
+    final dark = identical(p, darkPalette);
+    const width = 36.0;
+    const height = 116.0;
+    _volumeEntry = OverlayEntry(
+      builder: (context) => Stack(children: [
+        // 透明的全屏层：点 anywhere 关闭滑杆。
+        Positioned.fill(
+          child: GestureDetector(
+              behavior: HitTestBehavior.opaque, onTap: _closeVolume),
+        ),
+        // 音量面板（2026-12-09 用户："当前音量条我都看不到了"，参照常见
+        // 视频播放器的音量面板重做）：不透明的面板底 + 描边 + 投影，能从
+        // 页面背景里分出来；顶部居中显示当前音量（百分数，不带 % 号），
+        // 下面是竖向滑杆。未填充的轨道必须用与面板反差大的颜色——系统
+        // 滑杆的默认色与面板底色几乎相同，音量低时大半条轨道看不见。
+        Positioned(
+          left: origin.dx + button.size.width / 2 - width / 2,
+          // 窗口很矮、放不下整块面板时，贴着屏幕上沿显示（不跑到屏幕外）。
+          top: barTop < height + 12 ? 6 : barTop - height - 6,
+          width: width,
+          height: height,
+          child: Material(
+            type: MaterialType.transparency,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: p.surface,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: p.controlBorder),
+                boxShadow: [
+                  BoxShadow(
+                      color: Colors.black.withValues(alpha: dark ? 0.5 : 0.18),
+                      blurRadius: 12,
+                      offset: const Offset(0, 4)),
+                ],
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(8),
+                child: _VolumeSlider(
+                  value: widget.volume ?? 0,
+                  color: p.dataHue,
+                  // 未填充轨道：暗色主题用接近白色的墨色，浅色主题用中灰。
+                  // 未填充轨道：暗色主题用接近白色的墨色，浅色主题用中灰。
+                  // 必须是不透明色——带透明度时叠在面板上会变暗。
+                  trackColor: dark ? p.ink : p.muted,
+                  onChanged: widget.onVolumeChanged ?? (_) {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      ]),
+    );
+    overlay.insert(_volumeEntry!);
+  }
 
   /// 速度下拉（2026-11-10 用户需求：**播放中实时变速**——0.25-2.0 八档
   /// 精调；KS 降级路径在 detail page 里重渲染接续）。
@@ -227,18 +324,45 @@ class _PlayBarState extends State<PlayBar> {
                         color: (w.loopA != null && w.loopB != null)
                             ? p.muted
                             : p.muted.withValues(alpha: 0.4))),
-          // 播放打点开关（2026-12-01）：默认开，恒显示（未播放也可先选好）。
-          if (w.onToggleMetronome != null)
+          // 曲谱播放音量（2026-12-08 用户需求：在曲谱页里随时可调）：点
+          // 按钮在它正上方弹出竖向滑杆，拖动即时生效，点别处关闭。
+          if (w.volume != null)
             IconButton(
-                tooltip: '播放打点（节拍随谱面拍号/变速跟随）',
+                key: _volumeKey,
+                tooltip: '曲谱播放音量 ${(w.volume! * 100).round()}%（点击调整）',
                 visualDensity: VisualDensity.compact,
-                onPressed: w.onToggleMetronome,
+                onPressed: w.onVolumeChanged == null ? null : _toggleVolume,
                 icon: Icon(
-                    w.metronomeOn
-                        ? Icons.av_timer
-                        : Icons.av_timer_outlined,
+                    w.volume! <= 0
+                        ? Icons.volume_off
+                        : w.volume! < 0.5
+                            ? Icons.volume_down
+                            : Icons.volume_up,
                     size: 20,
-                    color: w.metronomeOn ? p.dataHue : p.muted)),
+                    color: p.muted)),
+          // 播放打点三选（2026-12-07 用户需求：原开/关改三态，同一个
+          // 按钮循环切换，不新增控件）：关 → 仅视觉 → 声音+视觉。
+          // 图标：关 = 空心节拍器（灰）；仅视觉 = 眼睛（亮）；声音+视觉
+          // = 实心节拍器（亮）。恒显示（未播放也可先选好）。
+          if (w.onToggleTickMode != null)
+            IconButton(
+                tooltip: switch (w.tickMode) {
+                  TickMode.off => '播放打点：关（点击切换为仅视觉）',
+                  TickMode.visual => '播放打点：仅视觉（点击切换为声音+视觉）',
+                  TickMode.full => '播放打点：声音+视觉（点击关闭）',
+                },
+                visualDensity: VisualDensity.compact,
+                onPressed: w.onToggleTickMode,
+                icon: Icon(
+                    switch (w.tickMode) {
+                      TickMode.off => Icons.av_timer_outlined,
+                      TickMode.visual => Icons.visibility_outlined,
+                      TickMode.full => Icons.av_timer,
+                    },
+                    size: 20,
+                    color: w.tickMode == TickMode.off
+                        ? p.muted
+                        : p.dataHue)),
           // 视觉打点灯排（形态 A，用户定稿）：每拍亮一灯——小节首拍红
           //（重音）其余黄（强拍）；count-in 预备中全闪。
           if (w.tickBeat != null && w.tickPerBar != null)
@@ -254,6 +378,85 @@ class _PlayBarState extends State<PlayBar> {
         ]),
       ),
     );
+  }
+}
+
+/// 竖向音量滑杆（浮层里用）：顶部是当前音量的数字，下面把一条系统滑杆
+/// 旋转 90°，下端是小音量。拖动中用本地值即时显示（浮层不会随播放条的
+/// 重建而刷新），每次变化都通知 [onChanged]。
+///
+/// 尺寸与配色（用户 2026-12-09 实测定）：圆钮默认半径 10，缩到 6（小
+/// 40%）；不再整体缩放滑杆（整体缩到 80% 时圆钮比轨道还细、轨道更短）。
+/// [trackColor] 是未填充轨道的颜色，由面板按主题给出，保证与面板底色
+/// 反差明显。
+class _VolumeSlider extends StatefulWidget {
+  const _VolumeSlider(
+      {required this.value,
+      required this.color,
+      required this.trackColor,
+      required this.onChanged});
+  final double value;
+
+  /// 数据色：已填充的轨道和圆钮。
+  final Color color;
+
+  /// 未填充轨道的颜色。
+  final Color trackColor;
+  final ValueChanged<double> onChanged;
+
+  @override
+  State<_VolumeSlider> createState() => _VolumeSliderState();
+}
+
+class _VolumeSliderState extends State<_VolumeSlider> {
+  late double _value = widget.value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(children: [
+      // 占满面板宽度并居中：数字较宽（如 100）时也不偏到一边。
+      SizedBox(
+        width: double.infinity,
+        child: Text('${(_value * 100).round()}',
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.labelMedium!.copyWith(
+                color: context.palette.ink, fontWeight: FontWeight.w600)),
+      ),
+      const SizedBox(height: 4),
+      Expanded(
+        child: RotatedBox(
+          quarterTurns: 3, // 左端（小音量）转到下方
+          child: SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 4,
+              activeTrackColor: widget.color,
+              inactiveTrackColor: widget.trackColor,
+              thumbColor: widget.color,
+              // 圆钮不带投影描边（参考样式是纯色圆点，与下方已填充的轨道
+              // 连成一体）。
+              thumbShape: const RoundSliderThumbShape(
+                  enabledThumbRadius: 6,
+                  disabledThumbRadius: 6,
+                  elevation: 0,
+                  pressedElevation: 0),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
+              overlayColor: widget.color.withValues(alpha: 0.12),
+              // 音量数字已显示在上方，拖动时不再弹出系统气泡。
+              showValueIndicator: ShowValueIndicator.never,
+            ),
+            child: Slider(
+              // 不额外留空：轨道尽量占满面板（两端按圆钮半径留出即可）。
+              padding: EdgeInsets.zero,
+              value: _value,
+              onChanged: (v) {
+                setState(() => _value = v);
+                widget.onChanged(v);
+              },
+            ),
+          ),
+        ),
+      ),
+    ]);
   }
 }
 

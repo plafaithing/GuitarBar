@@ -85,6 +85,34 @@ void main() {
     expect(a.pcm, isNot(c.pcm));
   });
 
+  test('跳转后展开序长度可与线性小节数相同：仍须带展开元数据', () {
+    // | Segno A | Fine B | C（D.S. al Fine） | D | E → 播放 A B C A B。
+    // 播放小节数（5）恰好等于线性小节数，但第 4、5 个播放小节是 A、B
+    // 而不是 D、E——不能只按长度判断"有没有反复结构"。
+    const note = NoteIr(beat: 0, duration: 1, string: 6, fret: 0,
+        technique: null, confidence: null);
+    MeasureIr bar(int index, [List<String> dirs = const []]) => MeasureIr(
+        index: index, confidence: 1, failed: false, notes: const [note],
+        directions: dirs);
+    final r = renderScore(ScoreIr(
+        version: 1, title: 'T', tempo: 60, timeSignature: '4/4',
+        tuning: const ['E2', 'A2', 'D3', 'G3', 'B3', 'E4'], capo: 0,
+        tracks: [
+          TrackIr(name: '主旋律', measures: [
+            bar(0, ['segno']),
+            bar(1, ['fine']),
+            bar(2, ['daSegnoAlFine']),
+            bar(3),
+            bar(4),
+          ]),
+        ]));
+    expect(r.order, [0, 1, 2, 0, 1]);
+    expect(r.orderStarts, [0, 4, 8, 12, 16]);
+    // 回头重奏的 A 在 12s 处发声；D、E 不发声（总长到 B 的重奏为止）。
+    expect(r.pcm.sublist(12 * sr, 13 * sr).any((v) => v.abs() > 1000), isTrue);
+    expect(r.seconds, closeTo(18.2, 0.1));
+  });
+
   test('failed 小节跳过渲染（违约夹具：failed 且带 notes）', () {
     final irFailed = ScoreIr(
         version: 1, title: 'T', tempo: 60, timeSignature: '4/4',

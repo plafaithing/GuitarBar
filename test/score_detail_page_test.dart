@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -9,11 +10,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/audio/sample_bank.dart';
 import 'package:guitarbar/audio/sample_player.dart';
+import 'package:guitarbar/audio/play_metronome.dart';
 import 'package:guitarbar/audio/score_player.dart';
 import 'package:guitarbar/core/score/score_files.dart';
 import 'package:guitarbar/core/score/score_ir.dart';
 import 'package:guitarbar/core/score/score_repository.dart';
 import 'package:guitarbar/data/database.dart';
+import 'package:guitarbar/state/theme_settings.dart';
 import 'package:guitarbar/state/tuning_jump.dart';
 import 'package:guitarbar/state/tuning_state.dart';
 import 'package:provider/provider.dart';
@@ -23,6 +26,19 @@ import 'package:guitarbar/ui/theme.dart';
 import 'package:path/path.dart' as p;
 
 import 'score_player_test.dart' show FakeEngine;
+
+/// 记录"自动重新解析"被调用次数的仓库（测试用）。
+class _SpyRepo extends ScoreRepository {
+  _SpyRepo(super.db, super.files);
+
+  var reparseCalls = 0;
+
+  @override
+  Future<ScoreIr?> reparseGtp(int id) {
+    reparseCalls++;
+    return super.reparseGtp(id);
+  }
+}
 
 void main() {
   testWidgets('坏 IR 按未识谱降级：页面不崩，AppBar 显示曲名', (tester) async {
@@ -45,6 +61,7 @@ void main() {
     await tester.pumpWidget(MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => TuningState(db)..load()),
+        ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
       ],
       child: MaterialApp(
       theme: GuitarBarTheme.light(),
@@ -76,6 +93,7 @@ void main() {
     await tester.pumpWidget(MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => TuningState(db)..load()),
+        ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
       ],
       child: MaterialApp(
       theme: GuitarBarTheme.light(),
@@ -138,6 +156,7 @@ void main() {
     await tester.pumpWidget(MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => TuningState(db)..load()),
+        ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
       ],
       child: MaterialApp(
       theme: GuitarBarTheme.light(),
@@ -185,6 +204,7 @@ void main() {
     await tester.pumpWidget(MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => TuningState(db)..load()),
+        ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
       ],
       child: MaterialApp(
       theme: GuitarBarTheme.light(),
@@ -241,11 +261,12 @@ void main() {
     final sampleBank =
         SteelSampleBank(sampleEngine, assetLoader: (_) async => ByteData(4));
     final samplePlayer = SampleScorePlayer(sampleEngine, sampleBank)
-      ..metronomeOn = false;
+      ..tickMode = TickMode.off;
     final ksPlayer = ScorePlayer(ksEngine);
     await tester.pumpWidget(MultiProvider(
         providers: [
           ChangeNotifierProvider(create: (_) => TuningState(db)..load()),
+          ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
         ],
         child: MaterialApp(
             theme: GuitarBarTheme.light(),
@@ -336,11 +357,12 @@ void main() {
     final samplePlayer = SampleScorePlayer(
         sampleEngine,
         SteelSampleBank(sampleEngine, assetLoader: (_) async => ByteData(4)))
-      ..metronomeOn = false;
+      ..tickMode = TickMode.off;
     final ksPlayer = ScorePlayer(FakeEngine());
     await tester.pumpWidget(MultiProvider(
         providers: [
           ChangeNotifierProvider(create: (_) => TuningState(db)..load()),
+          ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
         ],
         child: MaterialApp(
             theme: GuitarBarTheme.light(),
@@ -375,12 +397,16 @@ void main() {
         FakeEngine ksEngine,
         ScorePlayer ks,
       })> pumpLoopPage(WidgetTester tester,
-      {Future<ByteData> Function(String)? sampleLoader}) async {
-    final db = AppDatabase(NativeDatabase.memory());
+      {Future<ByteData> Function(String)? sampleLoader,
+      AppDatabase? db,
+      Completer<void>? startDeviceGate,
+      Completer<void>? ksLoadGate})
+      async {
+    final dbUsed = db ?? AppDatabase(NativeDatabase.memory());
     final tmp = Directory.systemTemp.createTempSync('scoredetail');
     addTearDown(() {
       tmp.deleteSync(recursive: true);
-      db.close();
+      dbUsed.close();
     });
     final ir = ScoreIr(
         version: 1,
@@ -403,28 +429,43 @@ void main() {
                   ]),
           ]),
         ]);
-    final id = await db.into(db.scores).insert(ScoresCompanion.insert(
+    final id = await dbUsed.into(dbUsed.scores).insert(ScoresCompanion.insert(
         title: 'AB谱',
         sourceType: 'gtp',
         sourcePath: '',
         irJson: Value(jsonEncode(ir.toJson()))));
-    final sampleEngine = FakeEngine();
+    final sampleEngine = FakeEngine()..startDeviceGate = startDeviceGate;
     final samplePlayer = SampleScorePlayer(
         sampleEngine,
         SteelSampleBank(sampleEngine,
             assetLoader: sampleLoader ?? (_) async => ByteData(4)))
-      ..metronomeOn = false;
-    final ksEngine = FakeEngine();
+      ..tickMode = TickMode.off;
+    final ksEngine = FakeEngine()..loadPcmGate = ksLoadGate;
     final ksPlayer = ScorePlayer(ksEngine);
+    // 页面通过 Provider 取数据库读播放设置（打点模式、预备拍、音量）。
+    // 此前测试壳没有提供数据库，页面读设置时异常被吞、设置从未生效
+    // （12-07 补上）。未外部传入数据库时，预先存入"打点关"——与这些
+    // 用例原先的实际行为（打点关、无预备拍）保持一致。
+    if (db == null) {
+      await dbUsed.into(dbUsed.settings).insertOnConflictUpdate(
+          SettingsCompanion.insert(key: 'playMetronome', value: '0'));
+    }
+    // 曲谱页从 ThemeSettingsState 取曲谱播放音量（个人中心把它读进内存）。
+    final theme = ThemeSettingsState(dbUsed);
+    await theme.load();
     await tester.pumpWidget(MultiProvider(
         providers: [
-          ChangeNotifierProvider(create: (_) => TuningState(db)..load()),
+          Provider<AppDatabase>.value(value: dbUsed),
+          ChangeNotifierProvider(
+              create: (_) => TuningState(dbUsed)..load()),
+          ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
         ],
         child: MaterialApp(
             theme: GuitarBarTheme.light(),
             home: ScoreDetailPage(
                 scoreId: id,
-                repoFactory: () => ScoreRepository(db, ScoreFiles(tmp)),
+                repoFactory: () =>
+                    ScoreRepository(dbUsed, ScoreFiles(tmp)),
                 players: (sample: samplePlayer, ks: ksPlayer)))));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
@@ -435,6 +476,46 @@ void main() {
       ks: ksPlayer,
     );
   }
+
+  testWidgets('起播等待输出设备时关闭曲谱页：不降级到合成音色出声', (tester) async {
+    // 2026-12-09 独立测试发现：起播的预载 / 等待设备期间页面被关闭时，
+    // 采样播放器以 false 返回，页面此前一律当成"采样不可用"去降级——
+    // 结果在已经退出的页面上用合成音色重新出声。
+    final gate = Completer<void>();
+    final p = await pumpLoopPage(tester, startDeviceGate: gate);
+    await tester.tap(find.byIcon(Icons.play_arrow));
+    // 等起播走到"正在等设备启动"这一步。
+    while (p.sampleEngine.startDeviceCalls == 0) {
+      await tester.pump();
+    }
+    // 关闭页面（dispose 会停掉采样播放器），之后设备才启动完成。
+    await tester.pumpWidget(const SizedBox());
+    gate.complete();
+    await tester.pump();
+    expect(p.ksEngine.loadCount, 0, reason: '不应降级到合成音色');
+    expect(p.ksEngine.playCount, 0, reason: '已退出的页面不应出声');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('合成音色装载期间关闭曲谱页：不出声，并释放已装载的音色', (tester) async {
+    // 2026-12-09 独立测试发现：采样不可用降级到合成音色后，装载期间
+    // 页面被关闭——此前的"页面已关闭就不出声"会让刚装载的音色没人释放。
+    final gate = Completer<void>();
+    final p = await pumpLoopPage(tester,
+        sampleLoader: (_) async => throw Exception('missing'), ksLoadGate: gate);
+    await tester.tap(find.byIcon(Icons.play_arrow));
+    // 等降级走到"正在装载合成音色"这一步。
+    while (p.ksEngine.loadCount == 0) {
+      await tester.pump();
+    }
+    // 关闭页面，之后装载才完成。
+    await tester.pumpWidget(const SizedBox());
+    gate.complete();
+    await tester.pump();
+    expect(p.ksEngine.playCount, 0, reason: '已退出的页面不应出声');
+    expect(p.ksEngine.disposeCount, 1, reason: '已装载的合成音色被释放');
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('播放并停止后没有新插针：再点播放从曲首开始，设 A 也取曲首（不残留上次起播点）',
       (tester) async {
@@ -503,6 +584,135 @@ void main() {
     expect(p.sample.loopA, 0.0, reason: 'A 保持不变');
   });
 
+  testWidgets('打点按钮三选循环：声音+视觉 → 仅视觉 → 关 → 声音+视觉，选择被记住',
+      (tester) async {
+    // 2026-12-07 用户需求：改造现有按钮为三选，不新增控件。
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    final p = await pumpLoopPage(tester, db: db);
+    Future<String?> stored() async =>
+        (await (db.select(db.settings)
+                  ..where((t) => t.key.equals('playMetronome')))
+            .getSingleOrNull())
+            ?.value;
+    // 打开曲谱页：缺省 = 声音+视觉（沿用旧默认）。
+    expect(p.sample.tickMode, TickMode.full);
+    // 循环顺序（用户定）：关 → 仅视觉 → 声音+视觉 → 关。
+    // 声音+视觉 → 关。
+    await tester.tap(find.byIcon(Icons.av_timer));
+    await tester.pumpAndSettle();
+    expect(p.sample.tickMode, TickMode.off);
+    expect(await stored(), '0');
+    // 关 → 仅视觉。
+    await tester.tap(find.byIcon(Icons.av_timer_outlined));
+    await tester.pumpAndSettle();
+    expect(p.sample.tickMode, TickMode.visual);
+    expect(await stored(), 'visual');
+    // 仅视觉 → 声音+视觉。
+    await tester.tap(find.byIcon(Icons.visibility_outlined));
+    await tester.pumpAndSettle();
+    expect(p.sample.tickMode, TickMode.full);
+    expect(await stored(), '1');
+  });
+
+  testWidgets('手动编辑过的曲谱：解析器版本升级后不自动重新解析（编辑结果优先）',
+      (tester) async {
+    // 2026-12-08 审查修正：缓存里的解析结果版本号落后时，打开曲谱会自动
+    // 重新解析。手动编辑保存的结果版本号不变，重新解析会把编辑冲掉——
+    // 有手动改过的小节（confidence == 1）就不重新解析。
+    final db = AppDatabase(NativeDatabase.memory());
+    final tmp = Directory.systemTemp.createTempSync('scoredetail');
+    addTearDown(() {
+      tmp.deleteSync(recursive: true);
+      db.close();
+    });
+    ScoreIr cached(double confidence) => ScoreIr(
+        version: irParserVersion - 1,
+        title: 'T',
+        tempo: 90,
+        timeSignature: '4/4',
+        tuning: const ['E2', 'A2', 'D3', 'G3', 'B3', 'E4'],
+        capo: 0,
+        tracks: [
+          TrackIr(name: 'T', measures: [
+            MeasureIr(index: 0, confidence: confidence, failed: false, notes: [
+              NoteIr(beat: 0, duration: 1, string: 1, fret: 0),
+            ]),
+          ]),
+        ]);
+    Future<int> add(String title, ScoreIr ir) =>
+        db.into(db.scores).insert(ScoresCompanion.insert(
+            title: title,
+            sourceType: 'gtp',
+            sourcePath: 'scores/0/source.gp5',
+            irJson: Value(jsonEncode(ir.toJson()))));
+    final editedId = await add('改过', cached(1));
+    final plainId = await add('没改过', cached(0.9));
+    final repo = _SpyRepo(db, ScoreFiles(tmp));
+    Future<void> open(int id) async {
+      await tester.pumpWidget(MultiProvider(
+          providers: [
+            ChangeNotifierProvider(create: (_) => TuningState(db)..load()),
+          ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
+          ],
+          child: MaterialApp(
+              theme: GuitarBarTheme.light(),
+              home: ScoreDetailPage(
+                  key: UniqueKey(), scoreId: id, repoFactory: () => repo))));
+      await tester.pumpAndSettle();
+    }
+
+    await open(editedId);
+    expect(repo.reparseCalls, 0, reason: '手动编辑过的谱不重新解析');
+    // 对照：没有手动编辑的谱照常重新解析。
+    await open(plainId);
+    expect(repo.reparseCalls, 1);
+  });
+
+  testWidgets('曲谱播放音量在播放条上：打开时读已存的音量，点按钮在它上方弹出竖向滑杆，调整即时生效并保存',
+      (tester) async {
+    // 2026-12-08 用户需求：音量要在曲谱页里随时可调，不放设置页；点音量
+    // 按钮后变成一条向上的拖动条（常见视频播放器的做法），不占播放条位置。
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    await db.into(db.settings).insertOnConflictUpdate(
+        SettingsCompanion.insert(key: 'scoreVolume', value: '0.300'));
+    final p = await pumpLoopPage(tester, db: db);
+    expect(p.sample.volume, closeTo(0.3, 1e-9));
+    expect(p.ks.volume, closeTo(0.3, 1e-9), reason: '合成音色兜底路径同样生效');
+    // 页面上另有别的滑杆，这里只找竖向音量滑杆（旋转过的那一个）。
+    final volumeSlider = find.ancestor(
+        of: find.byType(Slider), matching: find.byType(RotatedBox));
+    expect(volumeSlider, findsNothing, reason: '滑杆平时不显示');
+
+    // 点音量按钮（已存 0.3，图标是"低音量"）→ 按钮上方出现竖向滑杆。
+    await tester.tap(find.byIcon(Icons.volume_down));
+    await tester.pumpAndSettle();
+    expect(volumeSlider, findsOneWidget);
+    // 滑杆在按钮上方、与按钮左右对齐。
+    final button = tester.getRect(find.byIcon(Icons.volume_down));
+    final slider = tester.getRect(volumeSlider);
+    expect(slider.bottom, lessThanOrEqualTo(button.top));
+    expect((slider.center.dx - button.center.dx).abs(), lessThan(2));
+    // 点在滑杆从下往上约 70% 的高度处。滑杆整体缩到 80%、两端有滑块的
+    // 留白，落点比 0.7 略高（实测约 0.83）；只断言它确实被调高了。
+    await tester.tapAt(Offset(slider.center.dx, slider.bottom - slider.height * 0.7));
+    await tester.pumpAndSettle();
+    expect(volumeSlider, findsOneWidget, reason: '调整后滑杆保持显示');
+    expect(p.sample.volume, inInclusiveRange(0.6, 0.95));
+    expect(p.ks.volume, p.sample.volume);
+    final saved = await (db.select(db.settings)
+          ..where((t) => t.key.equals('scoreVolume')))
+        .getSingleOrNull();
+    // 保存时保留三位小数。
+    expect(double.parse(saved!.value), closeTo(p.sample.volume, 0.001),
+        reason: '音量要保存，下次打开仍在');
+    // 点别处关闭滑杆。
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(volumeSlider, findsNothing);
+  });
+
   testWidgets('停止态设好 AB 后开启渐进提速，再点播放：渐进保持开启，从 A 点按 0.75x 起播',
       (tester) async {
     // 12-03 用户实测：未播放时设置 AB、打开渐进、点播放 → 渐进被关闭了
@@ -558,7 +768,7 @@ void main() {
     // 用户场景：播放中暂停、设好 AB（"循环间预备拍"开关关闭）→ 点播放，
     // 此前只是从暂停位置直接继续，没有预备拍。
     final p = await pumpLoopPage(tester);
-    p.sample.metronomeOn = true; // 本用例要听预备拍
+    p.sample.tickMode = TickMode.full; // 本用例要听预备拍
     p.sample.countInOnLoops = false;
     // 起播（起播预备拍 4 声，音乐从 4s 时刻起）。
     await tester.tap(find.byIcon(Icons.play_arrow));
@@ -604,7 +814,7 @@ void main() {
   testWidgets('普通暂停后恢复（没有改动 AB）：从暂停位置直接继续，不打预备拍',
       (tester) async {
     final p = await pumpLoopPage(tester);
-    p.sample.metronomeOn = true;
+    p.sample.tickMode = TickMode.full;
     // 先设好 AB（停止态），起播后音乐从 A 点（4s）起。
     await p.sample.seekToSecond(4);
     await tester.tap(find.byTooltip('A 点（循环起点）'));
@@ -706,6 +916,7 @@ void main() {
             ChangeNotifierProvider<TuningState>.value(value: tuning)
           else
             ChangeNotifierProvider(create: (_) => TuningState(db)..load()),
+          ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
           if (jump != null)
             ChangeNotifierProvider<TuningJump>.value(value: jump)
           else

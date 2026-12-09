@@ -7,7 +7,14 @@ import 'package:guitarbar/core/score/score_ir.dart';
 
 /// 构造一个最小 GP5 字节流的辅助（v5.10 头部结构，PyGuitarPro gp5.py 布局）。
 /// 真值驱动的补充：魔数/版本校验与截断防护用，完整结构走真值文件。
-Uint8List _minimalGp5() {
+/// [directions] = 曲首跳转表（19 项，每项 = 记号所在小节序号，1 起；0 = 无）。
+/// [stroke] = 那一拍的扫弦效果：两个字节 [strokeUp, strokeDown] 的值。
+/// [pickStroke] = 那一拍的拨片方向字节（1 = Up，2 = Down）。
+Uint8List _minimalGp5(
+    {int measureCount = 1,
+    List<int> directions = const [],
+    List<int>? stroke,
+    int? pickStroke}) {
   final b = BytesBuilder();
   // 版本串：byte-size-string(30)
   final version = 'FICHIER GUITAR PRO v5.10'.codeUnits;
@@ -48,9 +55,12 @@ Uint8List _minimalGp5() {
   b.addByte(0); // key
   b.add([0, 0, 0, 0]); // octave
   b.add(List<int>.filled(64 * 12, 0)); // MIDI channels
-  b.add(List<int>.filled(38, 0)); // directions
+  for (var k = 0; k < 19; k++) {
+    final v = k < directions.length ? directions[k] : 0;
+    b.add([v & 0xFF, v >> 8]); // directions：I16
+  }
   b.add([0, 0, 0, 0]); // master reverb
-  b.add([1, 0, 0, 0]); // measureCount = 1
+  b.add([measureCount, 0, 0, 0]); // measureCount
   b.add([1, 0, 0, 0]); // trackCount = 1
 
   // measure header（首小节无 previous 空字节）
@@ -60,6 +70,8 @@ Uint8List _minimalGp5() {
   b.add([2, 2, 2, 2]); // 拍号 beaming（flags&0x03 时读 4 字节）
   b.addByte(0); // 0x10 未设 → 空字节
   b.addByte(0); // triplet feel
+  // 其余小节头：previous 空字节 + flags 0 + 空字节 + triplet feel
+  b.add(List<int>.filled(4 * (measureCount - 1), 0));
   // track：首轨前空字节
   b.addByte(0);
   b.addByte(0); // flags1
@@ -85,28 +97,41 @@ Uint8List _minimalGp5() {
   ibs(''); // RSE effect 类别
   b.addByte(0); // 全部音轨后的空字节
 
-  // measure（1 轨 × 1 小节）：voice0 一拍四分音（string1 fret0），
+  // measure（1 轨 × measureCount 小节）：voice0 一拍四分音（string1 fret0），
   // voice1 一拍 rest 拍（0x40 + 0x02）。
-  // voice0：beatCount=1
-  b.add([1, 0, 0, 0]);
-  // beat：flags = 0（normal、无附点无 tuplet）；时值 0（四分）
-  b.addByte(0x00);
-  b.addByte(0x00); // duration = 四分
-  b.addByte(0x40); // stringFlags：string1
-  // note：flags = 0x20（有 type + fret）
-  b.addByte(0x20);
-  b.addByte(0x01); // type normal
-  b.addByte(0x00); // fret
-  b.addByte(0x00); // flags2
-  b.add([0, 0]); // 拍级 flags2 I16
-  // voice1：beatCount=1（rest 拍）
-  b.add([1, 0, 0, 0]);
-  b.addByte(0x40); // flags：status
-  b.addByte(0x02); // rest
-  b.addByte(0x00); // duration 四分
-  b.addByte(0x00); // stringFlags 空
-  b.add([0, 0]);
-  b.addByte(0); // lineBreak
+  for (var i = 0; i < measureCount; i++) {
+    // voice0：beatCount=1
+    b.add([1, 0, 0, 0]);
+    // beat：flags = 0（normal、无附点无 tuplet）；时值 0（四分）；带扫弦
+    // 或拨片方向时 flags 加 0x08，效果标志两个字节后跟扫弦的两个字节
+    //（效果标志 1 的 0x40）、拨片方向字节（效果标志 2 的 0x02）。
+    b.addByte(stroke == null && pickStroke == null ? 0x00 : 0x08);
+    b.addByte(0x00); // duration = 四分
+    if (stroke != null || pickStroke != null) {
+      b.addByte(stroke == null ? 0x00 : 0x40); // 效果标志 1：带扫弦
+      b.addByte(pickStroke == null ? 0x00 : 0x02); // 效果标志 2：带拨片方向
+      if (stroke != null) {
+        b.addByte(stroke[0]); // strokeUp（向上扫）
+        b.addByte(stroke[1]); // strokeDown（向下扫）
+      }
+      if (pickStroke != null) b.addByte(pickStroke);
+    }
+    b.addByte(0x40); // stringFlags：string1
+    // note：flags = 0x20（有 type + fret）
+    b.addByte(0x20);
+    b.addByte(0x01); // type normal
+    b.addByte(0x00); // fret
+    b.addByte(0x00); // flags2
+    b.add([0, 0]); // 拍级 flags2 I16
+    // voice1：beatCount=1（rest 拍）
+    b.add([1, 0, 0, 0]);
+    b.addByte(0x40); // flags：status
+    b.addByte(0x02); // rest
+    b.addByte(0x00); // duration 四分
+    b.addByte(0x00); // stringFlags 空
+    b.add([0, 0]);
+    b.addByte(0); // lineBreak
+  }
   return b.toBytes();
 }
 
@@ -130,6 +155,72 @@ void main() {
       expect(notes.single.beat, 0.0);
       expect(notes.single.duration, 1.0);
       expect(notes.single.confidence, isNull);
+    });
+
+    test('跳转表：19 项方向各自指向的小节读入 directions', () {
+      // 2026-12-07 补齐。曲首跳转表的固定顺序：Coda、DoubleCoda、Segno、
+      // SegnoSegno、Fine、DaCapo、DaCapoAlCoda、DaCapoAlDoubleCoda、
+      // DaCapoAlFine、DaSegno、DaSegnoAlCoda、DaSegnoAlDoubleCoda、
+      // DaSegnoAlFine、DaSegnoSegno、DaSegnoSegnoAlCoda、
+      // DaSegnoSegnoAlDoubleCoda、DaSegnoSegnoAlFine、DaCoda、DaDoubleCoda。
+      // 每项 = 记号所在小节序号（1 起），0 = 无；指向不存在的小节则忽略。
+      final table = List<int>.filled(19, 0);
+      table[2] = 1; // Segno → 第 1 小节
+      table[17] = 2; // DaCoda（去尾声）→ 第 2 小节
+      table[10] = 3; // DaSegnoAlCoda → 第 3 小节
+      table[4] = 9; // Fine → 第 9 小节（全曲只有 3 小节，忽略）
+      final measures =
+          parseGp5Bytes(_minimalGp5(measureCount: 3, directions: table))
+              .tracks
+              .single
+              .measures;
+      expect(measures, hasLength(3));
+      expect(measures[0].directions, ['segno']);
+      expect(measures[1].directions, ['daCoda']);
+      expect(measures[2].directions, ['daSegnoAlCoda']);
+    });
+
+    test('跳转表全为 0：不带任何方向', () {
+      final measures =
+          parseGp5Bytes(_minimalGp5(measureCount: 2)).tracks.single.measures;
+      expect(measures, hasLength(2));
+      expect(measures.every((m) => m.directions.isEmpty), isTrue);
+    });
+
+    test('扫弦方向按文件格式的方向定义换算：v5 的两个字节依次是 strokeUp、strokeDown',
+        () {
+      // 方向定义：向下扫 = 手从低音弦扫向高音弦（低音弦先响），六线谱上
+      // 高音弦在上方 → 箭头尖端朝上，即 IR 的 'up'；向上扫 → 'down'。
+      // v5 文件两个字节的顺序是 strokeUp 在前、strokeDown 在后（与
+      // v3/v4 相反）。
+      String? brushOf(List<int> stroke) => parseGp5Bytes(_minimalGp5(stroke: stroke))
+          .tracks
+          .single
+          .measures
+          .single
+          .notes
+          .single
+          .brush;
+      expect(brushOf([0, 1]), 'up', reason: '第 2 个字节 = 向下扫');
+      expect(brushOf([1, 0]), 'down', reason: '第 1 个字节 = 向上扫');
+      expect(brushOf([0, 0]), isNull, reason: '两个字节都是 0：没有扫弦');
+    });
+
+    test('拨片方向与扫弦按同一个方向定义换算：1 = Up（向上扫）记为箭头朝下',
+        () {
+      // 2026-12-08 审查修正。文件里拨片方向字节 1 = Up（向上扫，高音弦
+      // 先响）、2 = Down（向下扫）；IR 记谱面箭头的朝向，换算与扫弦一致。
+      String? pickStrokeOf(int? value) => parseGp5Bytes(_minimalGp5(pickStroke: value))
+          .tracks
+          .single
+          .measures
+          .single
+          .notes
+          .single
+          .pickStroke;
+      expect(pickStrokeOf(1), 'down', reason: '向上扫 = 谱面箭头朝下');
+      expect(pickStrokeOf(2), 'up', reason: '向下扫 = 谱面箭头朝上');
+      expect(pickStrokeOf(null), isNull, reason: '没有拨片方向');
     });
 
     test('魔数不符抛 FormatException（GP4 版本串）', () {

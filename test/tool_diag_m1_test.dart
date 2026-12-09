@@ -5,7 +5,6 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:guitarbar/ui/scores/tab_layout.dart';
 
 import 'overlap_probe_lib.dart' show parseScore;
 

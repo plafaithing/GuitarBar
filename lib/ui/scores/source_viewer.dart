@@ -4,9 +4,12 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart'
+    show RenderSliverMultiBoxAdaptor, SliverMultiBoxAdaptorParentData;
 import 'package:flutter/services.dart';
 
 import '../theme.dart';
+import '../tip_bar.dart';
 
 /// 源文件纯查看器（13.4 通道二选一：图片/PDF 走纯查看器，手势对齐主流看图）。
 ///
@@ -62,6 +65,14 @@ class _SourceViewerState extends State<SourceViewer>
 
   late final PageController _controller;
   late final ScrollController _scroll;
+
+  // —— 竖看当前页号（2026-12-09 用户反馈"竖排页号永远显示 1/总页数"）——
+  // 页号此前只在横看翻页时更新，竖看的连续滚动没有任何地方更新它。
+  // 当前页 = 视口里露出最多的一页。直接读列表的渲染结果：每页高度取决于
+  // 图片自身宽高比（随解码进度、缩放变化），不能按固定高度估算；列表只
+  // 构建视口附近的页，没构建的页不在视口里，不参与比较。
+  final GlobalKey _listKey = GlobalKey(); // 竖看列表：当前页号从它的渲染结果读
+  bool _scrollPageCheckQueued = false;
   late final AnimationController _matrixAnim; // 双击缩放/复位的补间
   Animation<Matrix4>? _matrixTween;
   int _index = 0;
@@ -607,7 +618,7 @@ class _SourceViewerState extends State<SourceViewer>
     await Clipboard.setData(ClipboardData(text: text));
     if (mounted) {
       ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('已复制源文件全文')));
+          .showSnackBar(tipBar(Text('已复制源文件全文')));
     }
   }
 
@@ -648,6 +659,55 @@ class _SourceViewerState extends State<SourceViewer>
     return vp.height;
   }
 
+  /// 竖看当前页 = 视口里露出最多的一页（取每个已构建列表项与视口的纵向
+  /// 交集，最大者为当前页）。
+  void _updateScrollPage() {
+    if (!mounted || !_isScrollMode) return;
+    final list = _listKey.currentContext?.findRenderObject();
+    if (list is! RenderBox || !list.attached || !list.hasSize) return;
+    if (!_scroll.hasClients) return;
+    // 视口纵向范围：滚动位 → 滚动位 + 视口高（滚动空间坐标，不用屏幕
+    // 坐标——sliver 子项的坐标换算不含滚动偏移，不可靠）。
+    final viewTop = _scroll.offset;
+    final viewBottom = viewTop + list.size.height;
+    var best = -1;
+    var bestVisible = 0.0;
+    void visit(RenderObject node) {
+      if (node is RenderSliverMultiBoxAdaptor) {
+        node.visitChildren((child) {
+          final box = child as RenderBox;
+          final data = box.parentData as SliverMultiBoxAdaptorParentData;
+          final index = data.index;
+          if (index == null) return;
+          // 列表项在滚动空间里的位置（layoutOffset）与高度。
+          final itemTop = data.layoutOffset ?? 0;
+          final itemBottom = itemTop + box.size.height;
+          final visible = math.min(itemBottom, viewBottom) -
+              math.max(itemTop, viewTop);
+          if (visible > bestVisible) {
+            bestVisible = visible;
+            best = index;
+          }
+        });
+        return;
+      }
+      node.visitChildren(visit);
+    }
+
+    visit(list);
+    if (best >= 0 && best != _index) setState(() => _index = best);
+  }
+
+  /// 滚动位置变了：等这一帧布局完成后再判定当前页。
+  void _scheduleScrollPageCheck() {
+    if (_scrollPageCheckQueued) return;
+    _scrollPageCheckQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollPageCheckQueued = false;
+      _updateScrollPage();
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
@@ -684,6 +744,7 @@ class _SourceViewerState extends State<SourceViewer>
                     }
                   } else if (n is ScrollUpdateNotification) {
                     _loopAccum = 0;
+                    _scheduleScrollPageCheck(); // 页号跟随滚动位置（12-09 用户反馈）
                   }
                   return false;
                 },
@@ -726,6 +787,7 @@ class _SourceViewerState extends State<SourceViewer>
                           child: SizedBox(
                             width: vw * _zoom,
                             child: ListView.builder(
+                              key: _listKey,
                               controller: _scroll,
                               padding: EdgeInsets.zero,
                               itemCount: _pageCount,
@@ -896,13 +958,45 @@ class _SourceViewerState extends State<SourceViewer>
     final children = <Widget>[
       if (zoom != null) ...[zoom, if (multi) const _BarDivider()],
       if (multi) ...[
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-          child: Text('${_index + 1} / $_pageCount',
-              style: TextStyle(
-                  fontSize: _barFont,
-                  color: p.ink,
-                  fontFeatures: const [FontFeature.tabularFigures()])),
+        InkWell(
+          onTap: _isScrollMode
+              ? () {
+                  // 竖看：点页号回到当前页的页首（连续滚动没有"页"的概念，
+                  // 这里给一个轻量定位——常见阅读器的做法）。
+                  final list = _listKey.currentContext?.findRenderObject();
+                  if (list is! RenderBox || !list.attached) return;
+                  double? target;
+                  void visit(RenderObject node) {
+                    if (node is RenderSliverMultiBoxAdaptor) {
+                      node.visitChildren((child) {
+                        final data = (child as RenderBox).parentData
+                            as SliverMultiBoxAdaptorParentData;
+                        if (data.index == _index) {
+                          target = data.layoutOffset;
+                        }
+                      });
+                      return;
+                    }
+                    node.visitChildren(visit);
+                  }
+
+                  visit(list);
+                  if (target == null || !_scroll.hasClients) return;
+                  // 页首略往上留 8px，与模式切换时的定位口径一致。
+                  _scroll.animateTo(math.max(0, target! - 8),
+                      duration: const Duration(milliseconds: 250),
+                      curve: Curves.easeOutCubic);
+                }
+              : null,
+          borderRadius: BorderRadius.circular(6),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            child: Text('${_index + 1} / $_pageCount',
+                style: TextStyle(
+                    fontSize: _barFont,
+                    color: p.ink,
+                    fontFeatures: const [FontFeature.tabularFigures()])),
+          ),
         ),
         const _BarDivider(),
         InkWell(

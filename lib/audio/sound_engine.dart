@@ -23,6 +23,17 @@ class SoundEngine {
       _initFuture = null; // 允许重试
       rethrow;
     }
+    // 设备自动启动失败后的重试（2026-12-09）：设备空闲自停后，引擎靠
+    // "排入声部 / 保持运行时自动重启"恢复；重启失败时只发事件，不出声也
+    // 不报错，引擎时钟冻结，采样播放的时间轴随之停住。按引擎文档给的
+    // 恢复方式隔 300ms 再启动一次；仍失败就等下次起播（起播时显式启动，
+    // 失败会提示用户）。
+    SoLoud.instance.audioDeviceStartFailures.listen((_) async {
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      try {
+        await SoLoud.instance.startAudioDevice();
+      } catch (_) {}
+    });
   }
 
   /// 原始 16-bit 单声道 PCM → 加载为可播放音源
@@ -134,4 +145,32 @@ class SoundEngine {
       SoLoud.instance.setVolume(h, v.clamp(0.0, 1.0));
     } catch (_) {}
   }
+
+  /// 播放期间保持输出设备运行（第 17 个成员，2026-12-09）：soloud 默认在
+  /// 最后一个声部结束约 500ms 后自动停掉输出设备，**引擎时钟随之冻结**。
+  /// 采样播放器的时间轴（预备拍、休止、曲终判定）全靠这个时钟推进，
+  /// 所以播放中打开（设备一直运行、静音混音），暂停/停止/曲终关闭
+  /// （恢复 soloud 默认的空闲自动停）。
+  void setDeviceKeepAlive(bool on) => SoLoud.instance
+      .setAudioDeviceIdleTimeout(on ? null : const Duration(milliseconds: 500));
+
+  /// 显式启动输出设备（第 18 个成员；已在运行则无操作）。失败抛出
+  /// [OutputDeviceStartFailure]——调用方据此提示用户，而不是停在"看起来
+  /// 在播放、实际无声"的状态。
+  Future<void> startDevice() async {
+    try {
+      await SoLoud.instance.startAudioDevice();
+    } catch (_) {
+      throw const OutputDeviceStartFailure();
+    }
+  }
+}
+
+/// 输出设备启动失败（引擎内部已含一次"重建设备再试"）。toString 即面向
+/// 用户的提示，页面原样显示在"播放失败："之后。
+class OutputDeviceStartFailure implements Exception {
+  const OutputDeviceStartFailure();
+
+  @override
+  String toString() => '音频输出设备启动失败，请检查音频设备后重试';
 }

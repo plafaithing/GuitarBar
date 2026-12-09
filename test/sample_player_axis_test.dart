@@ -16,6 +16,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:guitarbar/audio/sample_bank.dart';
 import 'package:guitarbar/audio/sample_player.dart';
+import 'package:guitarbar/audio/play_metronome.dart';
 import 'package:guitarbar/core/score/score_ir.dart';
 
 import 'score_player_test.dart' show FakeEngine;
@@ -59,7 +60,7 @@ const _beatOf = [0.0, 1.0, 4.0, 5.0, 6.0, 7.0, 8.0];
   final engine = FakeEngine();
   final bank = SteelSampleBank(engine, assetLoader: (_) async => ByteData(4));
   return (
-        SampleScorePlayer(engine, bank)..metronomeOn = false, // 轴契约测试，打点另测
+        SampleScorePlayer(engine, bank)..tickMode = TickMode.off, // 轴契约测试，打点另测
         engine);
 }
 

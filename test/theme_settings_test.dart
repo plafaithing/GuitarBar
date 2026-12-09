@@ -63,4 +63,19 @@ void main() {
     await s3.load();
     expect(s3.countInOnLoops, isTrue);
   });
+
+  test('曲谱播放音量：默认 1，设置后持久化，越界自动限制在 0–1', () async {
+    final s = ThemeSettingsState(db);
+    await s.load();
+    expect(s.scoreVolume, 1.0);
+    await s.setScoreVolume(0.35);
+    expect(s.scoreVolume, closeTo(0.35, 1e-9));
+    final s2 = ThemeSettingsState(db);
+    await s2.load();
+    expect(s2.scoreVolume, closeTo(0.35, 1e-3), reason: '重新打开仍是 0.35');
+    await s2.setScoreVolume(5);
+    expect(s2.scoreVolume, 1.0, reason: '上限 1');
+    await s2.setScoreVolume(-1);
+    expect(s2.scoreVolume, 0.0, reason: '下限 0');
+  });
 }

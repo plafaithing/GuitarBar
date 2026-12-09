@@ -8,7 +8,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/audio/sample_bank.dart';
 import 'package:guitarbar/core/music/note.dart';
-import 'package:guitarbar/core/score/score_ir.dart';
 
 import 'overlap_probe_lib.dart' show parseScore;
 

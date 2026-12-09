@@ -22,6 +22,42 @@ class TickPoint {
   const TickPoint(this.time, this.downbeat, {this.beatInBar = 0});
 }
 
+/// 播放打点模式（2026-12-07 用户需求：原"开/关"改三选，同一个按钮
+/// 循环切换，不新增控件）。
+enum TickMode {
+  /// 关：没有预备拍、没有灯排、没有打点声。
+  off,
+
+  /// 仅视觉：有预备拍节律（灯排闪烁指示）与灯排，但不出声。
+  visual,
+
+  /// 声音 + 视觉（默认，与 12-01 定稿的行为一致）。
+  full;
+
+  /// 循环到下一档：关 → 仅视觉 → 声音+视觉 → 关。
+  TickMode get next => TickMode.values[(index + 1) % TickMode.values.length];
+
+  /// 是否出打点声。
+  bool get hasTicks => this == TickMode.full;
+
+  /// 是否有视觉打点（灯排 + 预备拍闪烁）。
+  bool get hasVisual => this != TickMode.off;
+
+  /// 存进设置表的值（兼容 12-01 的旧开关：当时 '1' = 开、'0' = 关）。
+  String get toStorage => switch (this) {
+        TickMode.off => '0',
+        TickMode.visual => 'visual',
+        TickMode.full => '1',
+      };
+
+  /// 从设置表读回；缺省或坏值 = 声音+视觉。
+  static TickMode fromStorage(String? v) => switch (v) {
+        '0' => TickMode.off,
+        'visual' => TickMode.visual,
+        _ => TickMode.full,
+      };
+}
+
 /// 每小节的音乐拍数（打点口径）。
 ///
 /// 6/8 的四分拍数是 3（时间轴口径，measureQuarterBeats），但打点打 2 拍

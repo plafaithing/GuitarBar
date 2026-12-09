@@ -373,11 +373,11 @@ class _Gp34Reader {
           }
         }
         if (f1 & 0x40 != 0) {
-          // GP3 stroke：字节 1 = 上扫速度、字节 2 = 下扫速度（py gp3.py
-          // 的 docstring "stroke up and stroke down" 与 制谱基准 实测一致——
-          // py 代码按 down 先读是它自己的 bug，TuxGuitar 照抄同错；
-          // gp5 的 readBeatStroke+swapDirection 网络效果即 byte1→up，
-          // 三代格式存储同序）。用户 制谱基准 对照实证（哆啦A梦.gp3）。
+          // 扫弦方向（按文件格式的方向定义，2026-12-07 核对）：v3/v4 的
+          // 两个字节依次是 strokeDown（向下扫）、strokeUp（向上扫）。
+          // IR 记的是六线谱上的箭头朝向：向下扫 = 手从低音弦扫向高音弦
+          //（低音弦先响），高音弦在谱面上方 → 箭头尖端朝上 'up'；向上扫
+          // 反之 'down'。
           final a = _i8();
           final b = _i8();
           brush = a > 0 ? 'up' : (b > 0 ? 'down' : null);
@@ -391,19 +391,19 @@ class _Gp34Reader {
         if (f1 & 0x20 != 0) _i8(); // slapEffect（GP4 无 tremolo 转换分支）
         if (f2 & 0x04 != 0) _readBend(); // tremolo bar = 完整 bend
         if (f1 & 0x40 != 0) {
-          // GP4 stroke 方向（2026-11-18 用户 制谱基准 对照实证 Promise.gp4
-          // 全部反）：GP4 字节 1 = **下扫**、字节 2 = 上扫——与 GP3
-          // 的"字节 1 = 上扫"（哆啦A梦 制谱基准 实证）**相反**，两代格式
-          // 语义不同须分开（py GP4 沿用 gp3 基类读法 byte1=down 变量
-          // 且无 swap → py 的 down = 文件 byte1 > 0 = 制谱基准 的 down ✓
-          // py 与 制谱基准 一致，旧实现 byte1→up 反向）。
+          // 扫弦方向：v4 与 v3 的两个字节含义、顺序相同（第 1 个 =
+          // strokeDown、第 2 个 = strokeUp），见上方 GP3 分支的说明。
+          //（此前这里按相反含义处理——当时把一份实为 v4 格式的文件
+          // 当成了 v3，误以为两代格式含义不同。）
           final a = _i8();
           final b = _i8();
-          brush = a > 0 ? 'down' : (b > 0 ? 'up' : null);
+          brush = a > 0 ? 'up' : (b > 0 ? 'down' : null);
         }
         if (f2 & 0x02 != 0) {
-          final d = _i8(); // pickStroke direction：1 = up, 2 = down
-          pickStroke = d == 1 ? 'up' : (d == 2 ? 'down' : null);
+          // 拨片方向：1 = Up（向上扫）、2 = Down（向下扫）。与扫弦是同一个
+          // 方向定义，按箭头朝向换算（向上扫 → 'down'，向下扫 → 'up'）。
+          final d = _i8();
+          pickStroke = d == 1 ? 'down' : (d == 2 ? 'up' : null);
         }
       }
     }

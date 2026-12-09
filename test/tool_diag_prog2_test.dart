@@ -1,8 +1,6 @@
 // 一次性诊断：1.0 速开启渐进 → setter 应自动降 0.75（用户实测没降）。
 @Tags(['heavy'])
 library;
-import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';

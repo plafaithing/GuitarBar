@@ -67,8 +67,13 @@ RenderedScore renderScore(ScoreIr ir,
     orderStarts.add(acc);
     acc += beatsOf[order[k]].toDouble();
   }
-  // 有结构 = 展开改变了序列长度（反复真的生效）；播放头元数据仅此需要。
-  final structured = order.length != t0.measures.length;
+  // 有结构 = 展开序不是线性序（反复/跳转真的生效）；播放头元数据仅此需要。
+  // 不能只比长度：跳转可能让展开序长度恰好等于线性小节数（如 D.S. al
+  // Fine 回头重奏的小节数 = 被跳过的小节数）。
+  var structured = order.length != t0.measures.length;
+  for (var k = 0; !structured && k < order.length; k++) {
+    structured = order[k] != k;
+  }
 
   // 总长：最后音符结束 + 尾音（展开轴）。
   var endBeat = 0.0;

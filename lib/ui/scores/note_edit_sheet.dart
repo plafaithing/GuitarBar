@@ -6,7 +6,9 @@ import '../theme.dart';
 /// 人工修正（设计文档 §5.3）：保存回写 IR，confidence 置 1 = 人工确认。
 /// 不可变重建：只替换被编辑的小节，其余节点保持原实例。
 ScoreIr applyNoteEdit(ScoreIr ir, int measureIndex, int noteIndex, NoteIr note) {
-  // 被编辑小节重建：confidence=1、failed=false、noteIndex 处替换为新音符。
+  // 被编辑小节重建：confidence=1、failed=false、noteIndex 处替换为新音符；
+  // 反复线、跳房子、延长记号、小节级拍号、跳转记号等小节级属性原样带上
+  //（此前重建时丢失——编辑一个音会改变曲子的播放走向）。
   // 契约：noteIndex 须落在被编辑小节的音符范围内（UI 命中路径保证；
   // 越界属编程错误，debug 期断言拦截）。
   MeasureIr edited(MeasureIr m) {
@@ -18,7 +20,14 @@ ScoreIr applyNoteEdit(ScoreIr ir, int measureIndex, int noteIndex, NoteIr note) 
         notes: [
           for (var i = 0; i < m.notes.length; i++)
             i == noteIndex ? note : m.notes[i],
-        ]);
+        ],
+        repeatStart: m.repeatStart,
+        repeatEnd: m.repeatEnd,
+        repeatCount: m.repeatCount,
+        endings: m.endings,
+        fermatas: m.fermatas,
+        timeSignature: m.timeSignature,
+        directions: m.directions);
   }
 
   final tracks = [

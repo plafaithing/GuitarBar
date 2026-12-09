@@ -37,6 +37,31 @@ class SampleScorePlayer implements ScorePlayback {
   /// 已入队未收割的句柄（预调度中 + 余振中）。
   final List<SoundHandle> _voices = [];
 
+  // —— 曲谱播放音量（2026-12-07 用户需求）——
+  // 只作用于曲谱页发出的声音（音符 + 打点），不动节拍器页、调音器
+  // 参考音，更不动系统音量。实现：每个音入队时乘以总音量；播放中调整
+  // 时立即改写已在响/已排队的声部（按句柄记下各自的原始音量）。
+  double _volume = 1.0;
+
+  /// 曲谱播放音量 0–1（1 = 原始响度）。
+  @override
+  double get volume => _volume;
+
+  @override
+  set volume(double v) {
+    final c = v.clamp(0.0, 1.0).toDouble();
+    if ((c - _volume).abs() < 1e-9) return;
+    _volume = c;
+    // 已在响/已排队的声部立即跟随（不必等下一批入队）。
+    for (final h in [..._voices, ..._tickVoices]) {
+      _sound.setVoiceVolume(h, (_voiceBase[h.hashCode] ?? 1.0) * _volume);
+    }
+  }
+
+  /// 各声部的原始音量（句柄 hashCode → 该音自身的音量：力度/渐变/打点
+  /// 各不相同），总音量 = 原始音量 × _volume。
+  final Map<int, double> _voiceBase = {};
+
 
   Timer? _timer;
 
@@ -123,7 +148,7 @@ class SampleScorePlayer implements ScorePlayback {
     final a = loopA, b = loopB;
     if (a == null || b == null || b <= a) return;
     final fullSec = _tickPerBar * _tickMusicBeatSeconds;
-    if (metronomeOn && _ticksLoaded && fullSec > 0) {
+    if (tickMode.hasVisual && fullSec > 0) {
       _loopCountInDone = true; // 这次预备拍就是本次播放的"第一次"
       _beginCountIn(a, fullSec);
     } else {
@@ -236,10 +261,7 @@ class SampleScorePlayer implements ScorePlayback {
   /// tick 解耦；steps 计算同步按 16ms 折算，见调度处 clamp）。
   void _advanceSlides() {
     if (_slides.isEmpty) return;
-    final now = _sound.engineNow();
     _slides.removeWhere((s) {
-      // 未到起滑时刻（legato 连滑提前挂接）：保持等待。
-      if (s.startAt > now) return false;
       // 句柄已失效（播完/被切）：直接清除。
       if (!_sound.getIsValidVoiceHandle(s.handle)) return true;
       s.step++;
@@ -267,7 +289,9 @@ class SampleScorePlayer implements ScorePlayback {
       if (r.startAt > now) return false; // 未到起坡时刻（泛音 grace 延迟淡出）
       r.step++;
       final t = (r.step / r.steps).clamp(0.0, 1.0);
-      _sound.setVoiceVolume(r.handle, r.from + (r.to - r.from) * t);
+      final base = r.from + (r.to - r.from) * t;
+      _voiceBase[r.handle.hashCode] = base;
+      _sound.setVoiceVolume(r.handle, base * _volume);
       return r.step >= r.steps;
     });
   }
@@ -495,6 +519,16 @@ class SampleScorePlayer implements ScorePlayback {
     _sound.setMaxActiveVoiceCount(128);
     // 打点音源预载（节拍器页同款 click）：count-in 调度前必须就绪。
     await _loadTickSources();
+    // 输出设备先于时间轴启动，并在整段播放期间保持运行（2026-12-09
+    // 用户实测"点击播放没响应"）：输出设备平时空闲自停、引擎时钟随之
+    // 冻结（见 SoundEngine.setDeviceKeepAlive），此前起播全靠"排入的第一
+    // 个声部"顺带把设备拉起来——起播瞬间没有声部可排时（仅视觉档的预备
+    // 拍不出声、关打点后的长休止、暂停后恢复），设备不起、时钟不走，
+    // 播放停在原地。设备起不来则抛出，由页面提示；启动期间被 stop（页面
+    // 已关闭）则以 false 返回，页面据此不再降级到合成音色。
+    await _sound.startDevice();
+    if (gen != _gen) return false;
+    _sound.setDeviceKeepAlive(true);
     // 未播放时的 seek 记忆（点音起播）：音乐起播点（谱面秒），指针跳过
     // 起点之前的事件。
     // AB 已设且起播点在 B 之后：起播后第一拍就会回到 A——直接从 A 起播
@@ -514,9 +548,11 @@ class SampleScorePlayer implements ScorePlayback {
     // 起播/从头播都给，主流制谱软件同款）；打点关闭/音源缺失则直接
     // 从起播点开播。**预备拍必须排在音乐之前**——2026-12-01 用户实测
     // "第一小节直接被略过去"的根因是零点符号写反让音乐从预备段之后起。
+    // 打点关闭/仅视觉/声音+视觉三态（2026-12-07）：只要视觉开着就有
+    // 起播预备拍的节律；是否出声由 _scheduleTick 按模式决定。
     final (countFrom, _) = _countInTicks(rawSeek);
     final countLen = rawSeek - countFrom;
-    if (metronomeOn && _ticksLoaded && countLen > 0) {
+    if (tickMode.hasVisual && countLen > 0) {
       _beginCountIn(rawSeek, countLen);
     } else {
       _reanchor(rawSeek, keepPause: false);
@@ -868,7 +904,13 @@ class SampleScorePlayer implements ScorePlayback {
   // 打点与音符同一事件轴（原速秒）：变速只重锚不重排 → 打点频率随
   // rate 自动同步变化（渐进提速跟随免费）。KS 降级路径无打点（离线
   // 渲染混音待补）。
-  bool metronomeOn = true; // UI 开关（播放条按钮），默认开（用户定稿）
+  /// 播放打点模式（2026-12-07 三选，取代原布尔开关；同一个按钮循环
+  /// 切换）：关 / 仅视觉 / 声音+视觉。默认声音+视觉（用户 12-01 定稿）。
+  TickMode tickMode = TickMode.full;
+
+  /// 是否有视觉打点（灯排、预备拍节律）——"关"以外的两档都有。原代码
+  /// 里 metronomeOn 的用法都是这个含义，保留名字少改调用点。
+  bool get metronomeOn => tickMode.hasVisual;
   bool countInOnLoops = true; // AB 循环回 A 前给一小节预备拍
   /// 开关关（countInOnLoops=false）时：每次开始播放后只在**第一次**回到 A
   /// 时打一小节，之后回 A 直接续播（用户口径"只有第一次打点多一小节，
@@ -965,14 +1007,17 @@ class SampleScorePlayer implements ScorePlayback {
     }
   }
 
-  /// 打点入队（句柄记入 _tickVoices，关打点时即时切）。单次失败不抛。
+  /// 打点入队（句柄记入 _tickVoices，关打点时即时切）。仅视觉模式不
+  /// 出声——直接跳过。单次失败不抛。
   void _scheduleTick(AudioSource src, double rawTime) {
+    if (!tickMode.hasTicks) return;
     try {
       final h = _sound.scheduleAt(src,
           atTime:
               _t0 + Duration(microseconds: (rawTime / _rate * 1e6).round()),
           duration: Duration.zero,
-          volume: 1.0);
+          volume: _volume);
+      _voiceBase[h.hashCode] = 1.0;
       _tickVoices.add(h);
     } catch (_) {
       // tick 调度失败不影响音符播放
@@ -1015,15 +1060,24 @@ class SampleScorePlayer implements ScorePlayback {
     tickBeat.value = _tickTimeline[lo].beatInBar;
   }
 
-  /// 播放中切换打点开关（UI 即时生效，复核中5：关态起播后播放中打开
-  /// 需重建时间轴+音源——此前只改字段，表为空、按钮亮但无声）。
-  Future<void> setMetronomeOn(bool on) async {
-    if (metronomeOn == on) return;
-    metronomeOn = on;
+  /// 播放中切换打点模式（UI 即时生效）。三档之间的切换按"视觉是否
+  /// 开 / 声音是否开"分别处理：
+  /// - 视觉关→开：重建时间轴（关态不铺轨）；
+  /// - 声音关→开：预载打点音源；
+  /// - 声音开→关：已排入的打点（前瞻窗内 + 预备拍）即时切掉；
+  /// - 视觉开→关：灯排熄灭。
+  /// 视觉或声音由关变开时，打点指针都拉回当前位置：不出声的档位下指针
+  /// 每帧快进到前瞻窗口沿，不拉回的话接下来的拍（最多一个窗口）不响。
+  Future<void> setTickMode(TickMode mode) async {
+    final was = tickMode;
+    if (was == mode) return;
+    tickMode = mode;
     if (!_playing || _lastIr == null) return;
-    if (on) {
-      _buildTicks(_lastIr!); // metronomeOn 已 true → 正常铺轨
-      await _loadTickSources();
+    if (!was.hasVisual && mode.hasVisual) {
+      _buildTicks(_lastIr!); // 视觉已开 → 正常铺轨
+    }
+    if ((!was.hasVisual && mode.hasVisual) ||
+        (!was.hasTicks && mode.hasTicks)) {
       // 指针定位到当前位置之后的第一个打点（不重放已过的拍）；预备中
       // = 起播点之后（预备不补铺，音乐照常从起播点开始）。
       final rawPos = _inCountIn() ? _countInUntilRaw! : _positionSeconds();
@@ -1032,20 +1086,19 @@ class SampleScorePlayer implements ScorePlayback {
           _tickTimeline[_tickPointer].time < rawPos - 1e-9) {
         _tickPointer++;
       }
-    } else {
-      // 关闭：已排入的打点（前瞻窗内 + 预备拍）即时切掉；后续由 onTick
-      // 指针快进跳响。时间轴保留（重开重建）。
-      _stopTickVoices();
-      tickBeat.value = -1;
     }
+    if (mode.hasTicks && !_ticksLoaded) await _loadTickSources();
+    if (was.hasTicks && !mode.hasTicks) _stopTickVoices();
+    if (!mode.hasVisual) tickBeat.value = -1;
   }
 
   /// tick 音源预载（play 内、音符采样之后）：节拍器页同款合成 click。
+  /// 仅视觉模式不需要音源。
   Future<void> _loadTickSources() async {
     if (_ticksLoaded) return;
     _tickDownSrc = null;
     _tickSrc = null;
-    if (!metronomeOn) return;
+    if (!tickMode.hasTicks) return;
     _tickDownSrc = await _sound.loadPcm(click(0));
     _tickSrc = await _sound.loadPcm(click(1));
     _ticksLoaded = _tickDownSrc != null && _tickSrc != null;
@@ -1073,10 +1126,16 @@ class SampleScorePlayer implements ScorePlayback {
     }
   }
 
-  /// 琶音依次发声（2026-11-02 三期待办，制谱基准 行为复刻）：琶音不是全部
-  /// 同响，而是按方向依次弹出对应琴弦——Up（↑）从低音弦（6）扫向高音
-  /// 弦（1），Down 反之。每弦错开 30ms（事件轴原速秒；制谱基准 听感 20-40ms
-  /// 量级）。Beat 级标注挂该拍全部音 → 同 absBeat 的琶音事件为一群。
+  /// 琶音/扫弦依次发声（2026-11-02 三期待办，制谱基准 行为复刻）：不是
+  /// 全部同响，而是按方向依次弹出对应琴弦。
+  ///
+  /// **方向口径（2026-12-07 定案）**：IR 的 arpeggio / brush 的 'up'|'down'
+  /// = 六线谱上箭头的朝向 = 扫过琴弦的走向（高音弦在谱面上方）——'up' =
+  /// 从低音弦（6）扫向高音弦（1），即口语里的"向下扫弦"；'down' 反之。
+  /// 此前扫弦按动作名称理解（'down' → 6 弦先响），与显示口径相反，所有
+  /// 曲谱的扫弦都被反向播放（Promise/Distance/Flower 的向下扫弦全是 4…1
+  /// 弦先响）。琶音每弦错开 30ms、扫弦 15ms（事件轴原速秒；制谱基准
+  /// 听感 20-40ms 量级）。Beat 级标注挂该拍全部音 → 同 absBeat 的事件为一群。
   void _staggerArpeggios() {
     const step = 0.03;
     const brushStep = 0.015; // 扫弦比琶音更快依次（制谱基准 听感惯例）
@@ -1087,10 +1146,9 @@ class SampleScorePlayer implements ScorePlayback {
         i++;
         continue;
       }
-      // 方向语义（制谱基准）：琶音 up = 低音弦（6）先响；扫弦 down（向下扫）
-      // = 6 弦先响——brush 与 arpeggio 的方向词相反、弦序一致。
-      final isDownward =
-          e.arpeggio != null ? e.arpeggio == 'up' : e.brush == 'down';
+      // 弦序（与 IR 的方向定义一致）：'up' = 箭头朝上 = 向下扫（文件
+      // 里的 Down）→ 低音弦先响；'down' = 向上扫 → 高音弦先响。
+      final lowToHigh = (e.arpeggio ?? e.brush) == 'up';
       final stepBeat = e.arpeggio != null ? step : brushStep;
       var j = i;
       while (j < _pending.length &&
@@ -1099,7 +1157,7 @@ class SampleScorePlayer implements ScorePlayback {
         j++;
       }
       final group = _pending.sublist(i, j)
-        ..sort((a, b) => isDownward
+        ..sort((a, b) => lowToHigh
             ? b.string.compareTo(a.string) // 6 弦先响 → string 降序
             : a.string.compareTo(b.string)); // 1 弦先响
       for (var k = 0; k < group.length; k++) {
@@ -1164,7 +1222,7 @@ class SampleScorePlayer implements ScorePlayback {
       // 从 A 续播。
       final fullSec = _tickPerBar * _tickMusicBeatSeconds;
       final countIn = countInOnLoops || !_loopCountInDone;
-      if (countIn && metronomeOn && _ticksLoaded && fullSec > 0) {
+      if (countIn && tickMode.hasVisual && fullSec > 0) {
         _loopCountInDone = true;
         _beginCountIn(a, fullSec);
       } else {
@@ -1179,7 +1237,7 @@ class SampleScorePlayer implements ScorePlayback {
     // 打点并行调度（与音符同轴同窗口）：tick 无移调/时长语义，恒
     // duration zero + 满音量。metronomeOn 运行中被关掉 → 指针快进到
     // 窗口（不再响）；重新打开 → 指针已快进到当前，之后的拍继续响。
-    if (!metronomeOn) {
+    if (!tickMode.hasTicks) {
       while (_tickPointer < _tickTimeline.length &&
           _tickTimeline[_tickPointer].time <= rawHorizon) {
         _tickPointer++;
@@ -1223,9 +1281,10 @@ class SampleScorePlayer implements ScorePlayback {
                   ? Duration(
                       microseconds: (e.noteSeconds / _rate * 1e6).round())
                   : Duration.zero,
-          volume: e.volume,
+          volume: e.volume * _volume,
         );
         _voices.add(h);
+        _voiceBase[h.hashCode] = e.volume;
         if (h.isError) {
           debugPrint('[voice] 调度失败 s${e.string} '
               'time=${e.time.toStringAsFixed(3)}（voice 满或引擎异常）');
@@ -1310,12 +1369,14 @@ class SampleScorePlayer implements ScorePlayback {
       // 曲终：状态清理；余振不切（自然衰减），下一轮 play/stop 统一收割。
       _playing = false;
       _paused = false;
+      _sound.setDeviceKeepAlive(false); // 曲终：设备恢复空闲自停
       _timer?.cancel();
       _timer = null;
       _posTimer?.cancel();
       _posTimer = null;
       _clearCountIn();
       _tickVoices.clear(); // 曲终不再切声部，仅释放记账
+      _voiceBase.clear();
       positionSeconds.value = 0;
       tickBeat.value = -1; // 灯排全灭（复核低11：曲终后最后一拍的灯常亮）
       onEnded?.call();
@@ -1355,6 +1416,7 @@ class SampleScorePlayer implements ScorePlayback {
     _posTimer?.cancel();
     _posTimer = null;
     _paused = true;
+    _sound.setDeviceKeepAlive(false); // 暂停：设备可空闲自停
   }
 
   @override
@@ -1365,6 +1427,7 @@ class SampleScorePlayer implements ScorePlayback {
     // 发生在预备中时暂停点 = 音乐起播点（预备中播放头停在那里）→ 恢复
     // = 直接从音乐开始，不再补预备拍。
     _paused = false;
+    _sound.setDeviceKeepAlive(true); // 恢复：设备随之重启并保持运行
     final a = loopA, b = loopB;
     if (fromLoopStart && a != null && b != null && b > a) {
       // 暂停期间设置/修改了 AB 两点：恢复 = 回到 A 点重新开始循环（打
@@ -1394,6 +1457,7 @@ class SampleScorePlayer implements ScorePlayback {
     _posTimer = null;
     _playing = false;
     _paused = false;
+    _sound.setDeviceKeepAlive(false); // 停止：设备恢复空闲自停
     _pending.clear();
     _pointer = 0;
     _pendingSeek = null; // 停止=回开头，清未生效的 seek 记忆
@@ -1420,6 +1484,7 @@ class SampleScorePlayer implements ScorePlayback {
     _stopVoices(_tickVoices);
     _voices.clear();
     _tickVoices.clear();
+    _voiceBase.clear();
   }
 
   /// 当前谱面秒（位置轴；播放头、AB 点、定位、曲终判定同口径）。
@@ -1493,8 +1558,7 @@ class _SlideRamp {
       required this.to,
       required this.step,
       required this.steps,
-      this.pingpong = false,
-      this.startAt = Duration.zero});
+      this.pingpong = false});
   final AudioSource src;
   final SoundHandle handle;
   final double from;
@@ -1503,9 +1567,6 @@ class _SlideRamp {
   final int steps;
   // true = 揉弦往复循环（from→to→from 三角波，音结束才清）。
   final bool pingpong;
-  // 起滑时刻（2026-11-25 legato 连滑：ramp 挂前音 voice、提前 2s 前瞻
-  // 挂接——未到 startAt 不步进，滑移区间对齐前音起播→本音起播）。
-  final Duration startAt;
 }
 
 /// 音量 ramp（FadeIn/FadeOut）：handle 音量 from→to 分 steps 步推进。

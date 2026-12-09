@@ -17,6 +17,10 @@ class ThemeSettingsState extends ChangeNotifier {
   /// 回到 A 时打，之后直接续播（渐进提速换档时同样不再打）。默认开。
   bool countInOnLoops = true;
 
+  /// 曲谱播放音量 0–1（2026-12-07 用户需求）：只作用于曲谱页的声音
+  /// （音符 + 打点），不影响节拍器页、调音器参考音与系统音量。默认 1。
+  double scoreVolume = 1.0;
+
   Future<void> load() async {
     final row = await (_db.select(_db.settings)
             ..where((t) => t.key.equals('themeMode')))
@@ -35,6 +39,10 @@ class ThemeSettingsState extends ChangeNotifier {
           ..where((t) => t.key.equals('countInOnLoops')))
         .getSingleOrNull();
     countInOnLoops = countIn?.value != '0';
+    final vol = await (_db.select(_db.settings)
+          ..where((t) => t.key.equals('scoreVolume')))
+        .getSingleOrNull();
+    scoreVolume = (double.tryParse(vol?.value ?? '') ?? 1.0).clamp(0.0, 1.0).toDouble();
     notifyListeners();
   }
 
@@ -58,6 +66,15 @@ class ThemeSettingsState extends ChangeNotifier {
     await _db.into(_db.settings).insertOnConflictUpdate(
         SettingsCompanion.insert(
             key: 'countInOnLoops', value: on ? '1' : '0'));
+    notifyListeners();
+  }
+
+  /// 设置曲谱播放音量（0–1，越界自动限制）。曲谱页打开时读取同一 key。
+  Future<void> setScoreVolume(double v) async {
+    scoreVolume = v.clamp(0.0, 1.0).toDouble();
+    await _db.into(_db.settings).insertOnConflictUpdate(
+        SettingsCompanion.insert(
+            key: 'scoreVolume', value: scoreVolume.toStringAsFixed(3)));
     notifyListeners();
   }
 }

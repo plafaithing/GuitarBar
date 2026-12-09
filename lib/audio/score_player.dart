@@ -40,6 +40,11 @@ abstract interface class ScorePlayback {
   double get rate;
   set rate(double r);
 
+  /// 曲谱播放音量 0–1（2026-12-07）：只作用于曲谱页发出的声音（音符 +
+  /// 打点），播放中调整立即生效。不影响节拍器页、调音器参考音与系统音量。
+  double get volume;
+  set volume(double v);
+
   /// AB 循环区间（秒；任一为 null = 不循环）。pos ≥ b 时重锚回 a。
   double? get loopA;
   double? get loopB;
@@ -47,12 +52,13 @@ abstract interface class ScorePlayback {
   set loopB(double? v);
 
   /// 渐进提速（2026-11-23 跟练）：AB 循环每 3 遍 rate +5% 直到 1.0
-  /// 自动停。**仅 sample 路径生效**——KS 变速走声部级/重渲染（渐进
-  /// 的中途换挡无法无缝），字段仅供 UI 状态一致；KS 下置位无行为。
+  /// 自动停。两条路径都已实现：采样在调度轴上换挡；KS 走声部级实时
+  /// 变速（setRelativePlaySpeed，无缝）。开启即回到 A 点重新开始循环。
   bool get progressiveOn;
   set progressiveOn(bool v);
 
-  /// 渐进自动提速回调（每档触发；UI 显示「提速至 x.xx」用）。KS 不触发。
+  /// 渐进自动提速回调（每档触发；UI 显示「提速至 x.xx」用）。两路径都
+  /// 会触发。
   void Function(double newRate)? onAutoRate;
 
   /// 反复展开（2026-11-02 制谱基准 复刻）：展开时间轴拍位 → 线性谱面拍位
@@ -94,6 +100,18 @@ class ScorePlayer implements ScorePlayback {
 
   /// 未播放时的 seek 记忆：start 后立即定位到该处（点音起播用）。
   double? _pendingSeek;
+
+  /// 曲谱播放音量（接口说明见 ScorePlayback.volume）。合成音色是单个
+  /// 整轨声部，直接改它的音量即可，立即生效。
+  double _volume = 1.0;
+  @override
+  double get volume => _volume;
+  @override
+  set volume(double v) {
+    _volume = v.clamp(0.0, 1.0).toDouble();
+    final h = _handle;
+    if (h != null) _sound.setVoiceVolume(h, _volume);
+  }
   @override
   double? get pendingSeek => _pendingSeek;
 
@@ -263,6 +281,7 @@ class ScorePlayer implements ScorePlayback {
     final src = _src;
     if (src == null || _handle != null) return;
     _handle = _sound.play(src);
+    _sound.setVoiceVolume(_handle!, _volume);
     // 未播放时的 seek 记忆（点音起播）：起播后立即定位。
     final seek = _pendingSeek;
     if (seek != null) {
@@ -353,7 +372,15 @@ class ScorePlayer implements ScorePlayback {
     positionSeconds.value = 0;
     final s = _src;
     _src = null;
-    if (h == null || s == null) return null;
+    if (h == null) {
+      // 已装载但从未起播（装载期间曲谱页关闭）：没有句柄可停，直接释放
+      // 音源，否则它会留到进程结束。
+      if (s != null) {
+        unawaited(_sound.disposeSource(s).catchError((_) {}));
+      }
+      return null;
+    }
+    if (s == null) return null;
     return (h, s);
   }
 

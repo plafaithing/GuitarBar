@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../audio/play_metronome.dart';
 import '../../audio/sample_bank.dart';
 import '../../audio/sample_player.dart';
 import '../../audio/score_player.dart';
@@ -14,6 +15,7 @@ import '../../audio/score_renderer.dart';
 import '../../audio/sound_engine.dart';
 import '../../core/music/builtin_tunings.dart';
 import '../../core/music/tuning.dart';
+import '../../state/theme_settings.dart';
 import '../../state/tuning_jump.dart';
 import '../../state/tuning_state.dart';
 import '../../core/score/score_ir.dart';
@@ -21,6 +23,7 @@ import '../../core/score/score_repository.dart';
 import '../../data/database.dart' hide TuningPreset;
 import '../gbar_background.dart';
 import '../theme.dart';
+import '../tip_bar.dart';
 import 'note_edit_sheet.dart';
 import 'play_bar.dart';
 import 'play_start.dart';
@@ -80,22 +83,44 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
     // 渐进提速自动档回调（两播放器同接；KS 路径不触发渐进）。
     _samplePlayer.onAutoRate = _showAutoRate;
     _player.onAutoRate = _showAutoRate;
-    _loadPlayMetronome();
+    _loadPlaySettings();
+    // 曲谱播放音量（2026-12-08 用户需求：放在曲谱页里随时可调）：设置
+    // 存在个人中心的同一份状态里（ThemeSettingsState），播放条上的音量
+    // 滑杆读写它；状态一变（滑杆拖动、别处修改）两个播放器立即跟随。
+    _theme = context.read<ThemeSettingsState>();
+    _theme.addListener(_volumeChanged);
+    _applyVolume(_theme.scoreVolume);
   }
 
-  // —— 播放打点（2026-12-01 跟练）——
-  // 开关持久化（settings，默认开——用户定稿"声音默认开"）；运行时作用于
-  // 采样播放器（KS 降级路径无打点）。下次 play 时 _buildTicks 按开关铺轨
-  //（播放中切换：调度处 metronomeOn=false 快进跳响/true 恢复，即开即生效）。
-  bool _playMetronome = true;
+  late final ThemeSettingsState _theme;
 
-  Future<void> _loadPlayMetronome() async {
+  /// 曲谱播放音量只作用于曲谱页的声音（音符 + 打点），不影响节拍器页、
+  /// 调音器参考音与系统音量。
+  void _applyVolume(double v) {
+    _samplePlayer.volume = v;
+    _player.volume = v;
+  }
+
+  /// 音量设置变了（播放条上的滑杆拖动等）：播放器立即跟随，播放条上的
+  /// 图标随之刷新。
+  void _volumeChanged() {
+    if (!mounted) return;
+    setState(() => _applyVolume(_theme.scoreVolume));
+  }
+
+  void _setVolume(double v) => unawaited(_theme.setScoreVolume(v));
+
+  // —— 播放打点（2026-12-01 跟练；12-07 改三选）——
+  // 模式持久化（settings，默认声音+视觉——用户定稿"声音默认开"）；运行
+  // 时作用于采样播放器（合成音色降级路径无打点）。播放中切换即时生效。
+  TickMode _tickMode = TickMode.full;
+
+  Future<void> _loadPlaySettings() async {
     try {
       final db = context.read<AppDatabase>();
-      final row = await (db.select(db.settings)
+      final tick = await (db.select(db.settings)
             ..where((t) => t.key.equals('playMetronome')))
           .getSingleOrNull();
-      final on = row?.value != '0'; // 缺省 = 开
       // 循环间预备拍（2026-12-02）：设置页的开关（ThemeSettingsState 写入
       // 同一 key）；曲谱页起播时读取——关 = 每次开始播放后只在第一次
       // 回到 A 点时打一小节，之后回 A 直接续播。
@@ -104,25 +129,26 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
           .getSingleOrNull();
       if (!mounted) return;
       setState(() {
-        _playMetronome = on;
-        _samplePlayer.metronomeOn = on;
+        _tickMode = TickMode.fromStorage(tick?.value);
+        _samplePlayer.tickMode = _tickMode;
         _samplePlayer.countInOnLoops = countIn?.value != '0';
       });
     } catch (_) {
-      // settings 读取失败维持默认开
+      // settings 读取失败维持默认（声音+视觉、原响度）
     }
   }
 
-  void _togglePlayMetronome() {
-    final next = !_playMetronome;
-    setState(() => _playMetronome = next);
+  /// 打点按钮：同一个按钮循环切换 关 → 仅视觉 → 声音+视觉（不新增控件）。
+  void _toggleTickMode() {
+    final next = _tickMode.next;
+    setState(() => _tickMode = next);
     unawaited(context
         .read<AppDatabase>()
         .into(context.read<AppDatabase>().settings)
-        .insertOnConflictUpdate(
-            SettingsCompanion.insert(key: 'playMetronome', value: next ? '1' : '0')));
-    // 播放中切换即时生效（关态起播后打开需重建时间轴+音源——复核中5）。
-    unawaited(_samplePlayer.setMetronomeOn(next));
+        .insertOnConflictUpdate(SettingsCompanion.insert(
+            key: 'playMetronome', value: next.toStorage)));
+    // 播放中切换即时生效（视觉关→开重建时间轴；声音关→开预载音源）。
+    unawaited(_samplePlayer.setTickMode(next));
   }
 
   /// 播放头拍位（ValueNotifier）：TabView 的播放头 painter repaint 直连。
@@ -158,8 +184,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
     if (mounted) {
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(
-            content: Text('渐进提速至 ${r.toStringAsFixed(2)}x'),
+        ..showSnackBar(tipBar(Text('渐进提速至 ${r.toStringAsFixed(2)}x'),
             duration: const Duration(seconds: 1)));
     }
   }
@@ -230,6 +255,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
 
   @override
   void dispose() {
+    _theme.removeListener(_volumeChanged);
     _player.positionSeconds.removeListener(_syncPlayheadBeat);
     _samplePlayer.positionSeconds.removeListener(_syncPlayheadBeat);
     unawaited(_shutdownAudio());
@@ -280,8 +306,12 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
       }
     }
     // 解析器版本升级（2026-11-25）：IR 缓存落后 → 自动重解析（泛音表
-    // 等解析修正即时生效，不靠用户重新导入）。
-    if (ir != null && ir.version < irParserVersion) {
+    // 等解析修正即时生效，不靠用户重新导入）。手动编辑过的小节
+    //（confidence == 1；解析器写的是 0）优先：有编辑的谱不重新解析，
+    // 否则编辑结果会被解析结果覆盖；需要新的解析结果时重新导入即可。
+    final edited = ir != null &&
+        ir.tracks.any((t) => t.measures.any((m) => m.confidence >= 1));
+    if (ir != null && !edited && ir.version < irParserVersion) {
       final fresh = await repo.reparseGtp(widget.scoreId);
       if (fresh != null && fresh.version >= ir.version) ir = fresh;
     }
@@ -390,7 +420,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
       } catch (e) {
         if (mounted) {
           ScaffoldMessenger.of(context)
-              .showSnackBar(SnackBar(content: Text('保存失败：$e')));
+              .showSnackBar(tipBar(Text('保存失败：$e')));
         }
       }
     } finally {
@@ -409,13 +439,13 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
         await _repo!.updateIrJson(widget.scoreId, jsonEncode(next.toJson()));
         await _reload();
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-              content: Text('小节已清空；音符补录将在后续版本提供')));
+          ScaffoldMessenger.of(context).showSnackBar(
+              tipBar(Text('小节已清空；音符补录将在后续版本提供')));
         }
       } catch (e) {
         if (mounted) {
           ScaffoldMessenger.of(context)
-              .showSnackBar(SnackBar(content: Text('保存失败：$e')));
+              .showSnackBar(tipBar(Text('保存失败：$e')));
         }
       }
     } finally {
@@ -526,25 +556,35 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
           playStartSeconds(
               loopA: _loopA, loopB: _loopB, needle: _needleSeconds);
       if (!await _samplePlayer.play(ir, startAt: insert)) {
+        // 预载 / 启动输出设备期间页面已关闭（dispose 会停掉采样播放器，
+        // play 以 false 返回）：不再降级到合成音色——否则会在已经退出的
+        // 页面上重新出声，还会弹出上一次残留的"采样不可用"提示。
+        if (!mounted) return;
         // 渲染在主 isolate 直接做（0.3-1s）：忙碌态由 _rendering 承担；
         // M5 变速重渲染时再 Isolate.run（Task 15 备案）。
         // 降级原因可见化（2026-11-23）：静默降级让「渐进不生效」类问题
         // 无从排查（用户实证）——原因一次性提示（缺失采样文件名等）。
         final reason = _samplePlayer.lastFailReason;
         if (mounted && reason != null) {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-              content: Text('采样音色不可用（$reason），已切换合成音色'),
+          ScaffoldMessenger.of(context).showSnackBar(tipBar(
+              Text('采样音色不可用（$reason），已切换合成音色'),
               duration: const Duration(seconds: 3)));
         }
         final rendered = renderScore(ir);
         if (rendered.seconds == 0) {
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('这份谱还没有可演奏的音符')));
+                tipBar(Text('这份谱还没有可演奏的音符')));
           }
           return;
         }
         await _player.load(rendered);
+        if (!mounted) {
+          // 加载期间页面已关闭：不在退出的页面上出声，并释放刚装载的
+          // 合成音色。
+          await _player.stop();
+          return;
+        }
         // KS 路径：start 后立即定位到起播点（AB 优先，否则插针/曲首）。
         await _player.start();
         await _player.seekToSecond(insert);
@@ -553,7 +593,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('播放失败：$e')));
+            .showSnackBar(tipBar(Text('播放失败：$e')));
       }
     } finally {
       if (mounted) setState(() => _rendering = false);
@@ -704,7 +744,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
         uri.host.isEmpty) {
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('链接无效：$url')));
+            .showSnackBar(tipBar(Text('链接无效：$url')));
       }
       return;
     }
@@ -721,13 +761,13 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
           context: ErrorDescription('launchUrl')));
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('无法打开链接（系统未响应）')));
+            tipBar(Text('无法打开链接（系统未响应）')));
       }
       return;
     }
     if (!launched && mounted) {
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('无法打开链接：$url')));
+          .showSnackBar(tipBar(Text('无法打开链接：$url')));
     }
   }
 
@@ -777,7 +817,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
       // 写库失败（锁/盘）可见化，_row 保持旧值不误显新链接。
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('保存失败：$e')));
+            .showSnackBar(tipBar(Text('保存失败：$e')));
       }
       return;
     }
@@ -978,26 +1018,31 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
                     // 开启反馈：原速开启时播放器自动降 0.75 起步；正在
                     // 播放时还会回到 A 点、按新速度打一小节预备拍。
                     final fromA = target.playing && !target.paused;
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                        content: Text(
+                    ScaffoldMessenger.of(context).showSnackBar(tipBar(
+                        Text(
                             '渐进提速已开：当前 ${target.rate.toStringAsFixed(2)}x，'
                             '${fromA ? '从 A 点重新开始，' : ''}'
                             '每 3 遍 +5% 到原速自动停'),
                         duration: const Duration(seconds: 2)));
                   }
                 },
-                // 播放打点（2026-12-01 跟练）：开关是"下次播放的偏好"，
-                // **恒显示**（12-02 用户实测：未播放时开关消失不合理——
-                // 用户应自行选择播放时开不开打点）；状态持久化到 settings
-                //（默认开）。灯排仅采样路径有能力（KS 降级不显示）。
-                metronomeOn: _playMetronome,
-                onToggleMetronome: _togglePlayMetronome,
-                tickBeat: _activePlayer is SampleScorePlayer
+                // 播放打点（2026-12-01 跟练；12-07 改三选）：模式是"下次
+                // 播放的偏好"，**恒显示**（12-02 用户实测：未播放时开关
+                // 消失不合理）；状态持久化到 settings（默认声音+视觉）。
+                // 灯排仅采样路径有能力（合成音色降级不显示），且"关"时
+                // 不显示。
+                tickMode: _tickMode,
+                onToggleTickMode: _toggleTickMode,
+                tickBeat: (_tickMode.hasVisual &&
+                        _activePlayer is SampleScorePlayer)
                     ? (_activePlayer as SampleScorePlayer).tickBeat
                     : null,
-                tickPerBar: _activePlayer is SampleScorePlayer
+                tickPerBar: (_tickMode.hasVisual &&
+                        _activePlayer is SampleScorePlayer)
                     ? (_activePlayer as SampleScorePlayer).tickPerBar
                     : null,
+                volume: _theme.scoreVolume,
+                onVolumeChanged: _setVolume,
               ),
             ),
     );

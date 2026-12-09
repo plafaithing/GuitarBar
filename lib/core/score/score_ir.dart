@@ -3,10 +3,18 @@ import 'dart:convert';
 /// 统一曲谱 IR（设计文档 §4）：所有来源（AI 识谱/确定性导入/人工修正）归一于此。
 /// JSON 形态与存储、视觉模型输出同构。
 
-/// 当前解析器版本（2026-11-25 泛音表修正 bump 2）：库内 ir_json 缓存的
-/// version 低于此值时，打开曲谱自动重解析——解析器行为修正不靠用户
-/// 重新导入生效。
-const int irParserVersion = 2;
+/// 当前解析器版本（2026-11-25 泛音表修正 bump 2；2026-12-07 扫弦方向
+/// 换算 bump 3——.gpx 谱 brush 由"动作名称"改为"谱面箭头朝向"；
+/// 2026-12-07 跳转记号 bump 4——.gpx / .gp5 开始读取 D.C. / D.S. / 尾声
+/// 等记号；2026-12-07 扫弦方向按文件格式定义核对 bump 5——v4 文件的
+/// 两个扫弦字节与 v3 含义相同、.gpx 的琶音方向与扫弦同一换算；
+/// 2026-12-08 拨片方向 bump 6——拨片方向也按箭头朝向换算，此前原样
+/// 读入、与扫弦箭头相反；2026-12-09 bump 7——撤除"某一份谱第 2 小节
+/// 低音挪到 0 拍"的特例修正，与同一份谱第 83 小节的写法保持一致）：
+/// 库内 ir_json 缓存的 version 低于此值时，打开曲谱自动重解析——
+/// 解析器行为修正不靠用户重新导入生效。手动编辑过的曲谱不自动重解析
+///（编辑结果优先）。
+const int irParserVersion = 7;
 
 class ScoreIr {
   const ScoreIr({
@@ -112,6 +120,7 @@ class MeasureIr {
     this.endings = const [],
     this.fermatas = const [],
     this.timeSignature,
+    this.directions = const [],
   });
 
   final int index; // 全曲连续小节号（0 起）
@@ -143,6 +152,17 @@ class MeasureIr {
   // 0.46 拍，播放层采样事件轴顺延实现；显示层弧线符号待画）。
   final List<FermataIr> fermatas;
 
+  /// 跳转记号（2026-12-07 补齐，按出现顺序）——记号位置与回头指令各用
+  /// 一个名称，统一小驼峰：
+  /// - 记号位置：`segno` / `segnoSegno` / `coda` / `doubleCoda` / `fine`，
+  ///   以及"去尾声"`daCoda` / `daDoubleCoda`
+  /// - 回头指令：`daCapo` / `daSegno` / `daSegnoSegno`，可带收束方式
+  ///   `…AlFine` / `…AlCoda` / `…AlDoubleCoda`（如 `daCapoAlCoda`）
+  /// 来源：.gpx 的 MasterBar → Directions（Target = 记号，Jump = 指令）；
+  /// .gp5 的曲首跳转表。旧版本二进制格式（.gp3 / .gp4）的记号编码没有
+  /// 可靠依据，暂不解析。播放走向见 [expandMeasures]。
+  final List<String> directions;
+
   Map<String, dynamic> toJson() => {
         'index': index,
         'confidence': confidence,
@@ -157,6 +177,7 @@ class MeasureIr {
           'fermatas': [
             for (final f in fermatas) [f.beat, f.length]
           ],
+        if (directions.isNotEmpty) 'directions': directions,
       };
 
   static MeasureIr fromJson(Map<String, dynamic> j) => MeasureIr(
@@ -181,6 +202,10 @@ class MeasureIr {
               FermataIr(
                   beat: (f[0] as num).toDouble(),
                   length: (f[1] as num).toDouble())
+        ],
+        directions: [
+          if (j['directions'] case final List l)
+            for (final d in l) d as String
         ],
       );
 
@@ -216,6 +241,20 @@ double measureQuarterBeats(String? sig, {double fallback = 4}) {
 /// - repeatEnd（count 次，缺省 2）：未满遍数跳回最近未闭合 repeatStart
 /// - 结尾跳房子：第 pass 遍只播 endings 含 pass 的小节（pass = 最近
 ///   repeatEnd 的已过遍数 + 1），不匹配的结尾段整体跳过
+/// - 跳转记号（2026-12-07 补齐；口径 = 制谱基准 实测，名称见
+///   [MeasureIr.directions]）：
+///   - 指令（D.C. / D.S. / D.S.S.，可带 al Fine / al Coda）每条只执行
+///     一次，再次经过时忽略。
+///   - 指令所在小节还会被反复线带回来重弹时，先把反复弹完，最后一遍
+///     才跳；写在非最后一个结尾里的指令因此不会执行。
+///   - 回头目标：D.C. = 曲首；D.S. / D.S.S. = 指令之前最近的 Segno /
+///     Segno Segno（之前没有则向后找）；找不到记号则不跳。
+///   - 回头之后：al Fine 奏到 Fine 结束；al Coda 奏到"去尾声"跳到其后
+///     第一个 Coda 记号（之后没有则回头找），找不到 Coda 就奏到曲末；
+///     不带收束方式的指令奏到曲末。Fine 与"去尾声"单独出现不起作用。
+///     回头之后、到达收束记号之前，经过的其他指令不执行。
+///   - 回头之后中间的反复段重新再弹（遍数从头计）；跳到尾声后恢复
+///     正常。
 /// - 无结构的谱返回 0..n-1（恒等）
 /// 谱面显示保持线性不动；播放时间轴按此序列累计拍位。
 /// 限制声明（dsh 交叉测试记录）：不支持嵌套反复（openStart 单变量，GP
@@ -223,8 +262,11 @@ double measureQuarterBeats(String? sig, {double fallback = 4}) {
 List<int> expandMeasures(List<MeasureIr> measures) {
   final n = measures.length;
   if (n == 0) return const [];
-  final hasStructure = measures
-      .any((m) => m.repeatStart || m.repeatEnd || m.endings.isNotEmpty);
+  final hasStructure = measures.any((m) =>
+      m.repeatStart ||
+      m.repeatEnd ||
+      m.endings.isNotEmpty ||
+      m.directions.isNotEmpty);
   if (!hasStructure) return [for (var i = 0; i < n; i++) i];
 
   final out = <int>[];
@@ -232,6 +274,11 @@ List<int> expandMeasures(List<MeasureIr> measures) {
   var openStart = 0; // 最近未闭合 repeatStart（start 缺失容错回 0）
   var passCounter = 1; // 当前段遍次（显式计数：跳回 +1，遇新段重置）
   var justJumped = false; // 跳回落点标记：段首重置被抑制一次
+  final taken = <int>{}; // 已执行过回头指令的小节
+  String? playUntil; // 回头后奏到哪个记号为止；null = 当前没有待完成的回头
+
+  /// 反复结束小节的遍数（缺省 2 遍）。
+  int passes(MeasureIr m) => m.repeatCount > 0 ? m.repeatCount : 2;
 
   /// 当前反复段（openStart 起）的结束 end：从 openStart 向后扫第一个
   /// repeatEnd（结尾段管辖判定用）。
@@ -240,6 +287,33 @@ List<int> expandMeasures(List<MeasureIr> measures) {
       if (measures[j].repeatEnd) return j;
     }
     return -1;
+  }
+
+  /// 反复线是否还会把小节 [bar] 再弹一遍：当前段的结束线还会跳回，且
+  /// [bar] 与结束线之间没有更近的起始线（有的话跳回时落不到 [bar]）。
+  bool repeatsAgain(int bar) {
+    final seg = segmentEnd();
+    if (seg < bar || passCounter >= passes(measures[seg])) return false;
+    for (var j = bar + 1; j <= seg; j++) {
+      if (measures[j].repeatStart) return false;
+    }
+    return true;
+  }
+
+  /// 从 [from] 起沿 [step] 方向找带记号 [mark] 的小节；找不到 = -1。
+  int findMark(String mark, int from, int step) {
+    for (var j = from; j >= 0 && j < n; j += step) {
+      if (measures[j].directions.contains(mark)) return j;
+    }
+    return -1;
+  }
+
+  /// 落到回头/尾声目标 [target]：反复状态从这里重新计起。
+  void land(int target) {
+    openStart = target;
+    passCounter = 1;
+    justJumped = false;
+    i = target;
   }
 
   while (i < n) {
@@ -266,18 +340,75 @@ List<int> expandMeasures(List<MeasureIr> measures) {
     if (m.repeatStart && justJumped) {
       justJumped = false; // 跳回落点：段状态保留（遍次延续），清标记
     }
+    // 回头之后的收束：奏到 Fine 结束；奏到"去尾声"跳到尾声。被跳过的
+    // 结尾小节不会走到这里（其上的记号不生效）。
+    if (playUntil != null && m.directions.contains(playUntil)) {
+      if (playUntil == 'fine') return out;
+      final mark = playUntil == 'daCoda' ? 'coda' : 'doubleCoda';
+      var coda = findMark(mark, i + 1, 1);
+      if (coda < 0) coda = findMark(mark, i - 1, -1);
+      if (coda >= 0) {
+        playUntil = null; // 尾声里恢复正常
+        land(coda);
+        continue;
+      }
+      // 找不到尾声记号：正常奏到曲末
+    }
     if (m.repeatEnd) {
-      if (passCounter < (m.repeatCount > 0 ? m.repeatCount : 2)) {
+      if (passCounter < passes(m)) {
         passCounter++; // 进入下一遍
         i = openStart; // 跳回反复起始（重播段内）
         justJumped = true;
         continue;
       }
     }
-    i++;
+    // 回头指令：本小节还会被反复带回来时先不执行（上面的跳回已带走
+    // 非最后一遍），最后一遍才跳。
+    if (playUntil != null || taken.contains(i) || repeatsAgain(i)) {
+      i++;
+      continue;
+    }
+    var jumped = false;
+    for (final name in m.directions) {
+      final jump = _jumps[name];
+      if (jump == null) continue;
+      var target = 0;
+      if (jump.$1 != null) {
+        target = findMark(jump.$1!, i, -1);
+        if (target < 0) target = findMark(jump.$1!, i + 1, 1);
+        if (target < 0) continue; // 找不到记号：这条指令不执行
+      }
+      taken.add(i);
+      playUntil = jump.$2;
+      land(target);
+      jumped = true;
+      break;
+    }
+    if (!jumped) i++;
   }
+  // 残缺结构兜底（独立测试随机模糊发现）：没有第 1 遍能匹配的结尾时，
+  // 结尾跳过分支可能把全部小节跳过——退回线性顺序，不让整首曲子不出声。
+  if (out.isEmpty) return [for (var k = 0; k < n; k++) k];
   return out;
 }
+
+/// 回头指令 →（回头目标记号，null = 曲首；奏到哪个记号为止，null = 奏到
+/// 曲末）。到达"去尾声"后跳到哪个尾声记号由 [expandMeasures] 按记号
+/// 名称得出。同一小节带多条指令时按小节内的先后取第一条。
+const Map<String, (String?, String?)> _jumps = {
+  'daCapo': (null, null),
+  'daCapoAlCoda': (null, 'daCoda'),
+  'daCapoAlDoubleCoda': (null, 'daDoubleCoda'),
+  'daCapoAlFine': (null, 'fine'),
+  'daSegno': ('segno', null),
+  'daSegnoAlCoda': ('segno', 'daCoda'),
+  'daSegnoAlDoubleCoda': ('segno', 'daDoubleCoda'),
+  'daSegnoAlFine': ('segno', 'fine'),
+  'daSegnoSegno': ('segnoSegno', null),
+  'daSegnoSegnoAlCoda': ('segnoSegno', 'daCoda'),
+  'daSegnoSegnoAlDoubleCoda': ('segnoSegno', 'daDoubleCoda'),
+  'daSegnoSegnoAlFine': ('segnoSegno', 'fine'),
+};
 
 /// 延长记号（2026-11-07 制谱基准 对照补完）：beat = 小节内拍位；
 /// length = 延长比例（gpif Length，0.46 = 顺延 0.46 拍）。
@@ -363,6 +494,15 @@ class NoteIr {
   final String? slide;
   // Beat 级标注（2026-11-01 走查补齐，挂该拍全部音）：
   // 琶音竖波浪 / 扫弦箭头 / 拨片方向符号，'up'|'down'|null。
+  // **brush / arpeggio / pickStroke 的 'up'|'down' = 六线谱上箭头的朝向。**
+  // 曲谱文件对方向有明确的定义：Down = 向下扫（手从低音弦扫向高音弦，
+  // 低音弦先响），Up = 向上扫（高音弦先响）；扫弦、琶音、拨片方向用的是
+  // 同一组取值。高音弦在六线谱上方，所以：
+  // - 'up'（箭头尖端朝上）= 向下扫 = 从 6 弦扫向 1 弦；
+  // - 'down'（箭头尖端朝下）= 向上扫 = 从 1 弦扫向 6 弦。
+  // 各格式解析通道按此换算（v3/v4 文件第 1 个字节是向下扫、v5 是第 2
+  // 个、.gpx 写 Down/Up），播放按此定弦序。注意它与口语里的"上扫/下扫"
+  // 相反。
   final String? arpeggio;
   final String? brush;
   final String? pickStroke;

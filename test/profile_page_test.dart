@@ -77,4 +77,55 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 10));
   });
+
+  testWidgets('窄宽度（360，小屏平板下半屏）不溢出（12-03 复核发现，12-04 修）',
+      (tester) async {
+    // 复核探针实锤：外观设置的分段按钮溢出 53px、数据面板导出按钮行
+    // 溢出 23px。
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(MultiProvider(providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+    ], child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: const Scaffold(body: ProfilePage()))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(tester.takeException(), isNull, reason: '360 宽下页面不应溢出');
+    expect(find.text('外观'), findsOneWidget);
+    expect(find.text('循环间预备拍'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 10));
+  });
+
+  testWidgets('设置页不放入曲谱播放音量（它放在曲谱页的播放条上）', (tester) async {
+    // 2026-12-08 用户需求：音量是播放时随时要调的，不该让用户切到设置页。
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    await tester.pumpWidget(MultiProvider(providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+    ], child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: const Scaffold(body: ProfilePage()))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(Slider), findsNothing);
+    expect(find.textContaining('曲谱播放音量'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 10));
+  });
 }

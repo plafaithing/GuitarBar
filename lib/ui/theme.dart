@@ -229,8 +229,11 @@ class GuitarBarTheme {
   static ThemeData dark() => _themeFor(darkPalette);
 
   static ThemeData _themeFor(GuitarBarPalette p) {
+    // 明暗标记必须与色板一致（2026-12-09 修正）：此前两个分支写反了——
+    // 深色板标成浅色、浅色板标成深色，Theme.brightness 因此与实际主题相反，
+    // 系统控件的默认配色和按明暗取色的地方（个人中心热力图）都会取错。
     final scheme = identical(p, darkPalette)
-        ? ColorScheme.light(
+        ? ColorScheme.dark(
             primary: p.primary,
             onPrimary: p.ground,
             secondary: p.primary,
@@ -255,7 +258,7 @@ class GuitarBarTheme {
             outlineVariant: p.border,
             onSurfaceVariant: p.muted,
           )
-        : ColorScheme.dark(
+        : ColorScheme.light(
             primary: p.primary,
             onPrimary: p.ground,
             secondary: p.primary,

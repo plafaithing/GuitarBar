@@ -9,7 +9,6 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/audio/sample_bank.dart';
 import 'package:guitarbar/audio/sample_player.dart';
-import 'package:guitarbar/core/score/score_ir.dart';
 
 import 'overlap_probe_lib.dart';
 import 'score_player_test.dart' show FakeEngine;

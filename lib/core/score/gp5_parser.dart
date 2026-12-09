@@ -22,6 +22,8 @@ import 'score_ir.dart';
 /// - 反复：header flags 0x04 = repeatStart、0x08 = repeatEnd（I8 = 总遍数，
 ///   PyGuitarPro RepeatGroup 以 repeatClose=raw-1>0 判闭合）、0x10 =
 ///   AlternateEndings 位掩码（GP5 直接存 bitmask，bit i = 第 i+1 结尾）
+/// - 跳转：曲首跳转表（19 项方向各记所在小节序号，顺序见 [_gp5Directions]）
+///   → directions（2026-12-07 补齐）
 /// - 技法：tie（note type 2）→ tieStart/tieEnd（时值累计回链首）；
 ///   hammer 位 → hopoEnd + 回溯补 hopoStart（GP5 只标续接端）；
 ///   slide 位掩码 0x01 shift / 0x02 legato；泛音（1-5 型）→ 'H'；
@@ -30,7 +32,7 @@ import 'score_ir.dart';
 ///   tremolo picking/fade in（beat 0x10）；beat stroke → brush、
 ///   pickStroke 位 → pickStroke；note 力度 dyn → velocity/dynamicMark
 /// - 忽略（v1）：triplet feel、bend 曲线、曲中 mixTableChange（tempo 取全曲
-///   首值）、Directions/Segno、slap/pop、拍号中途变更加束、lineBreak、
+///   首值）、slap/pop、拍号中途变更加束、lineBreak、
 ///   chord 图、歌词、RSE 全部参数
 ScoreIr parseGp5Bytes(Uint8List bytes) => _Gp5Reader(bytes).parse();
 
@@ -38,6 +40,17 @@ ScoreIr parseGp5Bytes(Uint8List bytes) => _Gp5Reader(bytes).parse();
 /// 的 music 字段 CE E9 BB DB）。gbk_codec 0.4.0 的 SDK 约束 <3.0.0 无法在
 /// Dart 3 解析，改用 enough_convert 的 GbkCodec（fast_gbk 分支）。
 const GbkCodec _gbk = GbkCodec(allowInvalid: true);
+
+/// GP5 曲首跳转表的固定顺序（19 项 I16，每项 = 记号所在小节序号，1 起；
+/// 0 / -1 = 无）。名称与 IR 的 MeasureIr.directions 对齐。
+const List<String> _gp5Directions = [
+  'coda', 'doubleCoda', 'segno', 'segnoSegno', 'fine', //
+  'daCapo', 'daCapoAlCoda', 'daCapoAlDoubleCoda', 'daCapoAlFine',
+  'daSegno', 'daSegnoAlCoda', 'daSegnoAlDoubleCoda', 'daSegnoAlFine',
+  'daSegnoSegno', //
+  'daSegnoSegnoAlCoda', 'daSegnoSegnoAlDoubleCoda', 'daSegnoSegnoAlFine',
+  'daCoda', 'daDoubleCoda',
+];
 
 /// 单条 note 的回溯登记（tie 续接 / hopo 起点补标用）：
 /// 列表引用 + 下标 + 已解析品值（tie 链上 dest 的品 = 链首品）。
@@ -216,7 +229,8 @@ class _Gp5Reader {
     _i32(); // octave
 
     _skip(768); // 64 个 MIDI 通道 ×（I32 + 6 I8 + 2 空字节）
-    _skip(38); // directions：19 个 I16
+    // 跳转表：19 项方向各记所在小节序号
+    final directionTable = [for (var k = 0; k < _gp5Directions.length; k++) _i16()];
     _i32(); // master reverb
 
     final measureCount = _i32();
@@ -226,6 +240,14 @@ class _Gp5Reader {
     }
 
     _headers = _readMeasureHeaders(measureCount);
+    // 跳转表 → 小节：序号 1 起（0 / -1 = 无），指向不存在的小节则忽略。
+    final directions = <int, List<String>>{};
+    for (var k = 0; k < _gp5Directions.length; k++) {
+      final number = directionTable[k];
+      if (number >= 1 && number <= measureCount) {
+        directions.putIfAbsent(number - 1, () => []).add(_gp5Directions[k]);
+      }
+    }
     _tracks = _readTracks(trackCount);
 
     _voiceRefs = [for (var v = 0; v < 2; v++) <int, _NoteRef>{}];
@@ -257,6 +279,7 @@ class _Gp5Reader {
         repeatCount: hd.repeatCount,
         endings: endings,
         timeSignature: thisSig == globalSig ? null : thisSig,
+        directions: directions[h] ?? const [],
       ));
     }
     if (measures.isEmpty) throw const FormatException('GP5 无小节');
@@ -423,18 +446,19 @@ class _Gp5Reader {
       if (f1 & 0x20 != 0) _i8(); // slapEffect（tap/slap/pop）
       if (f2 & 0x04 != 0) _readBend(); // tremolo bar
       if (f1 & 0x40 != 0) {
-        // 方向（2026-11-18 用户 制谱基准 对照实证 Promise.gp5 全部反）：
-        // GP5 字节 1 = **下扫**、字节 2 = **上扫**——py 的 base 读取
-        // （byte1=down 变量、byte2=up 变量）+ swapDirection 的网络效
-        // 果与 制谱基准 相反（GP3 教训同族：py/TuxGuitar 的方向语义与
-        // 制谱基准 相反，制谱基准 为准）。旧实现 byte1→up 反向。
+        // 扫弦方向（按文件格式的方向定义，2026-12-07 核对）：v5 的两个
+        // 字节依次是 strokeUp（向上扫）、strokeDown（向下扫）——与
+        // v3/v4 的顺序相反。IR 记六线谱上的箭头朝向：向下扫 = 低音弦
+        // 先响、谱面上从下往上走 → 'up'；向上扫 → 'down'。
         final a = _i8();
         final b = _i8();
         brush = a > 0 ? 'down' : (b > 0 ? 'up' : null);
       }
       if (f2 & 0x02 != 0) {
-        final d = _i8(); // BeatStrokeDirection：1 = up, 2 = down
-        pickStroke = d == 1 ? 'up' : (d == 2 ? 'down' : null);
+        // 拨片方向：1 = Up（向上扫）、2 = Down（向下扫）。与扫弦是同一个
+        // 方向定义，按箭头朝向换算（向上扫 → 'down'，向下扫 → 'up'）。
+        final d = _i8();
+        pickStroke = d == 1 ? 'down' : (d == 2 ? 'up' : null);
       }
     }
     if (flags & 0x10 != 0) _readMixTableChange();

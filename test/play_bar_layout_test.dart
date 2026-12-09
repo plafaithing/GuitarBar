@@ -2,8 +2,11 @@
 // 一行高回归源自 2026-10-31 走查修复：bottomSheet 槽的宽松约束下
 // Container 被拉满可用高度盖住谱面，须在 Scaffold 三种 body 形态下
 // 验证 PlayBar 高 < 100。
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:guitarbar/audio/play_metronome.dart';
 import 'package:guitarbar/ui/scores/play_bar.dart';
 import 'package:guitarbar/ui/theme.dart';
 
@@ -78,6 +81,82 @@ void main() {
         isNull);
     expect(stopButton(tester).onPressed, isNull);
   });
+
+  // —— 音量面板（2026-12-09 用户："当前音量条我都看不到了"）——
+  // 根因：系统滑杆"未填充轨道"的默认色与面板底色几乎相同，音量低时大半
+  // 条轨道看不见。未填充轨道必须用与面板底色反差大的颜色。
+
+  /// WCAG 相对亮度。
+  double luminance(Color c) {
+    double lin(double v) => v <= 0.03928
+        ? v / 12.92
+        : math.pow((v + 0.055) / 1.055, 2.4).toDouble();
+    return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+  }
+
+  /// WCAG 对比度（1–21）。
+  double contrast(Color a, Color b) {
+    final la = luminance(a), lb = luminance(b);
+    return (math.max(la, lb) + 0.05) / (math.min(la, lb) + 0.05);
+  }
+
+  for (final dark in [false, true]) {
+    testWidgets('音量面板（${dark ? '深色' : '浅色'}）：显示当前音量数字，未填充轨道与面板底色反差明显',
+        (tester) async {
+      double? changed;
+      await tester.pumpWidget(MaterialApp(
+          theme: dark ? GuitarBarTheme.dark() : GuitarBarTheme.light(),
+          home: Scaffold(
+              appBar: AppBar(title: const Text('T')),
+              body: const SizedBox.expand(),
+              bottomSheet: PlayBar(
+                  playing: false,
+                  paused: false,
+                  positionSeconds: 0,
+                  durationSeconds: 100,
+                  onToggle: _noop,
+                  onStop: _noop,
+                  onSeek: _noopSeek,
+                  rate: 1.0,
+                  onRateChanged: _noopRate,
+                  onLoopA: _noop,
+                  onLoopB: _noop,
+                  volume: 0.17,
+                  onVolumeChanged: (v) => changed = v))));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.volume_down));
+      await tester.pumpAndSettle();
+      expect(find.text('17'), findsOneWidget, reason: '面板顶部显示当前音量');
+
+      final slider = find.ancestor(
+          of: find.byType(Slider), matching: find.byType(RotatedBox));
+      final theme = tester
+          .widget<SliderTheme>(
+              find.descendant(of: slider, matching: find.byType(SliderTheme)))
+          .data;
+      final palette = dark ? darkPalette : lightPalette;
+      expect(contrast(theme.inactiveTrackColor!, palette.surface),
+          greaterThanOrEqualTo(3.0),
+          reason: '未填充轨道与面板底色反差不足，音量条会看不见');
+      expect(theme.activeTrackColor, palette.dataHue);
+
+      // 面板完整显示在播放条上方、屏幕以内。
+      final panelRect = tester.getRect(find
+          .ancestor(of: find.text('17'), matching: find.byType(DecoratedBox))
+          .first);
+      final barRect = tester.getRect(find.byType(PlayBar));
+      expect(panelRect.bottom, lessThanOrEqualTo(barRect.top));
+      expect(panelRect.left, greaterThanOrEqualTo(0));
+      expect(panelRect.top, greaterThanOrEqualTo(0));
+
+      // 点轨道靠上位置：音量变大，数字随之更新并回调。
+      final box = tester.getRect(slider);
+      await tester.tapAt(Offset(box.center.dx, box.top + box.height * 0.2));
+      await tester.pump();
+      expect(changed, greaterThan(0.5));
+      expect(find.text('17'), findsNothing);
+    });
+  }
 
   testWidgets('一行高回归：Scaffold 三种 body 形态下均为单行（高 < 100）',
       (tester) async {
@@ -236,6 +315,41 @@ void main() {
     await tester.tap(find.text('0.80'));
     await tester.pumpAndSettle();
     expect(toggles, 1, reason: '渐进开着时按钮应可点');
+  });
+
+  testWidgets('打点三选：同一个按钮，图标随模式变化（关/仅视觉/声音+视觉）',
+      (tester) async {
+    Widget barWith(TickMode mode) => MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: Scaffold(
+            bottomSheet: PlayBar(
+                playing: false,
+                paused: false,
+                positionSeconds: 0,
+                durationSeconds: 100.0,
+                onToggle: _noop,
+                onStop: _noop,
+                onSeek: _noopSeek,
+                rate: 1.0,
+                onRateChanged: _noopRate,
+                onLoopA: _noop,
+                onLoopB: _noop,
+                tickMode: mode,
+                onToggleTickMode: _noop)));
+    // 声音+视觉：实心节拍器。
+    await tester.pumpWidget(barWith(TickMode.full));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.av_timer), findsOneWidget);
+    expect(find.byIcon(Icons.visibility_outlined), findsNothing);
+    // 仅视觉：眼睛图标。
+    await tester.pumpWidget(barWith(TickMode.visual));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.visibility_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.av_timer), findsNothing);
+    // 关：空心节拍器。
+    await tester.pumpWidget(barWith(TickMode.off));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.av_timer_outlined), findsOneWidget);
   });
 }
 

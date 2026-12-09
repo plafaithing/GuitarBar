@@ -254,6 +254,156 @@ void main() {
       expect(parseGpif(xml).capo, 2);
     });
 
+    test('扫弦方向：gpif 的 Down（向下扫弦）记为谱面箭头朝上，Up 反之',
+        () {
+      // 2026-12-07 自查定案（Bluebird 实测）：IR 的 brush 与二进制格式
+      // 一样表示**六线谱上箭头的朝向**。高音弦在谱面上方，向下扫弦
+      //（手从 6 弦扫向 1 弦）在谱面上是向上走的 → 箭头朝上 'up'。gpif
+      // 写的是扫弦动作的名称（Down = 向下扫弦），须换算——此前原样读入，
+      // .gpx 谱的箭头全部与制谱基准相反。
+      String xmlWith(String direction) => '''<GPIF>
+        <MasterTrack><Tracks>0</Tracks></MasterTrack>
+        <Tracks><Track id="0"><Name><![CDATA[T]]></Name></Track></Tracks>
+        <MasterBars><MasterBar><Time>4/4</Time><Bars>0</Bars></MasterBar></MasterBars>
+        <Bars><Bar id="0"><Voices>0</Voices></Bar></Bars>
+        <Voices><Voice id="0"><Beats>0</Beats></Voice></Voices>
+        <Beats>
+          <Beat id="0"><Rhythm ref="0"/><Notes>0</Notes>
+            <Properties><Property name="Brush"><Direction>$direction</Direction></Property></Properties>
+          </Beat>
+        </Beats>
+        <Notes>
+          <Note id="0"><Properties><Property name="String"><String>1</String></Property><Property name="Fret"><Fret>0</Fret></Property></Properties></Note>
+        </Notes>
+        <Rhythms><Rhythm id="0"><NoteValue>Quarter</NoteValue></Rhythm></Rhythms>
+      </GPIF>''';
+      expect(parseGpif(xmlWith('Down')).tracks.single.measures.single.notes.single.brush,
+          'up', reason: '向下扫弦 = 谱面箭头朝上');
+      expect(parseGpif(xmlWith('Up')).tracks.single.measures.single.notes.single.brush,
+          'down', reason: '向上扫弦 = 谱面箭头朝下');
+    });
+
+    test('扫弦/琶音方向按文件格式的方向定义换算：Down = 向下扫 = 箭头朝上',
+        () {
+      // 文件里的方向字段有明确定义：Down = 向下扫（手从低音弦扫向高音弦，
+      // 低音弦先响；高音弦在谱面上方，所以六线谱上箭头尖端朝上 = IR 的
+      // 'up'）；Up = 向上扫 = 'down'。扫弦（Brush 属性）与琶音（Arpeggio
+      // 子元素）是同一个方向定义，换算必须一致。
+      String xmlWith(String arpeggio, String brush) => '''<GPIF>
+        <MasterTrack><Tracks>0</Tracks></MasterTrack>
+        <Tracks><Track id="0"><Name><![CDATA[T]]></Name></Track></Tracks>
+        <MasterBars><MasterBar><Time>4/4</Time><Bars>0</Bars></MasterBar></MasterBars>
+        <Bars><Bar id="0"><Voices>0</Voices></Bar></Bars>
+        <Voices><Voice id="0"><Beats>0</Beats></Voice></Voices>
+        <Beats>
+          <Beat id="0"><Rhythm ref="0"/><Notes>0</Notes>$arpeggio
+            <Properties><Property name="Brush"><Direction>$brush</Direction></Property></Properties>
+          </Beat>
+        </Beats>
+        <Notes>
+          <Note id="0"><Properties><Property name="String"><String>1</String></Property><Property name="Fret"><Fret>0</Fret></Property></Properties></Note>
+        </Notes>
+        <Rhythms><Rhythm id="0"><NoteValue>Quarter</NoteValue></Rhythm></Rhythms>
+      </GPIF>''';
+      NoteIr parse(String arpeggio, String brush) => parseGpif(
+              xmlWith(arpeggio, brush))
+          .tracks
+          .single
+          .measures
+          .single
+          .notes
+          .single;
+      expect(parse('', 'Down').brush, 'up');
+      expect(parse('', 'Up').brush, 'down');
+      expect(parse('<Arpeggio>Down</Arpeggio>', 'Down').arpeggio, 'up');
+      expect(parse('<Arpeggio>Up</Arpeggio>', 'Up').arpeggio, 'down');
+      // 定义的另一半：扫弦属性 / 琶音元素存在时，只有写 Up 才是向上扫，
+      // 其余取值（未知值、空、缺少 Direction）都按向下扫处理。
+      expect(parse('', 'Both').brush, 'up');
+      expect(parse('', '').brush, 'up');
+      expect(parse('<Arpeggio>Both</Arpeggio>', 'Down').arpeggio, 'up');
+      expect(parseGpif(xmlWith('<Arpeggio></Arpeggio>', 'Down')
+                  .replaceFirst('<Direction>Down</Direction>', ''))
+              .tracks
+              .single
+              .measures
+              .single
+              .notes
+              .single
+              .brush,
+          'up',
+          reason: 'Brush 属性存在但没有 Direction 子元素');
+    });
+
+    test('拨片方向与扫弦按同一个方向定义换算：Up（向上扫）记为箭头朝下',
+        () {
+      // 2026-12-08 审查修正。文件里拨片方向（PickStroke 属性）与扫弦
+      //（Brush 属性）用同一组取值：Direction 的 Up = 向上扫（高音弦先
+      // 响）、Down = 向下扫。IR 记谱面箭头的朝向，换算必须与扫弦一致——
+      // 此前拨片方向原样读入，同一个 Up 在扫弦与拨片上画成相反的箭头。
+      String xmlWith(String direction) => '''<GPIF>
+        <MasterTrack><Tracks>0</Tracks></MasterTrack>
+        <Tracks><Track id="0"><Name><![CDATA[T]]></Name></Track></Tracks>
+        <MasterBars><MasterBar><Time>4/4</Time><Bars>0</Bars></MasterBar></MasterBars>
+        <Bars><Bar id="0"><Voices>0</Voices></Bar></Bars>
+        <Voices><Voice id="0"><Beats>0</Beats></Voice></Voices>
+        <Beats>
+          <Beat id="0"><Rhythm ref="0"/><Notes>0</Notes>
+            <Properties><Property name="PickStroke"><Direction>$direction</Direction></Property></Properties>
+          </Beat>
+        </Beats>
+        <Notes>
+          <Note id="0"><Properties><Property name="String"><String>1</String></Property><Property name="Fret"><Fret>0</Fret></Property></Properties></Note>
+        </Notes>
+        <Rhythms><Rhythm id="0"><NoteValue>Quarter</NoteValue></Rhythm></Rhythms>
+      </GPIF>''';
+      String? pickStrokeOf(String direction) => parseGpif(xmlWith(direction))
+          .tracks
+          .single
+          .measures
+          .single
+          .notes
+          .single
+          .pickStroke;
+      expect(pickStrokeOf('Up'), 'down', reason: '向上扫 = 谱面箭头朝下');
+      expect(pickStrokeOf('Down'), 'up', reason: '向下扫 = 谱面箭头朝上');
+    });
+
+    test('跳转记号：Directions 的 Target（记号）与 Jump（指令）读入 directions',
+        () {
+      // 2026-12-07 补齐。Target = 记号位置（Segno / Coda / Fine），Jump =
+      // 回头指令（D.C. / D.S. 及 al Coda / al Fine 形式）和"去尾声"。名称
+      // 统一成小驼峰（Segno → segno、DaSegnoAlCoda → daSegnoAlCoda），
+      // 按出现顺序；没有记号的小节不写该字段。
+      const xml = '''<GPIF>
+        <MasterTrack><Tracks>0</Tracks></MasterTrack>
+        <Tracks><Track id="0"><Name><![CDATA[T]]></Name></Track></Tracks>
+        <MasterBars>
+          <MasterBar><Time>4/4</Time><Bars>0</Bars>
+            <Directions><Target>Segno</Target><Target>Coda</Target><Target>Fine</Target></Directions></MasterBar>
+          <MasterBar><Time>4/4</Time><Bars>0</Bars>
+            <Directions><Jump>DaSegnoAlCoda</Jump></Directions></MasterBar>
+          <MasterBar><Time>4/4</Time><Bars>0</Bars>
+            <Directions><Jump>DaCoda</Jump></Directions></MasterBar>
+          <MasterBar><Time>4/4</Time><Bars>0</Bars></MasterBar>
+        </MasterBars>
+        <Bars><Bar id="0"><Voices>0</Voices></Bar></Bars>
+        <Voices><Voice id="0"><Beats>0</Beats></Voice></Voices>
+        <Beats><Beat id="0"><Rhythm ref="0"/><Notes>0</Notes></Beat></Beats>
+        <Notes>
+          <Note id="0"><Properties><Property name="String"><String>1</String></Property><Property name="Fret"><Fret>0</Fret></Property></Properties></Note>
+        </Notes>
+        <Rhythms><Rhythm id="0"><NoteValue>Quarter</NoteValue></Rhythm></Rhythms>
+      </GPIF>''';
+      final measures = parseGpif(xml).tracks.single.measures;
+      expect(measures, hasLength(4));
+      expect(measures[0].directions, ['segno', 'coda', 'fine']);
+      expect(measures[1].directions, ['daSegnoAlCoda']);
+      // "去尾声"（To Coda）在文件里归在 Jump 下。
+      expect(measures[2].directions, ['daCoda']);
+      expect(measures[3].directions, isEmpty);
+    });
+
     test('capo 记录到 IR 但 fret 保持绝对品（capoApplied=false）', () {
       // gpif fret 是绝对品格（alphaTab 发声不加 capo）；IR 统一夹后品：
       // 9-2=7；1-2=-1 → 按弦在夹位之前（不可弹），clamp 0 按夹后空弦。

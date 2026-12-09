@@ -10,6 +10,7 @@ import '../../data/database.dart';
 import '../../state/practice_timer.dart';
 import '../../state/theme_settings.dart';
 import '../../ui/theme.dart';
+import '../../ui/tip_bar.dart';
 
 /// 个人中心：练琴打卡（计时/统计/热力图/补卡）+ 外观/调试/播放设置 + 数据导出/导入。
 class ProfilePage extends StatefulWidget {
@@ -57,23 +58,22 @@ class _ProfilePageState extends State<ProfilePage> {
             _panel(p, Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(children: [
-                  Expanded(
-                    child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('外观',
-                              style: TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w500,
-                                  color: p.ink)),
-                          const SizedBox(height: 2),
-                          Text('跟随系统自动切换浅色/深色',
-                              style:
-                                  TextStyle(fontSize: 12, color: p.muted)),
-                        ]),
-                  ),
-                  SegmentedButton<ThemeMode>(
+                // 外观行：窄宽度（小屏平板下半屏）下分段按钮放不下
+                //（复核实测 360 宽溢出 53px）——上下排布；宽屏左右排布。
+                LayoutBuilder(builder: (ctx, box) {
+                  final textCol = Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('外观',
+                            style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w500,
+                                color: p.ink)),
+                        const SizedBox(height: 2),
+                        Text('跟随系统自动切换浅色/深色',
+                            style: TextStyle(fontSize: 12, color: p.muted)),
+                      ]);
+                  final seg = SegmentedButton<ThemeMode>(
                     segments: const [
                       ButtonSegment(
                           value: ThemeMode.system, label: Text('跟随系统')),
@@ -83,8 +83,21 @@ class _ProfilePageState extends State<ProfilePage> {
                     ],
                     selected: {theme.mode},
                     onSelectionChanged: (s) => theme.setMode(s.first),
-                  ),
-                ]),
+                  );
+                  if (box.maxWidth < 500) {
+                    return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          textCol,
+                          const SizedBox(height: 8),
+                          seg,
+                        ]);
+                  }
+                  return Row(children: [
+                    Expanded(child: textCol),
+                    seg,
+                  ]);
+                }),
                 const Divider(),
                 const SizedBox(height: 4),
                 // 调试模式行（I2）：控制调音页诊断行显隐。
@@ -140,6 +153,8 @@ class _ProfilePageState extends State<ProfilePage> {
                     onChanged: theme.setCountInOnLoops,
                   ),
                 ]),
+                // 曲谱播放音量不在设置页（2026-12-08 用户需求）：它是播放
+                // 时随时要调的，放在曲谱页的播放条上（同一份设置）。
               ],
             )),
             const SizedBox(height: 24),
@@ -237,18 +252,27 @@ class _ProfilePageState extends State<ProfilePage> {
             .toStringAsFixed(1)
       ),
     ];
-    return Row(
-      children: [
-        for (final (i, s) in stats.indexed) ...[
-          if (i > 0) const Spacer(),
+    // 窄宽度下四列放不下（复核实测 360 宽溢出 23px 的一处）——自动换行
+    // 成两行两列；宽屏仍一行四列均匀分布。
+    return LayoutBuilder(builder: (ctx, box) {
+      final cols = [
+        for (final s in stats)
           Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(s.$1, style: TextStyle(fontSize: 12, color: p.muted)),
             // KPI 数值：displaySmall = 30/400 + tabular figures（主题角色内置）。
             Text(s.$2, style: Theme.of(context).textTheme.displaySmall),
           ]),
+      ];
+      if (box.maxWidth < 500) {
+        return Wrap(spacing: 24, runSpacing: 12, children: cols);
+      }
+      return Row(children: [
+        for (final (i, c) in cols.indexed) ...[
+          if (i > 0) const Spacer(),
+          c,
         ],
-      ],
-    );
+      ]);
+    });
   }
 
   /// 热力图：最近 90 天（滚动窗口，不按周对齐），横向 GridView，7 行；
@@ -384,7 +408,7 @@ class _ProfilePageState extends State<ProfilePage> {
     final minutes = int.tryParse(_minutesCtrl.text.trim());
     if (minutes == null || minutes <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('请先输入有效的补卡分钟数')));
+          tipBar(Text('请先输入有效的补卡分钟数')));
       return;
     }
     final now = DateTime.now();
@@ -408,30 +432,51 @@ class _ProfilePageState extends State<ProfilePage> {
   // ---- 数据分组 ----
 
   Widget _dataPanel(GuitarBarPalette p) {
-    return _panel(p, Row(children: [
-      Expanded(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('数据',
-              style: TextStyle(
-                  fontSize: 16, fontWeight: FontWeight.w500, color: p.ink)),
-          const SizedBox(height: 2),
-          Text('练习记录与调弦预设导出为 JSON 备份',
-              style: TextStyle(fontSize: 12, color: p.muted)),
-        ]),
-      ),
-      OutlinedButton(onPressed: _exportData, child: const Text('导出 JSON')),
-      const SizedBox(width: 8),
-      OutlinedButton(
-          onPressed: () => unawaited(_importData()),
-          child: const Text('导入 JSON')),
-    ]));
+    // 窄宽度下按钮行放不下（复核实测 360 宽溢出 23px）——上下排布；
+    // 宽屏左右排布。
+    return _panel(p, LayoutBuilder(builder: (ctx, box) {
+      final textCol = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('数据',
+                style: TextStyle(
+                    fontSize: 16, fontWeight: FontWeight.w500, color: p.ink)),
+            const SizedBox(height: 2),
+            Text('练习记录与调弦预设导出为 JSON 备份',
+                style: TextStyle(fontSize: 12, color: p.muted)),
+          ]);
+      final buttons = Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            OutlinedButton(
+                onPressed: _exportData, child: const Text('导出 JSON')),
+            OutlinedButton(
+                onPressed: () => unawaited(_importData()),
+                child: const Text('导入 JSON')),
+          ]);
+      if (box.maxWidth < 500) {
+        return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              textCol,
+              const SizedBox(height: 8),
+              buttons,
+            ]);
+      }
+      return Row(children: [
+        Expanded(child: textCol),
+        buttons,
+      ]);
+    }));
   }
 
   Future<void> _exportData() async {
     final ok = await exportToFile(_db);
     if (mounted && ok) {
       ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('已导出')));
+          .showSnackBar(tipBar(Text('已导出')));
     }
   }
 
@@ -442,11 +487,11 @@ class _ProfilePageState extends State<ProfilePage> {
     try {
       final ok = await importFromFile(_db);
       if (ok) {
-        messenger.showSnackBar(const SnackBar(content: Text('导入完成')));
+        messenger.showSnackBar(tipBar(Text('导入完成')));
         // 导入替换练习记录表 → watch 流自动重发，统计/热力图同步刷新。
       }
     } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('导入失败: $e')));
+      messenger.showSnackBar(tipBar(Text('导入失败: $e')));
     }
   }
 

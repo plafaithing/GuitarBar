@@ -196,7 +196,7 @@ void main() {
     expect(order.length, greaterThan(3), reason: 'm1 遍 2 次');
     final starts = <double>[];
     var acc = 0.0;
-    for (final k in order) {
+    for (final _ in order) {
       starts.add(acc);
       acc += 4;
     }

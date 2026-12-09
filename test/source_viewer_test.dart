@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -347,6 +348,46 @@ void main() {
         .state<ScrollableState>(find.byType(Scrollable))
         .position
         .pixels;
+
+    testWidgets('竖看滚动时右下角页号跟随当前页（2026-12-09：此前恒显示 1）',
+        (tester) async {
+      await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 4)));
+      await settleImages(tester);
+      await toScrollMode(tester);
+      expect(find.text('1 / 4'), findsOneWidget, reason: '顶部：第 1 页');
+      final state = tester.state<ScrollableState>(find.byType(Scrollable));
+      // 每页的实际显示高度（图片按查看器宽度等比缩放）+ 6 的间距。
+      final pageH = tester.getSize(find.byType(Image).first).height + 6;
+      // 滚到 [target]（不超过滚动范围）。列表只构建视口附近的页，后面的
+      // 页要先被构建、解码才有高度，滚动范围才会变长；一次跳太远会让
+      // 未解码的页带着 0 高度被回收，滚动几何失真——按视口高逐屏滚，
+      // 每屏等图片解码完成（贴近真实翻阅节奏）。
+      Future<void> scrollTo(double target) async {
+        var pos = state.position.pixels;
+        final limit = target.isInfinite
+            ? () => state.position.maxScrollExtent
+            : () => target;
+        for (var i = 0; i < 30; i++) {
+          final goal = limit();
+          if (pos >= goal - 0.5) break;
+          pos = math.min(goal, pos + 600);
+          state.position.jumpTo(pos.clamp(0.0, state.position.maxScrollExtent));
+          await settleImages(tester);
+        }
+        await tester.pumpAndSettle();
+      }
+
+      // 滚到第 3 页的中部。
+      await scrollTo(2 * pageH + pageH * 0.4);
+      expect(find.text('3 / 4'), findsOneWidget);
+      // 滚到底部：第 4 页。
+      await scrollTo(double.infinity);
+      expect(find.text('4 / 4'), findsOneWidget);
+      // 滚回顶部。
+      state.position.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(find.text('1 / 4'), findsOneWidget);
+    });
 
     testWidgets('Ctrl+滚轮：真的放大画面，且不带动纵向滚动', (tester) async {
       await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 6)));

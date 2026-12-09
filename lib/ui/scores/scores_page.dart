@@ -13,6 +13,7 @@ import '../../core/score/score_repository.dart';
 import '../../data/database.dart';
 import '../gbar_background.dart';
 import '../theme.dart';
+import '../tip_bar.dart';
 import 'recycle_bin_page.dart';
 import 'score_detail_page.dart';
 import 'score_sorting.dart';
@@ -167,7 +168,7 @@ class _ScoresPageState extends State<ScoresPage> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('导入失败：$e')));
+            .showSnackBar(tipBar(Text('导入失败：$e')));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -192,8 +193,8 @@ class _ScoresPageState extends State<ScoresPage> {
       });
       await _reload();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text(failedNames.isEmpty
+        ScaffoldMessenger.of(context).showSnackBar(tipBar(
+            Text(failedNames.isEmpty
                 ? '批量导入完成（$okCount 个文件）'
                 : '批量导入完成：成功 $okCount，失败 ${failedNames.length}'
                     '（${failedNames.join('、')}）')));
@@ -225,7 +226,7 @@ class _ScoresPageState extends State<ScoresPage> {
           p.basename(a.path), p.basename(b.path)));
     if (images.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('文件夹里没有图片（png/jpg/jpeg/webp）')));
+          tipBar(Text('文件夹里没有图片（png/jpg/jpeg/webp）')));
       return;
     }
     // 排序确认（2026-11-19 用户需求：文件夹导入与批量导入能力一致——
@@ -244,7 +245,7 @@ class _ScoresPageState extends State<ScoresPage> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('导入失败：$e')));
+            .showSnackBar(tipBar(Text('导入失败：$e')));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -289,7 +290,7 @@ class _ScoresPageState extends State<ScoresPage> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('导入失败：$e')));
+            .showSnackBar(tipBar(Text('导入失败：$e')));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -921,7 +922,7 @@ class _ScoresPageState extends State<ScoresPage> {
       await _reload();
       if (failed > 0 && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('删除完成，$failed 份失败')));
+            tipBar(Text('删除完成，$failed 份失败')));
       }
     }
   }
@@ -1006,13 +1007,13 @@ class _ScoresPageState extends State<ScoresPage> {
       await repo.updateTitle(s.id, finalName);
       await _reload();
       if (mounted && finalName != name) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text('同类型已有同名，已保存为「$finalName」')));
+        ScaffoldMessenger.of(context).showSnackBar(
+            tipBar(Text('同类型已有同名，已保存为「$finalName」')));
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('重命名失败：$e')));
+            .showSnackBar(tipBar(Text('重命名失败：$e')));
       }
     }
   }
@@ -1044,7 +1045,7 @@ class _ScoresPageState extends State<ScoresPage> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('删除失败：$e')));
+            .showSnackBar(tipBar(Text('删除失败：$e')));
       }
     }
   }

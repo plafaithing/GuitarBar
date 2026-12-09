@@ -107,7 +107,7 @@ void main() {
           for (final r in rows)
             if (r.length == 1) r.first
         };
-        var inv = 0, invSolo = 0, near = 0, biteNear = 0, biteWide = 0,
+        var inv = 0, near = 0, biteNear = 0, biteWide = 0,
             nearX = 0, nearXsolo = 0;
         final nearDetail = <String>[];
         final invDetail = <String>[];
@@ -130,8 +130,7 @@ void main() {
             if (dx < -1.0) {
               if (strict) {
                 if (solo.contains(a.mIdx)) {
-                  invSolo++;
-                } else {
+                        } else {
                   inv++;
                   if (invDetail.length < 12) {
                     invDetail.add('w${w.toInt()} m${a.mIdx + 1} '

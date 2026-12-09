@@ -1,10 +1,16 @@
 import 'dart:async';
+
 import 'dart:typed_data';
 
+import 'package:flutter_soloud/flutter_soloud.dart'
+    show AudioSource, SoundHash, SoundHandle;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/audio/sample_bank.dart';
 import 'package:guitarbar/audio/sample_player.dart';
+import 'package:guitarbar/audio/play_metronome.dart';
 import 'package:guitarbar/audio/score_player.dart' show ScorePlayback;
+import 'package:guitarbar/audio/sound_engine.dart'
+    show OutputDeviceStartFailure;
 import 'package:guitarbar/core/score/score_ir.dart';
 
 import 'score_player_test.dart' show FakeEngine;
@@ -47,7 +53,7 @@ void main() {
     final bank = SteelSampleBank(engine,
         assetLoader: loader ?? ((_) async => ByteData(4)));
     final player = SampleScorePlayer(engine, bank, onEnded: onEnded)
-      ..metronomeOn = false; // 本测试聚焦音符调度；count-in/打点另测
+      ..tickMode = TickMode.off; // 本测试聚焦音符调度；count-in/打点另测
     return (player, engine, bank);
   }
 
@@ -153,6 +159,48 @@ void main() {
     await player.stop();
   });
 
+  test('跳转记号：音符按回头后的顺序排入时间轴，播放头反查跟随跳转', () async {
+    // | Segno A | To Coda B | D.S. al Coda C | Coda D | E → 播放 A B C A B D E
+    // （各小节 4 拍、每小节第 1 拍一个音；tempo 60 → 1 拍 = 1s）。
+    final (player, engine, _) = make();
+    MeasureIr bar(int index, List<String> dirs) => MeasureIr(
+        index: index,
+        confidence: 1,
+        failed: false,
+        notes: [n(0, 6, 0)],
+        directions: dirs);
+    final ir = ScoreIr(
+        version: 1,
+        title: 't',
+        tempo: 60,
+        timeSignature: '4/4',
+        tuning: const ['E2', 'A2', 'D3', 'G3', 'B3', 'E4'],
+        capo: 0,
+        tracks: [
+          TrackIr(name: 'b', measures: [
+            bar(0, ['segno']),
+            bar(1, ['daCoda']),
+            bar(2, ['daSegnoAlCoda']),
+            bar(3, ['coda']),
+            bar(4, []),
+          ]),
+        ]);
+    expect(await player.play(ir), isTrue);
+    // 7 个播放小节：最后一个音在 24s，时长 = 24 + 1（时值）+ 1.2（尾音）。
+    expect(player.durationSeconds, closeTo(26.2, 1e-6));
+    // 时间推进到 25s：全部 7 个音（最后一个在 24s）都已进入前瞻窗口。
+    engine.engineTimeValue = const Duration(seconds: 25);
+    player.onTick();
+    expect(engine.scheduleLog, [
+      for (var k = 0; k < 7; k++) (Duration(seconds: 4 * k), Duration.zero),
+    ]);
+    // 播放头反查：12–16s 是重奏的 A（线性第 1 小节），20–24s 是尾声 D
+    // （线性第 4 小节）。
+    expect(player.linearBeatAt(13), 1);
+    expect(player.linearBeatAt(21), 13);
+    await player.stop();
+  });
+
   test('pause/resume：切声部 + 时间轴零点搬移 + 指针回卷重排被切音', () async {
     final (player, engine, _) = make();
     await player.play(fourNotes());
@@ -203,7 +251,7 @@ void main() {
     final bank = SteelSampleBank(engine,
         assetLoader: (_) => gate.future.then((_) => ByteData(4)));
     final player = SampleScorePlayer(engine, bank)
-      ..metronomeOn = false; // 本测试聚焦音符调度；count-in/打点另测
+      ..tickMode = TickMode.off; // 本测试聚焦音符调度；count-in/打点另测
     final playFuture = player.play(fourNotes());
     // 让 play 走到预载挂起点（gen 已捕获、等 gate 放行）。
     await pumpEventQueue();
@@ -406,7 +454,7 @@ test('count-in：预备拍先响、音符全部排在预备时长之后（首小
 
   test('位置轴=谱面秒：0.5x 播放位置与出声一致、曲终不提前', () async {
     final (p, e, _) = metMake();
-    p.metronomeOn = false; // 隔离预备拍：只看位置与出声的关系
+    p.tickMode = TickMode.off; // 隔离预备拍：只看位置与出声的关系
     p.setRate(0.5);
     expect(await p.play(barsIr(8)), isTrue); // 谱面 32s + 1.2s 尾音
     // 时长不随 rate 缩放（谱面秒）。
@@ -426,7 +474,7 @@ test('count-in：预备拍先响、音符全部排在预备时长之后（首小
 
   test('变速瞬间音乐位置连续：0.75x 续播无静音、AB 回跳落在 A 点', () async {
     final (p, e, _) = metMake();
-    p.metronomeOn = false; // 隔离 count-in，只看音符轴
+    p.tickMode = TickMode.off; // 隔离 count-in，只看音符轴
     expect(await p.play(barsIr(8)), isTrue);
     p.loopA = 8; // 第 3 小节
     p.loopB = 16; // 第 5 小节
@@ -498,7 +546,7 @@ test('count-in：预备拍先响、音符全部排在预备时长之后（首小
     expect(await p.play(twoBars()), isTrue);
     expect(sortedAts(e).length, 4, reason: '起播瞬间已排入 4 声预备拍');
     p.tickBeat.value = -2; // posTimer 未跑（测试直调），模拟灯排预备态
-    await p.setMetronomeOn(false);
+    await p.setTickMode(TickMode.off);
     expect(e.stopCount, 4, reason: '已排入的 4 声预备拍全部被切（即关即停）');
     expect(p.tickBeat.value, -1);
     // 预备时段过后音乐照常开始（无打点）：谱面位置从 0 起走。
@@ -529,7 +577,7 @@ test('count-in：预备拍先响、音符全部排在预备时长之后（首小
 
   test('暂停中变速：续播点仍是暂停位置（不把暂停时长算进去）', () async {
     final (p, e, _) = metMake();
-    p.metronomeOn = false;
+    p.tickMode = TickMode.off;
     expect(await p.play(barsIr(8)), isTrue);
     e.engineTimeValue = const Duration(seconds: 5);
     p.onTick();
@@ -680,7 +728,244 @@ test('count-in：预备拍先响、音符全部排在预备时长之后（首小
     await p.stop();
   });
 
+  // —— 打点三态（2026-12-07）：关 / 仅视觉 / 声音+视觉 ——
+
+  test('打点仅视觉：有预备拍节律、不出声、不加载打点音源；切到声音+视觉后开始响',
+      () async {
+    final (p, e, _) = metMake();
+    p.tickMode = TickMode.visual;
+    expect(await p.play(barsIr(8), startAt: 4), isTrue);
+    // 预备拍期间播放头停在起播点（节律仍在），但没有任何打点入队。
+    expect(p.positionSeconds.value, 4.0);
+    expect(e.scheduleLog, isEmpty, reason: '仅视觉：预备拍不出声');
+    expect(e.loadCount, 0, reason: '仅视觉不需要打点音源');
+    // 推进到音乐入窗：只有音符（谱面 4/5/6s），没有打点。
+    e.engineTimeValue = const Duration(milliseconds: 4500);
+    p.onTick();
+    expect(e.scheduleLog.length, 3, reason: 'only notes: ${e.scheduleLog}');
+    // 播放中切到声音+视觉：补载音源，之后的拍开始响。
+    await p.setTickMode(TickMode.full);
+    expect(e.loadCount, 2, reason: '切到有声音的档位才加载打点音源');
+    final mark = e.scheduleLog.length;
+    e.engineTimeValue = const Duration(milliseconds: 5000);
+    p.onTick();
+    // 此刻谱面位置 1.0s、窗口到 3.0s：拍 1/2/3s（引擎 5/6/7s）入队，
+    // 音符 0/1/2s 上一步已入队，音符 3s（引擎 7s）这一步入队。
+    expect(addedAts(e, mark), [5.0, 6.0, 7.0, 7.0]);
+    await p.stop();
+  });
+
+  test('打点播放中切到仅视觉：已排入的打点被切，之后只排音符', () async {
+    final (p, e, _) = metMake();
+    expect(await p.play(barsIr(8)), isTrue);
+    expect(e.scheduleLog.length, 4, reason: '起播预备拍 4 声已排入');
+    final stopBefore = e.stopCount;
+    await p.setTickMode(TickMode.visual);
+    expect(e.stopCount, greaterThan(stopBefore), reason: '已排入的预备拍被切');
+    e.engineTimeValue = const Duration(milliseconds: 4100);
+    p.onTick();
+    // 窗口内只有音符（谱面 0/1/2s），没有打点。
+    expect(e.scheduleLog.length, 4 + 3,
+        reason: '仅视觉：不再排入打点 ${e.scheduleLog}');
+    await p.stop();
+  });
+
+  test('打点播放中切到关：已排入的打点被切、灯排熄灭', () async {
+    final (p, e, _) = metMake();
+    expect(await p.play(barsIr(8)), isTrue);
+    final stopBefore = e.stopCount;
+    await p.setTickMode(TickMode.off);
+    expect(e.stopCount, greaterThan(stopBefore));
+    expect(p.tickBeat.value, -1, reason: '关：灯排熄灭');
+    await p.stop();
+  });
+
+  test('打点播放中 仅视觉 → 声音+视觉：从当前位置起的拍立即恢复出声', () async {
+    // 独立测试发现：不出声的档位下指针每帧快进到前瞻窗口沿；仅视觉
+    // 切回有声音时若不把指针拉回当前位置，接下来约 2 秒的拍已被跳过。
+    final (p, e, _) = metMake();
+    expect(await p.play(barsIr(8)), isTrue); // 预备拍 4 声，音乐从引擎 4.0s 起
+    e.engineTimeValue = const Duration(milliseconds: 4100);
+    p.onTick();
+    await p.setTickMode(TickMode.visual); // 已排入的打点被切
+    e.engineTimeValue = const Duration(milliseconds: 4300);
+    p.onTick(); // 仅视觉：窗口内（谱面 2.3s 前）的拍被跳过
+    await p.setTickMode(TickMode.full);
+    final mark = e.scheduleLog.length;
+    e.engineTimeValue = const Duration(milliseconds: 4500);
+    p.onTick(); // 谱面位置 0.5s，窗口到 2.5s：拍 1.0s、2.0s 入队
+    expect(addedAts(e, mark), [5.0, 6.0], reason: '引擎时刻 = 4.0 + 谱面秒');
+    await p.stop();
+  });
+
+  // —— 输出设备与引擎时钟（2026-12-09 用户实测"点击播放没响应"）——
+  // 真引擎在最后一个声部结束后约 0.5s 自动停掉输出设备，引擎时钟随之
+  // 冻结。这里验证播放器对设备的开关时序；真引擎下时钟确实推进见
+  // sample_player_device_test。
+
+  test('起播先启动输出设备、播放期间保持运行；暂停/停止恢复空闲自停',
+      () async {
+    final (p, e, _) = metMake();
+    p.tickMode = TickMode.visual; // 起播瞬间没有任何声部可排的档位
+    expect(await p.play(barsIr(2)), isTrue);
+    expect(e.startDeviceCalls, 1, reason: '起播前显式启动设备');
+    expect(e.keepAlive, isTrue, reason: '播放期间设备保持运行');
+    p.pause();
+    expect(e.keepAlive, isFalse, reason: '暂停：设备可空闲自停');
+    p.resume();
+    expect(e.keepAlive, isTrue, reason: '恢复：设备保持运行');
+    await p.stop();
+    expect(e.keepAlive, isFalse, reason: '停止：设备恢复空闲自停');
+  });
+
+  test('曲终：设备恢复空闲自停', () async {
+    final (p, e, _) = metMake();
+    expect(await p.play(barsIr(2)), isTrue); // 预备 4s + 谱面 8s + 尾音 1.2s
+    e.engineTimeValue = const Duration(seconds: 14);
+    p.onTick();
+    expect(p.playing, isFalse);
+    expect(e.keepAlive, isFalse, reason: '曲终后设备不应一直运行');
+  });
+
+  test('输出设备启动失败：play 抛出，不停在假播放态', () async {
+    final (p, e, _) = metMake();
+    e.failStartDevice = true;
+    await expectLater(
+        p.play(barsIr(2)), throwsA(isA<OutputDeviceStartFailure>()));
+    expect(p.playing, isFalse);
+    expect(e.scheduleCount, 0, reason: '时间轴未启动：没有任何声部入队');
+    expect(e.keepAlive, isFalse);
+  });
+
+  test('启动设备期间被 stop（页面关闭）：play 返回 false，不排声部，设备不保持运行',
+      () async {
+    final (p, e, _) = metMake();
+    e.startDeviceGate = Completer<void>();
+    final pending = p.play(barsIr(2));
+    // 等起播走到"正在等设备启动"这一步，再停掉播放器。
+    while (e.startDeviceCalls == 0) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    await p.stop();
+    e.startDeviceGate!.complete();
+    expect(await pending, isFalse, reason: '中止起播以 false 返回（页面据此不降级）');
+    expect(p.playing, isFalse);
+    expect(e.scheduleCount, 0, reason: '中止后不排任何声部');
+    expect(e.keepAlive, isFalse, reason: '中止后不保持设备运行');
+  });
+
+  // —— 曲谱播放音量（2026-12-07）：音符与打点都按总音量出声 ——
+
+  test('曲谱播放音量：打点与音符入队时乘以总音量；播放中调整立即改写已排声部',
+      () async {
+    final (p, e, _) = metMake();
+    p.volume = 0.5;
+    expect(await p.play(barsIr(8)), isTrue);
+    // 起播预备拍 4 声：原始音量 1.0 × 0.5。
+    expect(e.scheduleVolumes, [0.5, 0.5, 0.5, 0.5]);
+    // 入窗的音符与打点同样乘以总音量。
+    e.engineTimeValue = const Duration(milliseconds: 4100);
+    p.onTick();
+    expect(e.scheduleVolumes.length, greaterThan(4));
+    expect(e.scheduleVolumes.skip(4), everyElement(0.5));
+    final scheduledBefore = e.scheduleVolumes.length;
+    // 播放中调到 0.8：已在响/已排队的声部立即跟随（原始音量 × 0.8）。
+    p.volume = 0.8;
+    expect(e.lastVoiceVolume.values, isNotEmpty,
+        reason: '播放中调音量应改写已在响的声部');
+    expect(e.lastVoiceVolume.values.last, closeTo(0.8, 1e-9));
+    // 之后再入队的声部按新音量（谱面 3s 的音符与打点入窗）。
+    e.engineTimeValue = const Duration(milliseconds: 5500);
+    p.onTick();
+    expect(e.scheduleVolumes.length, greaterThan(scheduledBefore),
+        reason: '应有新的声部入队');
+    expect(e.scheduleVolumes.skip(scheduledBefore), everyElement(0.8));
+    // 越界值被限制在 0–1。
+    p.volume = 2.0;
+    expect(p.volume, 1.0);
+    p.volume = -1;
+    expect(p.volume, 0.0);
+    await p.stop();
+  });
+
+  test('扫弦/琶音的弦序 = 谱面箭头的走向：箭头朝上（向下扫弦）6 弦先响，朝下反之',
+      () async {
+    // 2026-12-07 自查定案：IR 的 brush/arpeggio 'up'|'down' 表示六线谱上
+    // 箭头的朝向（高音弦在上方）——'up' = 从 6 弦扫向 1 弦。此前扫弦按
+    // 动作名称理解（'down' → 6 弦先响），与显示口径相反：所有曲谱的
+    // 扫弦都被反向播放。
+    ScoreIr strum(String? brush, String? arpeggio) => ScoreIr(
+        version: 1,
+        title: 't',
+        tempo: 60,
+        timeSignature: '4/4',
+        tuning: const ['E2', 'A2', 'D3', 'G3', 'B3', 'E4'],
+        capo: 0,
+        tracks: [
+          TrackIr(name: '主旋律', measures: [
+            MeasureIr(index: 0, confidence: 1, failed: false, notes: [
+              for (final s in [4, 5, 6])
+                NoteIr(
+                    beat: 0,
+                    duration: 1,
+                    string: s,
+                    fret: 0,
+                    technique: null,
+                    confidence: null,
+                    brush: brush,
+                    arpeggio: arpeggio),
+            ]),
+          ]),
+        ]);
+    // 按调度时刻排序 = 实际发声的弦序（引擎按弦号区分采样并记录每次
+    // 调度的时刻与弦号）。
+    for (final (brush, arp, want) in [
+      ('up', null, [6, 5, 4]),
+      ('down', null, [4, 5, 6]),
+      (null, 'up', [6, 5, 4]),
+      (null, 'down', [4, 5, 6]),
+    ]) {
+      final engine = _StringEngine();
+      final bank = SteelSampleBank(engine,
+          assetLoader: (_) async => ByteData(4));
+      final p = SampleScorePlayer(engine, bank)..tickMode = TickMode.off;
+      expect(await p.play(strum(brush, arp)), isTrue);
+      final sounding = [...engine.scheduled]
+        ..sort((a, b) => a.$1.compareTo(b.$1));
+      expect([for (final x in sounding) x.$2], want,
+          reason: 'brush=$brush arpeggio=$arp 的发声弦序 sounding=$sounding');
+      await p.stop();
+    }
+  });
 }
 
 // —— 播放打点 / count-in（2026-12-01 跟练；用户实测"第一小节被跳过"
 // 的守卫测试）——
+
+/// 按弦号区分采样、并记录每次调度（时刻 + 弦号）的假引擎：扫弦/琶音
+/// 测试据此还原"实际发声的弦序"（按时刻排序）。采样文件名含弦号（如
+/// …-6E40-… = 6 弦）。
+class _StringEngine extends FakeEngine {
+  final _hashToString = <int, int>{};
+  final scheduled = <(Duration at, int string)>[];
+
+  @override
+  Future<AudioSource> loadOgg(String key, Uint8List bytes) {
+    final s = int.parse(RegExp(r'-(\d)[A-G]').firstMatch(key)!.group(1)!);
+    // ignore: invalid_use_of_internal_member
+    final src = AudioSource(SoundHash(_hashToString.length + 1));
+    _hashToString[src.soundHash.hash] = s;
+    return Future.value(src);
+  }
+
+  @override
+  SoundHandle scheduleAt(AudioSource src,
+      {required Duration atTime,
+      double scale = 1,
+      Duration? duration,
+      double volume = 1}) {
+    scheduled.add((atTime, _hashToString[src.soundHash.hash] ?? -1));
+    return super.scheduleAt(src,
+        atTime: atTime, scale: scale, duration: duration, volume: volume);
+  }
+}

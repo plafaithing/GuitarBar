@@ -18,6 +18,7 @@ import '../../state/tuning_state.dart';
 import '../scores/score_detail_page.dart';
 import '../scores/scores_page.dart';
 import '../../ui/theme.dart';
+import '../tip_bar.dart';
 import 'guitar_headstock.dart';
 import 'preset_editor.dart';
 import 'preset_sheet.dart';
@@ -118,7 +119,7 @@ class _TunerPageState extends State<TunerPage> {
         if (mounted) {
           setState(() {});
           ScaffoldMessenger.of(context)
-              .showSnackBar(SnackBar(content: Text(e.message)));
+              .showSnackBar(tipBar(Text(e.message)));
         }
       } on Exception catch (e) {
         // 打开设备失败（权限/设备被占用/虚拟声卡异常等，多为 PlatformException）：
@@ -126,8 +127,8 @@ class _TunerPageState extends State<TunerPage> {
         _lastError = e.toString();
         if (mounted) {
           setState(() {});
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-              content: Text('麦克风打开失败: $e'),
+          ScaffoldMessenger.of(context).showSnackBar(tipBar(
+              Text('麦克风打开失败: $e'),
               duration: const Duration(seconds: 5)));
         }
       }
@@ -196,7 +197,7 @@ class _TunerPageState extends State<TunerPage> {
     });
     if (removed) {
       ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('设备已移除，已回退系统默认')));
+          tipBar(Text('设备已移除，已回退系统默认')));
     }
   }
 
@@ -726,8 +727,8 @@ class _TunerPageState extends State<TunerPage> {
         editing: s, lockNotes: true, initialName: title);
     if (saved == null || saved.id == s.id) return; // 正常转正或取消
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('已有同音高的调弦，已为你切换：「${saved.name}」'),
+    ScaffoldMessenger.of(context).showSnackBar(tipBar(
+        Text('已有同音高的调弦，已为你切换：「${saved.name}」'),
         behavior: SnackBarBehavior.floating));
   }
 
@@ -771,8 +772,8 @@ class _TunerPageState extends State<TunerPage> {
     // 文案（2026-12-01 用户定稿）：说清"它取代了暂存、就是保存的调弦"
     // ——旧文案"已保存为你新建的"没说清这层。保存钮随暂存清掉而消失，
     // 用户不需要再点保存。
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(
+    ScaffoldMessenger.of(context).showSnackBar(tipBar(
+        Text(
             '与你暂存的调弦相同，已用「${created.name}」作为保存的调弦'),
         behavior: SnackBarBehavior.floating));
   }
