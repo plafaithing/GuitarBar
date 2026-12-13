@@ -23,7 +23,8 @@ class TabView extends StatefulWidget {
       this.loopABeats,
       this.onNoteTap,
       this.onFailedTap,
-      this.onNoteLongPress});
+      this.onNoteLongPress,
+      this.onBlankTap});
   final ScoreIr ir;
 
   /// 播放头拍位 listenable（2026-11-24 跟随针重构）：painter repaint
@@ -47,6 +48,11 @@ class TabView extends StatefulWidget {
   /// 长按音
   final void Function(int measureIndex, int noteIndex, NoteIr note)?
       onNoteLongPress;
+
+  /// 点击谱面空白（未命中任何音符 / 失败小节）时调用。宿主用它收起
+  /// 播放条工具翼——命中音符时**不**调用，点音符插针不收起工具翼
+  /// （2026-12-10 播放条重设计）。
+  final VoidCallback? onBlankTap;
 
   @override
   State<TabView> createState() => _TabViewState();
@@ -173,13 +179,17 @@ class _TabViewState extends State<TabView> {
         controller: _scroll,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTapUp: (d) => _hitTest(d.localPosition, layoutW, tap: true),
+          onTapUp: (d) {
+            if (! _hitTest(d.localPosition, layoutW, tap: true)) {
+              widget.onBlankTap?.call();
+            }
+          },
           onLongPressEnd: (d) => _hitTest(d.localPosition, layoutW, tap: false),
           child: SizedBox(
             width: w,
-            // 底部缓冲 = PlayBar 高（64，bottomSheet 常驻
-            // 底时
-            height: layout.sizeFor(layoutW).height + 64,
+            // 底部缓冲：灵动岛播放条（岛底距进度线 10 + 岛高 50）上方
+            // 再留 16，末行可滚出岛身之外（2026-12-10 播放条重设计）。
+            height: layout.sizeFor(layoutW).height + 76,
             child: Stack(children: [
               Positioned.fill(
                 child: CustomPaint(
@@ -220,7 +230,9 @@ class _TabViewState extends State<TabView> {
   /// 音
   /// （拥挤音右移 14px），容差须小于修正
   /// 前一音；也须小于同拍同弦 12px 错开步长
-  void _hitTest(Offset local0, double containerWidth, {required bool tap}) {
+  ///
+  /// 返回是否命中了谱面元素（音符或失败小节）；未命中即点在空白处。
+  bool _hitTest(Offset local0, double containerWidth, {required bool tap}) {
     // 谱面排版宽 1300 上限 + 居中偏移（命中反算需扣除 xOff）。
     final maxWidth = TabLayout.effectiveWidth(containerWidth);
     final local =
@@ -233,7 +245,7 @@ class _TabViewState extends State<TabView> {
         : widget.onNoteLongPress != null;
     if (tracks.isEmpty ||
         (!hasNoteCb && widget.onFailedTap == null)) {
-      return;
+      return false;
     }
     for (final m in tracks.first.measures) {
       final mx = layout.measureX(m.index, maxWidth);
@@ -248,7 +260,7 @@ class _TabViewState extends State<TabView> {
         final rowBottom = layout.stringY(6, row);
         if (local.dy >= rowTop - 8 && local.dy <= rowBottom + 8) {
           widget.onFailedTap?.call(m.index);
-          return;
+          return true;
         }
         continue;
       }
@@ -273,7 +285,7 @@ class _TabViewState extends State<TabView> {
           (local.dx - best.x).abs() < 14 &&
           (local.dy - best.y).abs() < TabLayout.stringGap / 2) {
         final measures = tracks.first.measures;
-        if (best.mIdx < 0 || best.mIdx >= measures.length) return;
+        if (best.mIdx < 0 || best.mIdx >= measures.length) return false;
         final idx = measures[best.mIdx]
             .notes
             .indexWhere((n) => identical(n, best!.note));
@@ -283,7 +295,7 @@ class _TabViewState extends State<TabView> {
           } else {
             widget.onNoteLongPress?.call(best.mIdx, idx, best.note);
           }
-          return;
+          return true;
         }
       }
     }
@@ -306,10 +318,11 @@ class _TabViewState extends State<TabView> {
           } else {
             widget.onNoteLongPress?.call(m.index, i, n);
           }
-          return;
+          return true;
         }
       }
     }
+    return false;
   }
 }
 

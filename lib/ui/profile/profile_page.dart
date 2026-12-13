@@ -26,6 +26,8 @@ class _ProfilePageState extends State<ProfilePage> {
   // H2/H4：热力图悬停或点选的日期（ValueNotifier 局部刷新，不 setState
   // 整页；触屏点选持续显示直到点其它格）。
   final ValueNotifier<DateTime?> _hoverDay = ValueNotifier(null);
+  // 打卡明细展开态（默认收起，展开/收起整列表）。
+  bool _showRecords = false;
 
   @override
   void initState() {
@@ -44,9 +46,14 @@ class _ProfilePageState extends State<ProfilePage> {
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeSettingsState>();
     final p = context.palette;
+    // 宽屏约束（2026-12 规格书 2.6.3）：内容最宽 960 居中，与其他页面
+    // 宽屏规范一致；窄屏不受影响。
     return Padding(
       padding: const EdgeInsets.all(24),
-      child: SingleChildScrollView(
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 960),
+          child: SingleChildScrollView(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -161,6 +168,8 @@ class _ProfilePageState extends State<ProfilePage> {
             _dataPanel(p),
           ],
         ),
+        ),
+      ),
       ),
     );
   }
@@ -174,18 +183,27 @@ class _ProfilePageState extends State<ProfilePage> {
         Row(children: [
           // 主按钮：running 时展示实时计时（每秒随 Consumer 重建）。
           Consumer<PracticeTimer>(builder: (_, t, _) {
-            return FilledButton.icon(
-              // 用户反馈：positive 绿太突兀 → 浅色钮（白底墨字/暗板深底浅字，
-              // 随 palette 自适应）；running 只变图标/文字。
-              style: FilledButton.styleFrom(
-                  backgroundColor: context.palette.surface,
-                  foregroundColor: context.palette.ink,
-                  side: BorderSide(color: context.palette.border)),
-              onPressed: () => unawaited(t.running ? t.stop() : t.start()),
-              icon: Icon(t.running ? Icons.stop : Icons.play_arrow),
-              label: Text(t.running
-                  ? '停止（${_mmss(t.elapsedSeconds)}）'
-                  : '开始练习'),
+            return Expanded(
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    FilledButton.icon(
+                      // 用户反馈：positive 绿太突兀 → 浅色钮（白底墨字/暗板
+                      // 深底浅字，随 palette 自适应）；running 只变图标/文字。
+                      style: FilledButton.styleFrom(
+                          backgroundColor: context.palette.surface,
+                          foregroundColor: context.palette.ink,
+                          side: BorderSide(color: context.palette.border)),
+                      // 停止时不足 30 秒的提示走统一的函数：只在按下的地方用
+                      // 提示条出一次，不在卡片里长挂一行字。
+                      onPressed: () => unawaited(
+                          t.running ? stopPracticeWithTip(context, t) : t.start()),
+                      icon: Icon(t.running ? Icons.stop : Icons.play_arrow),
+                      label: Text(t.running
+                          ? '停止（${_mmss(t.elapsedSeconds)}）'
+                          : '开始练习'),
+                    ),
+                  ]),
             );
           }),
         ]),
@@ -205,6 +223,28 @@ class _ProfilePageState extends State<ProfilePage> {
                     style: TextStyle(fontSize: 12, color: p.muted)),
                 const SizedBox(height: 8),
                 _heatmap(minutesPerDay(rows), p),
+                const SizedBox(height: 12),
+                // 打卡明细（2026-12 规格书 2.6.1）：默认收起；展开后单条
+                // 可删——删错的补卡/误记录从这里清，删除经 watch 流自动
+                // 重算统计、热力图与连续天数。
+                InkWell(
+                  onTap: () => setState(() => _showRecords = !_showRecords),
+                  borderRadius: BorderRadius.circular(10),
+                  child: Row(children: [
+                    Icon(_showRecords ? Icons.expand_less : Icons.expand_more,
+                        size: 18, color: p.muted),
+                    const SizedBox(width: 6),
+                    Text('最近练习记录',
+                        style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                            color: p.ink)),
+                    const Spacer(),
+                    Text('共 ${rows.length} 条',
+                        style: TextStyle(fontSize: 12, color: p.muted)),
+                  ]),
+                ),
+                if (_showRecords) ..._recordRows(rows, p),
               ],
             );
           },
@@ -234,16 +274,18 @@ class _ProfilePageState extends State<ProfilePage> {
     final today0 = DateTime(now.year, now.month, now.day);
     final monday = today0.subtract(Duration(days: today0.weekday - 1));
     final tomorrow = today0.add(const Duration(days: 1));
+    // 今日、本周与热力图用同一份"每天多少分钟"（minutesPerDay），三处的
+    // 数字才对得上。
+    final minutes = minutesPerDay(rows);
     final stats = [
-      (
-        '今日（分）',
-        (totalSeconds(rows, today0, tomorrow) ~/ 60).toString()
-      ),
+      ('今日（分）', (minutes[today0] ?? 0).toString()),
       ('连续（天）', streakDays(practiceDays(rows), now).toString()),
       (
         '本周（分）',
-        (totalSeconds(rows, monday, monday.add(const Duration(days: 7))) ~/ 60)
-            .toString()
+        [
+          for (var i = 0; i < today0.weekday; i++)
+            minutes[monday.add(Duration(days: i))] ?? 0
+        ].fold(0, (a, b) => a + b).toString()
       ),
       (
         '30 天（时）',
@@ -275,45 +317,76 @@ class _ProfilePageState extends State<ProfilePage> {
     });
   }
 
-  /// 热力图：最近 90 天（滚动窗口，不按周对齐），横向 GridView，7 行；
-  /// H2：右侧信息栏（悬停日详情 / 本周合计）。
+  /// 热力图：最近 90 天窗口、起始日对齐到周一（2026-12 规格书 2.6.2），
+  /// 7 行固定对应周一至周日（窗口 90–96 天，最后一列仍是今天，无未来
+  /// 日格）；列上方月份标签随横向滚动一起走，右下角补图例；H2 右侧
+  /// 信息栏（悬停日详情 / 本周合计）不变。
   Widget _heatmap(Map<DateTime, int> minutes, GuitarBarPalette p) {
     final now = DateTime.now();
     final today0 = DateTime(now.year, now.month, now.day);
-    final start = today0.subtract(const Duration(days: 89));
+    final rawStart = today0.subtract(const Duration(days: 89));
+    final start = rawStart.subtract(Duration(days: rawStart.weekday - 1));
+    final days = today0.difference(start).inDays + 1;
+    // 列 = 周（7 行对应周一至周日），列数 = 窗口周数；月末列留空格补齐。
+    final weeks = (days + 6) ~/ 7;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Expanded(
-          child: SizedBox(
-            height: 124, // 7 行 × 16px + 6 × 2px 间距
-            child: GridView.count(
-              scrollDirection: Axis.horizontal,
-              crossAxisCount: 7,
-              mainAxisSpacing: 2,
-              crossAxisSpacing: 2,
+          child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                for (var i = 0; i < 90; i++)
-                  GestureDetector(
-                    // H4：触屏点选（与鼠标悬停并存；点选持续显示直到点其它格）。
-                    onTap: () =>
-                        _hoverDay.value = start.add(Duration(days: i)),
-                    child: MouseRegion(
-                      onEnter: (_) =>
-                          _hoverDay.value = start.add(Duration(days: i)),
-                      onExit: (_) => _hoverDay.value = null,
-                      child: _heatCell(
-                          start.add(Duration(days: i)),
-                          minutes[start.add(Duration(days: i))] ?? 0,
-                          start.add(Duration(days: i)).isAfter(today0),
-                          p,
-                          isDark),
-                    ),
+                SizedBox(
+                  height: 146, // 月份标签 16 + 4 + 7 行 × 16px + 6 × 2px 间距
+                  child: SingleChildScrollView(
+                    // 宽屏下周列放得下不滚；360 窄屏放不下时横向滚动
+                    //（标签与列同步滚，对齐不破坏）。
+                    scrollDirection: Axis.horizontal,
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _monthLabels(start, weeks, p),
+                          const SizedBox(height: 4),
+                          Row(children: [
+                            for (var c = 0; c < weeks; c++)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 2),
+                                child: Column(children: [
+                                  for (var w = 0; w < 7; w++)
+                                    _heatCell(
+                                        c * 7 + w < days
+                                            ? start.add(
+                                                Duration(days: c * 7 + w))
+                                            : null,
+                                        c * 7 + w < days
+                                            ? (minutes[start.add(Duration(
+                                                    days: c * 7 + w))] ??
+                                                0)
+                                            : 0,
+                                        p,
+                                        isDark),
+                                ]),
+                              ),
+                          ]),
+                        ]),
                   ),
-              ],
-            ),
-          ),
+                ),
+                const SizedBox(height: 6),
+                // 图例（右下角）：少 □ ■ ■ ■ 多，四档同热力图配色。
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Text('少', style: TextStyle(fontSize: 11, color: p.muted)),
+                    _legendCell(0, p, isDark),
+                    _legendCell(10, p, isDark),
+                    _legendCell(30, p, isDark),
+                    _legendCell(60, p, isDark),
+                    const SizedBox(width: 1),
+                    Text('多', style: TextStyle(fontSize: 11, color: p.muted)),
+                  ]),
+                ),
+              ]),
         ),
         const SizedBox(width: 12),
         // 信息栏：悬停显示单日详情，未悬停显示本周合计。
@@ -361,7 +434,7 @@ class _ProfilePageState extends State<ProfilePage> {
                         style: TextStyle(
                             fontSize: 24,
                             fontWeight: FontWeight.w600,
-                            color: _heatColor(min, p, false, isDark),
+                            color: _heatColor(min, p, isDark),
                             fontFeatures: const [
                               FontFeature.tabularFigures()
                             ])),
@@ -373,35 +446,156 @@ class _ProfilePageState extends State<ProfilePage> {
     );
   }
 
-  /// 色阶（H1 按主题分支）：浅色 0 → rule；<20 分 → dataHue@0.3；<45 →
-  /// @0.6；≥45 → 全量。深色实底绿阶梯（GitHub 深色同款）：0 → surface；
-  /// <20 → 0xFF1B3A2A；<45 → 0xFF1F5C3D；≥45 → positive。
-  Color _heatColor(int min, GuitarBarPalette p, bool future, bool isDark) {
-    if (isDark) {
-      if (future || min == 0) return p.surface;
-      if (min < 20) return const Color(0xFF1B3A2A);
-      if (min < 45) return const Color(0xFF1F5C3D);
-      return p.positive;
+  /// 月份标签：月首所在的周列上方标月名（GitHub 热力图同款；同一列
+  /// 出现两个月首时取靠后一个月）。
+  Widget _monthLabels(DateTime start, int weeks, GuitarBarPalette p) {
+    const pitch = 18.0; // 16px 列 + 2px 间距
+    final labels = <int, int>{};
+    for (var w = 0; w < weeks; w++) {
+      for (var d = 0; d < 7; d++) {
+        final day = start.add(Duration(days: w * 7 + d));
+        final prev = day.subtract(const Duration(days: 1));
+        if (w * 7 + d == 0 || day.month != prev.month) {
+          labels[w] = day.month;
+        }
+      }
     }
-    if (future || min == 0) return p.rule;
-    if (min < 20) return p.dataHue.withValues(alpha: 0.3);
-    if (min < 45) return p.dataHue.withValues(alpha: 0.6);
+    return SizedBox(
+      height: 16,
+      width: weeks * pitch,
+      child: Stack(children: [
+        for (final e in labels.entries)
+          Positioned(
+            left: e.key * pitch,
+            child: Text('${e.value}月',
+                style: TextStyle(fontSize: 11, color: p.muted)),
+          ),
+      ]),
+    );
+  }
+
+  /// 色阶（2026-12 规格书 1.2.3 统一）：全档归入 dataHue 琥珀色阶，消除
+  /// 浅色琥珀、深色变绿的割裂感。浅色 0 → rule；<20 → dataHue@0.3；
+  /// <45 → @0.6；≥45 → 本色。深色 0 → surface；<20 → @0.28；<45 →
+  /// @0.58；≥45 → 本色。
+  Color _heatColor(int min, GuitarBarPalette p, bool isDark) {
+    if (min == 0) return isDark ? p.surface : p.rule;
+    if (isDark) {
+      if (min < 20) return p.dataHue.withValues(alpha: 0.28);
+      if (min < 45) return p.dataHue.withValues(alpha: 0.58);
+    } else {
+      if (min < 20) return p.dataHue.withValues(alpha: 0.3);
+      if (min < 45) return p.dataHue.withValues(alpha: 0.6);
+    }
     return p.dataHue;
   }
 
   /// 单日格（H3）：空格 1px palette.border 边框可见化（两主题皆可辨），
-  /// 已练格维持色阶无边框。
-  Widget _heatCell(DateTime day, int min, bool future, GuitarBarPalette p,
-      bool isDark) {
-    final empty = future || min == 0;
-    return Container(
+  /// 已练格维持色阶无边框；[day] 为 null = 窗口外补位格（末列空白，
+  /// 不可见、不响应）。
+  Widget _heatCell(DateTime? day, int min, GuitarBarPalette p, bool isDark) {
+    final cell = Container(
+      width: 16,
+      height: 16,
       decoration: BoxDecoration(
-        color: _heatColor(min, p, future, isDark),
+        color: day == null ? null : _heatColor(min, p, isDark),
         borderRadius: BorderRadius.circular(3),
-        border: empty ? Border.all(color: p.border) : null,
+        border: day == null
+            ? null
+            : (min == 0 ? Border.all(color: p.border) : null),
+      ),
+    );
+    if (day == null) return cell;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: GestureDetector(
+        // H4：触屏点选（与鼠标悬停并存；点选持续显示直到点其它格）。
+        onTap: () => _hoverDay.value = day,
+        child: MouseRegion(
+          onEnter: (_) => _hoverDay.value = day,
+          onExit: (_) => _hoverDay.value = null,
+          child: cell,
+        ),
       ),
     );
   }
+
+  /// 图例格：10px 小方块，四档颜色与热力图同源。
+  Widget _legendCell(int min, GuitarBarPalette p, bool isDark) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2),
+        child: Container(
+          width: 10,
+          height: 10,
+          decoration: BoxDecoration(
+            color: _heatColor(min, p, isDark),
+            borderRadius: BorderRadius.circular(2),
+            border: min == 0 ? Border.all(color: p.border) : null,
+          ),
+        ),
+      );
+
+  /// 打卡明细行（最新在前，最多 30 条防列表过长）：日期时段、时长、
+  /// 备注 + 单条删除。
+  List<Widget> _recordRows(List<PracticeSession> rows, GuitarBarPalette p) {
+    final sorted = [...rows]..sort((a, b) => b.startedAt.compareTo(a.startedAt));
+    return [
+      for (final r in sorted.take(30))
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Row(children: [
+            Expanded(
+              flex: 3,
+              child: Text('${_dhm(r.startedAt)}–${_hm(r.endedAt)}',
+                  maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                      fontSize: 13,
+                      color: p.ink,
+                      fontFeatures: const [FontFeature.tabularFigures()])),
+            ),
+            // 不足一分钟的记录按秒显示，不写成"0 分钟"。
+            Text(
+                r.durationSeconds < 60
+                    ? '${r.durationSeconds} 秒'
+                    : '${r.durationSeconds ~/ 60} 分钟',
+                style: TextStyle(
+                    fontSize: 12,
+                    color: p.muted,
+                    fontFeatures: const [FontFeature.tabularFigures()])),
+            const SizedBox(width: 12),
+            Expanded(
+              flex: 2,
+              child: Text(r.note ?? '',
+                  maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: p.muted)),
+            ),
+            SizedBox(
+              width: 36,
+              height: 28,
+              child: IconButton(
+                tooltip: '删除此条记录',
+                iconSize: 16,
+                padding: EdgeInsets.zero,
+                icon: Icon(Icons.delete_outline, color: p.muted),
+                onPressed: () => unawaited(_deleteSession(r)),
+              ),
+            ),
+          ]),
+        ),
+    ];
+  }
+
+  /// 删除单条打卡（清错误补卡/误记录的入口）；watch 流自动重算统计、
+  /// 热力图与连续天数。
+  Future<void> _deleteSession(PracticeSession r) async {
+    await (_db.delete(_db.practiceSessions)..where((s) => s.id.equals(r.id)))
+        .go();
+  }
+
+  String _hm(DateTime t) =>
+      '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
+  String _dhm(DateTime t) =>
+      '${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')} ${_hm(t)}';
 
   /// 手动补卡：选日期（当日 20:00 起算）+ 面板内输入分钟数。
   Future<void> _makeUpSession() async {
@@ -442,7 +636,7 @@ class _ProfilePageState extends State<ProfilePage> {
                 style: TextStyle(
                     fontSize: 16, fontWeight: FontWeight.w500, color: p.ink)),
             const SizedBox(height: 2),
-            Text('练习记录与调弦预设导出为 JSON 备份',
+            Text('JSON 备份（打卡/调弦/设置）或整库归档包（含曲谱与页图）',
                 style: TextStyle(fontSize: 12, color: p.muted)),
           ]);
       final buttons = Wrap(
@@ -455,6 +649,14 @@ class _ProfilePageState extends State<ProfilePage> {
             OutlinedButton(
                 onPressed: () => unawaited(_importData()),
                 child: const Text('导入 JSON')),
+            // 整库归档（2026-12 规格书 2.6.4）：含曲谱源文件与页图，
+            // 供 Windows → iPad 完整迁移。
+            OutlinedButton(
+                onPressed: () => unawaited(_exportZip()),
+                child: const Text('导出归档包')),
+            OutlinedButton(
+                onPressed: () => unawaited(_importZip()),
+                child: const Text('导入归档包')),
           ]);
       if (box.maxWidth < 500) {
         return Column(
@@ -495,15 +697,53 @@ class _ProfilePageState extends State<ProfilePage> {
     }
   }
 
+  Future<void> _exportZip() async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final ok = await exportArchiveToFile(_db);
+      if (mounted && ok) {
+        messenger.showSnackBar(tipBar(Text('已导出归档包')));
+      }
+    } catch (e) {
+      messenger.showSnackBar(tipBar(Text('导出失败: $e')));
+    }
+  }
+
+  /// 导入整库归档：恢复直接覆盖数据根的库文件与曲谱文件（覆盖前自动
+  /// 备份现有数据）。库连接是启动时一次性建立的，运行中的连接仍指向
+  /// 旧文件——必须重启应用才生效，用对话框明示（不能只靠 snackbar 一闪）。
+  Future<void> _importZip() async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final ok = await importArchiveFromFile();
+      if (!ok || !mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('恢复完成'),
+          content: const Text(
+              '整库已恢复。请关闭并重新打开 GuitarBar，恢复的数据才会生效。'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx), child: const Text('好')),
+          ],
+        ),
+      );
+    } catch (e) {
+      messenger.showSnackBar(tipBar(Text('导入失败: $e')));
+    }
+  }
+
   // ---- 公共 ----
 
   /// V2：面板融底色（ground 与页面背景同色，只剩 1px 边框勾轮廓）。
+  /// 圆角统一 12（2026-12 规格书 1.3：容器/卡片/面板 12px）。
   Widget _panel(GuitarBarPalette p, Widget child) => Container(
         width: double.infinity,
         padding: const EdgeInsets.all(16),
         decoration: BoxDecoration(
           color: p.panel,
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(12),
           border: Border.all(color: p.border),
         ),
         child: child,

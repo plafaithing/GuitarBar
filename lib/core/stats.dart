@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import '../data/database.dart';
 
 /// 练习统计纯函数：打卡页与顶栏共用，无 UI 依赖（TDD，test/stats_test.dart）。
@@ -26,12 +28,18 @@ int totalSeconds(List<PracticeSession> rows, DateTime from, DateTime to) =>
         .where((r) => !r.startedAt.isBefore(from) && r.startedAt.isBefore(to))
         .fold(0, (sum, r) => sum + r.durationSeconds);
 
-/// 分钟按自然日聚合（不足一分钟截断）。
+/// 分钟按自然日聚合。先把一天的秒数加总、再折成分钟——逐条截断会把同
+/// 一天两条不足一分钟的记录都算成 0（2026-12-12 用户实测：32 秒 + 49 秒
+/// 的两次练习，统计卡片显示今日 1 分钟，热力图却是空的）。当天有记录
+/// 但合计不足一分钟的按 1 分钟计：练习满 30 秒就会落库，热力图上不能
+/// 显示成没练过。
 Map<DateTime, int> minutesPerDay(List<PracticeSession> rows) {
-  final m = <DateTime, int>{};
+  final seconds = <DateTime, int>{};
   for (final r in rows) {
     final d = _day(r.startedAt);
-    m[d] = (m[d] ?? 0) + r.durationSeconds ~/ 60;
+    seconds[d] = (seconds[d] ?? 0) + r.durationSeconds;
   }
-  return m;
+  return {
+    for (final e in seconds.entries) e.key: math.max(1, e.value ~/ 60)
+  };
 }

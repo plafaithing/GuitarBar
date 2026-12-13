@@ -115,7 +115,8 @@ void main() {
       ],
       child: MaterialApp(
         theme: GuitarBarTheme.light(),
-        home: const Scaffold(body: TunerPage()),
+        // 关掉表盘网格的流动：它一直循环，开着的话 pumpAndSettle 等不到稳定。
+        home: const Scaffold(body: TunerPage(gridFlow: Duration.zero)),
       ),
     ));
     await tester.pumpAndSettle();

@@ -32,6 +32,12 @@ abstract interface class ScorePlayback {
   /// 才做。开启渐进提速时会调用。
   void restartLoopFromA();
 
+  /// 回到 [seconds] 重新开始（没设 AB 段时"整曲从头重播"用，2026-12-11
+  /// 用户定）：与 [restartLoopFromA] 同一套处理，起点由调用方给。播放中
+  /// 回到该点；暂停中恢复并从该点起（采样路径打点开着时先打一小节预备
+  /// 拍）。未播放时不做——起播由页面按起播规则处理。
+  void restartFrom(double seconds);
+
   /// 未起播时记住的定位（点音插针；null = 没有插针）。起播后清空。
   /// 页面层用它取"停止态的插针位置"（设 AB 打点、决定起播点）。
   double? get pendingSeek;
@@ -261,7 +267,16 @@ class ScorePlayer implements ScorePlayback {
   void restartLoopFromA() {
     final a = _loopA, b = _loopB;
     if (_handle == null || _paused || a == null || b == null || b <= a) return;
-    unawaited(seekToSecond(a));
+    restartFrom(a);
+  }
+
+  /// 回到 [seconds] 重新开始：暂停中先恢复，再定位（合成音色路径没有
+  /// 打点，直接定位）。
+  @override
+  void restartFrom(double seconds) {
+    if (_handle == null) return;
+    if (_paused) resume();
+    unawaited(seekToSecond(seconds));
   }
 
   Future<void> load(RenderedScore r) async {

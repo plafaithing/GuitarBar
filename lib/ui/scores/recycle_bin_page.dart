@@ -7,7 +7,7 @@ import '../gbar_background.dart';
 import '../theme.dart';
 
 /// 回收站（2026-11-05 用户定案）：软删曲谱列表——恢复 / 彻底删除 /
-/// 清空；条目 30 天后由启动时 purgeExpired 自动清理。
+/// 清空；条目 7 天后由启动时 purgeExpired 自动清理。
 class RecycleBinPage extends StatefulWidget {
   const RecycleBinPage({super.key, this.repoFactory});
   final ScoreRepository Function()? repoFactory;
@@ -102,17 +102,18 @@ class _RecycleBinPageState extends State<RecycleBinPage> {
   Widget build(BuildContext context) {
     final p = context.palette;
     final items = _items;
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      appBar: AppBar(title: const Text('回收站'), actions: [
-        if (items != null && items.isNotEmpty)
-          TextButton.icon(
-              onPressed: _emptyBin,
-              icon: Icon(Icons.delete_sweep_outlined, color: p.negative),
-              label: Text('清空', style: TextStyle(color: p.negative))),
-      ]),
-      body: GbarBackground(
-        child: items == null
+    return GbarBackground(
+      // 光晕包在页面最外层：顶栏和内容区贯通，不再被顶栏截断。
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        appBar: AppBar(title: const Text('回收站'), actions: [
+          if (items != null && items.isNotEmpty)
+            TextButton.icon(
+                onPressed: _emptyBin,
+                icon: Icon(Icons.delete_sweep_outlined, color: p.negative),
+                label: Text('清空', style: TextStyle(color: p.negative))),
+        ]),
+        body: items == null
             ? const Center(child: CircularProgressIndicator())
             : items.isEmpty
                 ? Center(

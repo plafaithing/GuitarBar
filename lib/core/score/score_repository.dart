@@ -405,6 +405,19 @@ class ScoreRepository {
         ScoresCompanion(title: Value(title), updatedAt: Value(DateTime.now())));
   }
 
+  /// 置顶 / 取消置顶（2026-12-11 练琴工作台：置顶常练区）。
+  Future<void> setPinned(int id, bool pinned) async {
+    await (_db.update(_db.scores)..where((s) => s.id.equals(id)))
+        .write(ScoresCompanion(pinned: Value(pinned)));
+  }
+
+  /// 记一次打开（进入详情页并加载成功后调用）：曲谱库的"最近打开"区
+  /// 按它排序，只列最近打开过的 5 首。
+  Future<void> touchOpened(int id) async {
+    await (_db.update(_db.scores)..where((s) => s.id.equals(id)))
+        .write(ScoresCompanion(lastOpenedAt: Value(DateTime.now())));
+  }
+
   /// 上次导入目录（2026-11-04 用户需求：文件选择器记住上次位置）。
   /// 存 settings 表（key: lastImportDir）；无记录返回 null（走系统默认）。
   Future<String?> lastImportDir() async {

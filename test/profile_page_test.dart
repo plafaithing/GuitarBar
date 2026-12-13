@@ -1,3 +1,4 @@
+import 'package:drift/drift.dart' hide isNull, Column;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -74,6 +75,144 @@ void main() {
           ..where((t) => t.key.equals('countInOnLoops')))
         .getSingleOrNull();
     expect(saved?.value, '0', reason: '设置需落库，下次打开仍生效');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 10));
+  });
+
+  testWidgets('停止不足 30 秒：不落库并提示（2026-12 规格书 2.6.1 防误触）',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    await tester.pumpWidget(MultiProvider(providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+    ], child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: const Scaffold(body: ProfilePage()))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('开始练习'));
+    await tester.pump();
+    // 真实时钟下立即停止，时长 < 30 秒。
+    await tester.tap(find.textContaining('停止'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('练习不足 30 秒，未计入打卡'), findsOneWidget);
+    expect(await db.select(db.practiceSessions).get(), isEmpty,
+        reason: '不足 30 秒的停止不得写入打卡库');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 10));
+  });
+
+  testWidgets('练习记录明细：展开可见、单条删除后连续天数重算（规格书 2.6.1）',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    final now = DateTime.now();
+    final today0 = DateTime(now.year, now.month, now.day);
+    final yesterday0 = today0.subtract(const Duration(days: 1));
+    await db.into(db.practiceSessions).insert(
+        PracticeSessionsCompanion.insert(
+            startedAt: today0.add(const Duration(hours: 20)),
+            endedAt: today0.add(const Duration(hours: 20, minutes: 10)),
+            durationSeconds: 600,
+            note: const Value('爬格子')));
+    await db.into(db.practiceSessions).insert(
+        PracticeSessionsCompanion.insert(
+            startedAt: yesterday0.add(const Duration(hours: 20)),
+            endedAt: yesterday0.add(const Duration(hours: 20, minutes: 5)),
+            durationSeconds: 300));
+    await tester.pumpWidget(MultiProvider(providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+    ], child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: const Scaffold(body: ProfilePage()))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    // 今天 + 昨天 → 连续 2 天（页面里数字 2 仅此一处，可精确定位）。
+    expect(find.text('2'), findsOneWidget);
+    // 默认收起；展开后可见明细行。
+    expect(find.textContaining('爬格子'), findsNothing);
+    final toggle = find.text('最近练习记录');
+    await tester.ensureVisible(toggle);
+    await tester.pump();
+    await tester.tap(toggle);
+    await tester.pump();
+    expect(find.textContaining('爬格子'), findsOneWidget);
+    // 删今天那条（列表按时间倒序，第一条）→ 连续天数从 2 重算为 1。
+    await tester.tap(find.byTooltip('删除此条记录').first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.textContaining('爬格子'), findsNothing);
+    expect(await db.select(db.practiceSessions).get(), hasLength(1));
+    expect(find.text('2'), findsNothing);
+    expect(find.text('1'), findsOneWidget,
+        reason: '删掉今天的记录后连续天数应重算为 1（昨天）');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 10));
+  });
+
+  testWidgets('同一天两次不足一分钟的练习：今日 1 分钟，热力图今天的格子亮起',
+      (tester) async {
+    // 2026-12-12 用户实测：练了 32 秒和 49 秒，统计显示今日 1 分钟，热力图
+    // 今天却是空的。
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    final now = DateTime.now();
+    final today0 = DateTime(now.year, now.month, now.day);
+    for (final (h, seconds) in [(17, 32), (18, 49)]) {
+      await db.into(db.practiceSessions).insert(PracticeSessionsCompanion.insert(
+          startedAt: today0.add(Duration(hours: h)),
+          endedAt: today0.add(Duration(hours: h, seconds: seconds)),
+          durationSeconds: seconds));
+    }
+    await tester.pumpWidget(MultiProvider(providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+    ], child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: const Scaffold(body: ProfilePage()))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    // 统计卡片"今日"的数值：标签所在的竖列里，标签下面那个文字。
+    final todayColumn = find
+        .ancestor(of: find.text('今日（分）'), matching: find.byType(Column))
+        .first;
+    expect(
+        find.descendant(of: todayColumn, matching: find.text('1')),
+        findsOneWidget);
+    // 热力图里今天的格子是最后一个有颜色的 16px 圆角格（今天之后可能还有
+    // 不显示的补位格）：应当是最浅一档的琥珀色，而不是"没练"的底色。
+    final cells = find.byWidgetPredicate((w) =>
+        w is Container &&
+        w.decoration is BoxDecoration &&
+        (w.decoration as BoxDecoration).color != null &&
+        (w.decoration as BoxDecoration).borderRadius ==
+            BorderRadius.circular(3));
+    final todayCell = tester.widget<Container>(cells.last);
+    expect((todayCell.decoration as BoxDecoration).color,
+        lightPalette.dataHue.withValues(alpha: 0.3));
+    // 明细里两条记录按秒显示，不写成"0 分钟"。
+    final toggle = find.text('最近练习记录');
+    await tester.ensureVisible(toggle);
+    await tester.pump();
+    await tester.tap(toggle);
+    await tester.pump();
+    expect(find.text('32 秒'), findsOneWidget);
+    expect(find.text('49 秒'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 10));
   });

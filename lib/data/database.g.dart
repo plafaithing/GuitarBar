@@ -970,6 +970,30 @@ class $ScoresTable extends Scores with TableInfo<$ScoresTable, Score> {
     requiredDuringInsert: false,
     defaultValue: currentDateAndTime,
   );
+  static const VerificationMeta _pinnedMeta = const VerificationMeta('pinned');
+  @override
+  late final GeneratedColumn<bool> pinned = GeneratedColumn<bool>(
+    'pinned',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("pinned" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
+  static const VerificationMeta _lastOpenedAtMeta = const VerificationMeta(
+    'lastOpenedAt',
+  );
+  @override
+  late final GeneratedColumn<DateTime> lastOpenedAt = GeneratedColumn<DateTime>(
+    'last_opened_at',
+    aliasedName,
+    true,
+    type: DriftSqlType.dateTime,
+    requiredDuringInsert: false,
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -982,6 +1006,8 @@ class $ScoresTable extends Scores with TableInfo<$ScoresTable, Score> {
     deletedAt,
     createdAt,
     updatedAt,
+    pinned,
+    lastOpenedAt,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -1058,6 +1084,21 @@ class $ScoresTable extends Scores with TableInfo<$ScoresTable, Score> {
         updatedAt.isAcceptableOrUnknown(data['updated_at']!, _updatedAtMeta),
       );
     }
+    if (data.containsKey('pinned')) {
+      context.handle(
+        _pinnedMeta,
+        pinned.isAcceptableOrUnknown(data['pinned']!, _pinnedMeta),
+      );
+    }
+    if (data.containsKey('last_opened_at')) {
+      context.handle(
+        _lastOpenedAtMeta,
+        lastOpenedAt.isAcceptableOrUnknown(
+          data['last_opened_at']!,
+          _lastOpenedAtMeta,
+        ),
+      );
+    }
     return context;
   }
 
@@ -1107,6 +1148,14 @@ class $ScoresTable extends Scores with TableInfo<$ScoresTable, Score> {
         DriftSqlType.dateTime,
         data['${effectivePrefix}updated_at'],
       )!,
+      pinned: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}pinned'],
+      )!,
+      lastOpenedAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.dateTime,
+        data['${effectivePrefix}last_opened_at'],
+      ),
     );
   }
 
@@ -1127,6 +1176,8 @@ class Score extends DataClass implements Insertable<Score> {
   final DateTime? deletedAt;
   final DateTime createdAt;
   final DateTime updatedAt;
+  final bool pinned;
+  final DateTime? lastOpenedAt;
   const Score({
     required this.id,
     required this.title,
@@ -1138,6 +1189,8 @@ class Score extends DataClass implements Insertable<Score> {
     this.deletedAt,
     required this.createdAt,
     required this.updatedAt,
+    required this.pinned,
+    this.lastOpenedAt,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -1160,6 +1213,10 @@ class Score extends DataClass implements Insertable<Score> {
     }
     map['created_at'] = Variable<DateTime>(createdAt);
     map['updated_at'] = Variable<DateTime>(updatedAt);
+    map['pinned'] = Variable<bool>(pinned);
+    if (!nullToAbsent || lastOpenedAt != null) {
+      map['last_opened_at'] = Variable<DateTime>(lastOpenedAt);
+    }
     return map;
   }
 
@@ -1183,6 +1240,10 @@ class Score extends DataClass implements Insertable<Score> {
           : Value(deletedAt),
       createdAt: Value(createdAt),
       updatedAt: Value(updatedAt),
+      pinned: Value(pinned),
+      lastOpenedAt: lastOpenedAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(lastOpenedAt),
     );
   }
 
@@ -1202,6 +1263,8 @@ class Score extends DataClass implements Insertable<Score> {
       deletedAt: serializer.fromJson<DateTime?>(json['deletedAt']),
       createdAt: serializer.fromJson<DateTime>(json['createdAt']),
       updatedAt: serializer.fromJson<DateTime>(json['updatedAt']),
+      pinned: serializer.fromJson<bool>(json['pinned']),
+      lastOpenedAt: serializer.fromJson<DateTime?>(json['lastOpenedAt']),
     );
   }
   @override
@@ -1218,6 +1281,8 @@ class Score extends DataClass implements Insertable<Score> {
       'deletedAt': serializer.toJson<DateTime?>(deletedAt),
       'createdAt': serializer.toJson<DateTime>(createdAt),
       'updatedAt': serializer.toJson<DateTime>(updatedAt),
+      'pinned': serializer.toJson<bool>(pinned),
+      'lastOpenedAt': serializer.toJson<DateTime?>(lastOpenedAt),
     };
   }
 
@@ -1232,6 +1297,8 @@ class Score extends DataClass implements Insertable<Score> {
     Value<DateTime?> deletedAt = const Value.absent(),
     DateTime? createdAt,
     DateTime? updatedAt,
+    bool? pinned,
+    Value<DateTime?> lastOpenedAt = const Value.absent(),
   }) => Score(
     id: id ?? this.id,
     title: title ?? this.title,
@@ -1243,6 +1310,8 @@ class Score extends DataClass implements Insertable<Score> {
     deletedAt: deletedAt.present ? deletedAt.value : this.deletedAt,
     createdAt: createdAt ?? this.createdAt,
     updatedAt: updatedAt ?? this.updatedAt,
+    pinned: pinned ?? this.pinned,
+    lastOpenedAt: lastOpenedAt.present ? lastOpenedAt.value : this.lastOpenedAt,
   );
   Score copyWithCompanion(ScoresCompanion data) {
     return Score(
@@ -1260,6 +1329,10 @@ class Score extends DataClass implements Insertable<Score> {
       deletedAt: data.deletedAt.present ? data.deletedAt.value : this.deletedAt,
       createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
       updatedAt: data.updatedAt.present ? data.updatedAt.value : this.updatedAt,
+      pinned: data.pinned.present ? data.pinned.value : this.pinned,
+      lastOpenedAt: data.lastOpenedAt.present
+          ? data.lastOpenedAt.value
+          : this.lastOpenedAt,
     );
   }
 
@@ -1275,7 +1348,9 @@ class Score extends DataClass implements Insertable<Score> {
           ..write('noteUrl: $noteUrl, ')
           ..write('deletedAt: $deletedAt, ')
           ..write('createdAt: $createdAt, ')
-          ..write('updatedAt: $updatedAt')
+          ..write('updatedAt: $updatedAt, ')
+          ..write('pinned: $pinned, ')
+          ..write('lastOpenedAt: $lastOpenedAt')
           ..write(')'))
         .toString();
   }
@@ -1292,6 +1367,8 @@ class Score extends DataClass implements Insertable<Score> {
     deletedAt,
     createdAt,
     updatedAt,
+    pinned,
+    lastOpenedAt,
   );
   @override
   bool operator ==(Object other) =>
@@ -1306,7 +1383,9 @@ class Score extends DataClass implements Insertable<Score> {
           other.noteUrl == this.noteUrl &&
           other.deletedAt == this.deletedAt &&
           other.createdAt == this.createdAt &&
-          other.updatedAt == this.updatedAt);
+          other.updatedAt == this.updatedAt &&
+          other.pinned == this.pinned &&
+          other.lastOpenedAt == this.lastOpenedAt);
 }
 
 class ScoresCompanion extends UpdateCompanion<Score> {
@@ -1320,6 +1399,8 @@ class ScoresCompanion extends UpdateCompanion<Score> {
   final Value<DateTime?> deletedAt;
   final Value<DateTime> createdAt;
   final Value<DateTime> updatedAt;
+  final Value<bool> pinned;
+  final Value<DateTime?> lastOpenedAt;
   const ScoresCompanion({
     this.id = const Value.absent(),
     this.title = const Value.absent(),
@@ -1331,6 +1412,8 @@ class ScoresCompanion extends UpdateCompanion<Score> {
     this.deletedAt = const Value.absent(),
     this.createdAt = const Value.absent(),
     this.updatedAt = const Value.absent(),
+    this.pinned = const Value.absent(),
+    this.lastOpenedAt = const Value.absent(),
   });
   ScoresCompanion.insert({
     this.id = const Value.absent(),
@@ -1343,6 +1426,8 @@ class ScoresCompanion extends UpdateCompanion<Score> {
     this.deletedAt = const Value.absent(),
     this.createdAt = const Value.absent(),
     this.updatedAt = const Value.absent(),
+    this.pinned = const Value.absent(),
+    this.lastOpenedAt = const Value.absent(),
   }) : title = Value(title),
        sourceType = Value(sourceType),
        sourcePath = Value(sourcePath);
@@ -1357,6 +1442,8 @@ class ScoresCompanion extends UpdateCompanion<Score> {
     Expression<DateTime>? deletedAt,
     Expression<DateTime>? createdAt,
     Expression<DateTime>? updatedAt,
+    Expression<bool>? pinned,
+    Expression<DateTime>? lastOpenedAt,
   }) {
     return RawValuesInsertable({
       if (id != null) 'id': id,
@@ -1369,6 +1456,8 @@ class ScoresCompanion extends UpdateCompanion<Score> {
       if (deletedAt != null) 'deleted_at': deletedAt,
       if (createdAt != null) 'created_at': createdAt,
       if (updatedAt != null) 'updated_at': updatedAt,
+      if (pinned != null) 'pinned': pinned,
+      if (lastOpenedAt != null) 'last_opened_at': lastOpenedAt,
     });
   }
 
@@ -1383,6 +1472,8 @@ class ScoresCompanion extends UpdateCompanion<Score> {
     Value<DateTime?>? deletedAt,
     Value<DateTime>? createdAt,
     Value<DateTime>? updatedAt,
+    Value<bool>? pinned,
+    Value<DateTime?>? lastOpenedAt,
   }) {
     return ScoresCompanion(
       id: id ?? this.id,
@@ -1395,6 +1486,8 @@ class ScoresCompanion extends UpdateCompanion<Score> {
       deletedAt: deletedAt ?? this.deletedAt,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
+      pinned: pinned ?? this.pinned,
+      lastOpenedAt: lastOpenedAt ?? this.lastOpenedAt,
     );
   }
 
@@ -1431,6 +1524,12 @@ class ScoresCompanion extends UpdateCompanion<Score> {
     if (updatedAt.present) {
       map['updated_at'] = Variable<DateTime>(updatedAt.value);
     }
+    if (pinned.present) {
+      map['pinned'] = Variable<bool>(pinned.value);
+    }
+    if (lastOpenedAt.present) {
+      map['last_opened_at'] = Variable<DateTime>(lastOpenedAt.value);
+    }
     return map;
   }
 
@@ -1446,7 +1545,9 @@ class ScoresCompanion extends UpdateCompanion<Score> {
           ..write('noteUrl: $noteUrl, ')
           ..write('deletedAt: $deletedAt, ')
           ..write('createdAt: $createdAt, ')
-          ..write('updatedAt: $updatedAt')
+          ..write('updatedAt: $updatedAt, ')
+          ..write('pinned: $pinned, ')
+          ..write('lastOpenedAt: $lastOpenedAt')
           ..write(')'))
         .toString();
   }
@@ -2016,6 +2117,8 @@ typedef $$ScoresTableCreateCompanionBuilder = ScoresCompanion Function({
   Value<DateTime?> deletedAt,
   Value<DateTime> createdAt,
   Value<DateTime> updatedAt,
+  Value<bool> pinned,
+  Value<DateTime?> lastOpenedAt,
 });
 typedef $$ScoresTableUpdateCompanionBuilder = ScoresCompanion Function({
   Value<int> id,
@@ -2028,6 +2131,8 @@ typedef $$ScoresTableUpdateCompanionBuilder = ScoresCompanion Function({
   Value<DateTime?> deletedAt,
   Value<DateTime> createdAt,
   Value<DateTime> updatedAt,
+  Value<bool> pinned,
+  Value<DateTime?> lastOpenedAt,
 });
 
 class $$ScoresTableFilterComposer
@@ -2086,6 +2191,16 @@ class $$ScoresTableFilterComposer
 
   ColumnFilters<DateTime> get updatedAt => $composableBuilder(
     column: $table.updatedAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get pinned => $composableBuilder(
+    column: $table.pinned,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<DateTime> get lastOpenedAt => $composableBuilder(
+    column: $table.lastOpenedAt,
     builder: (column) => ColumnFilters(column),
   );
 }
@@ -2148,6 +2263,16 @@ class $$ScoresTableOrderingComposer
     column: $table.updatedAt,
     builder: (column) => ColumnOrderings(column),
   );
+
+  ColumnOrderings<bool> get pinned => $composableBuilder(
+    column: $table.pinned,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<DateTime> get lastOpenedAt => $composableBuilder(
+    column: $table.lastOpenedAt,
+    builder: (column) => ColumnOrderings(column),
+  );
 }
 
 class $$ScoresTableAnnotationComposer
@@ -2192,6 +2317,14 @@ class $$ScoresTableAnnotationComposer
 
   GeneratedColumn<DateTime> get updatedAt =>
       $composableBuilder(column: $table.updatedAt, builder: (column) => column);
+
+  GeneratedColumn<bool> get pinned =>
+      $composableBuilder(column: $table.pinned, builder: (column) => column);
+
+  GeneratedColumn<DateTime> get lastOpenedAt => $composableBuilder(
+    column: $table.lastOpenedAt,
+    builder: (column) => column,
+  );
 }
 
 class $$ScoresTableTableManager
@@ -2232,6 +2365,8 @@ class $$ScoresTableTableManager
                 Value<DateTime?> deletedAt = const Value.absent(),
                 Value<DateTime> createdAt = const Value.absent(),
                 Value<DateTime> updatedAt = const Value.absent(),
+                Value<bool> pinned = const Value.absent(),
+                Value<DateTime?> lastOpenedAt = const Value.absent(),
               }) => ScoresCompanion(
                 id: id,
                 title: title,
@@ -2243,6 +2378,8 @@ class $$ScoresTableTableManager
                 deletedAt: deletedAt,
                 createdAt: createdAt,
                 updatedAt: updatedAt,
+                pinned: pinned,
+                lastOpenedAt: lastOpenedAt,
               ),
           createCompanionCallback:
               ({
@@ -2256,6 +2393,8 @@ class $$ScoresTableTableManager
                 Value<DateTime?> deletedAt = const Value.absent(),
                 Value<DateTime> createdAt = const Value.absent(),
                 Value<DateTime> updatedAt = const Value.absent(),
+                Value<bool> pinned = const Value.absent(),
+                Value<DateTime?> lastOpenedAt = const Value.absent(),
               }) => ScoresCompanion.insert(
                 id: id,
                 title: title,
@@ -2267,6 +2406,8 @@ class $$ScoresTableTableManager
                 deletedAt: deletedAt,
                 createdAt: createdAt,
                 updatedAt: updatedAt,
+                pinned: pinned,
+                lastOpenedAt: lastOpenedAt,
               ),
           withReferenceMapper: (p0) => p0
               .map(

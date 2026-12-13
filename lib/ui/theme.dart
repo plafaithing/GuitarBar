@@ -281,6 +281,11 @@ class GuitarBarTheme {
       useMaterial3: true,
       colorScheme: scheme,
       scaffoldBackgroundColor: p.ground,
+      // 全局字体也交给 ThemeData：下面 textTheme 里没有单独列出的字形
+      // （按钮上的 labelLarge 等）同样使用全局字体，否则按钮文字会落到
+      // 系统默认字体上，和页面里的字不一致。
+      fontFamily: kUiFontFamily,
+      fontFamilyFallback: kUiFontFallback,
       // persistent bottomSheet 槽透明化（2026-11-12 四轮根治）：Scaffold
       // 自动把 bottomSheet 包进 _StandardBottomSheet→BottomSheet(Material
       // elevation 1 + M3 默认色)——浅色下画全宽 panel(237) 灰带，即用户
@@ -293,17 +298,22 @@ class GuitarBarTheme {
       // 全局字体：所有角色统一到微软雅黑（见 kUiFontFamily）。
       textTheme: _textThemeFor(p.ink)
           .apply(fontFamily: kUiFontFamily, fontFamilyFallback: kUiFontFallback),
-      // AppBar 底色恢复（2026-11-04 走查：透明 AppBar + 透明 Scaffold
-      // 会露出窗口原生黑底成"大黑框"——AppBar 区域不在 GbarBackground
-      // 光晕层内，只能实体色；光晕仍在各页 body 内可见）。
+      // 顶栏透明：光晕背景包在 Scaffold 外层（root.dart 与各独立路由页），
+      // 顶栏区域透出光晕，不再是一条实色带（2026-12-11 规格书 1.1；此前
+      // 实色是因为背景层只在 body 里，透明会露出窗口原生底色）。
       appBarTheme: AppBarTheme(
-        backgroundColor: p.ground,
+        backgroundColor: Colors.transparent,
         foregroundColor: p.ink,
         elevation: 0,
         scrolledUnderElevation: 0,
         toolbarHeight: 48,
         centerTitle: false,
-        titleTextStyle: TextStyle(fontSize: 20, fontWeight: FontWeight.w600, color: p.ink),
+        titleTextStyle: TextStyle(
+            fontFamily: kUiFontFamily,
+            fontFamilyFallback: kUiFontFallback,
+            fontSize: 20,
+            fontWeight: FontWeight.w600,
+            color: p.ink),
       ),
       // v2 统一卡片/对话框：圆角 12 + surface 底 + 细边框 + 微光阴影
       //（reactbits 玻璃卡片语言；阴影极淡只作层次提示）。
@@ -327,7 +337,11 @@ class GuitarBarTheme {
             borderRadius: BorderRadius.circular(12),
             side: BorderSide(color: p.border)),
         titleTextStyle: TextStyle(
-            fontSize: 18, fontWeight: FontWeight.w600, color: p.ink),
+            fontFamily: kUiFontFamily,
+            fontFamilyFallback: kUiFontFallback,
+            fontSize: 18,
+            fontWeight: FontWeight.w600,
+            color: p.ink),
       ),
       // SegmentedButton（吉他模式/输入浏览/主题三选）统一：底 panel、
       // 选中 activePill 药丸、圆角 10——不落 M3 白底默认。
@@ -373,12 +387,14 @@ class GuitarBarTheme {
             borderSide: BorderSide(color: p.dataHue, width: 1.4)),
       ),
       navigationBarTheme: NavigationBarThemeData(
-        // 实体底色（2026-11-04 走查：透明会在窄屏露出窗口原生黑底，
-        // 与 AppBar 同因——底部栏也不在光晕层内）。
-        backgroundColor: p.ground,
-        indicatorColor: p.activePill,
+        // 底栏透明（光晕背景包在 Scaffold 外层，底栏透出光晕）；选中指示器
+        // 与宽屏侧栏同款：琥珀微光药丸（圆角 10），图标与文字未选 muted、
+        // 选中 ink。
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        indicatorColor: p.dataHue.withValues(alpha: 0.12),
         elevation: 0,
-        indicatorShape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+        indicatorShape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
         iconTheme: WidgetStateProperty.resolveWith(
           (states) => IconThemeData(
             color: states.contains(WidgetState.selected) ? p.ink : p.muted,
@@ -386,6 +402,8 @@ class GuitarBarTheme {
         ),
         labelTextStyle: WidgetStateProperty.resolveWith(
           (states) => TextStyle(
+            fontFamily: kUiFontFamily,
+            fontFamilyFallback: kUiFontFallback,
             fontSize: 12,
             fontWeight: FontWeight.w400,
             color: states.contains(WidgetState.selected) ? p.ink : p.muted,

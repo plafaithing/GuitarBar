@@ -2,10 +2,15 @@
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
+#include <flutter/encodable_value.h>
+#include <flutter/event_channel.h>
+#include <flutter/event_stream_handler_functions.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/standard_method_codec.h>
 
 #include <memory>
 
+#include "wasapi_capture.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -28,6 +33,11 @@ class FlutterWindow : public Win32Window {
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  // 调音器的原生 WASAPI 采集通道（原始信号模式优先，绕过系统降噪）。
+  std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>>
+      capture_channel_;
+  WasapiCapture wasapi_capture_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

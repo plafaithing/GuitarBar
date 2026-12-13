@@ -2,8 +2,11 @@ import 'dart:io';
 
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+
+import 'backup.dart';
 
 part 'database.g.dart';
 
@@ -48,6 +51,11 @@ class Scores extends Table {
   DateTimeColumn get deletedAt => dateTime().nullable()();
   DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
   DateTimeColumn get updatedAt => dateTime().withDefault(currentDateAndTime)();
+  // 置顶常练（2026-12-11 规格书 2.2）：true = 出现在曲谱库顶部的"置顶常练"
+  // 区，不会被新打开的曲谱挤出。
+  BoolColumn get pinned => boolean().withDefault(const Constant(false))();
+  // 最近一次打开的时间（进入详情页并加载成功后更新）；null = 从未打开。
+  DateTimeColumn get lastOpenedAt => dateTime().nullable()();
 }
 
 @DriftDatabase(tables: [PracticeSessions, TuningPresets, Settings, Scores])
@@ -55,18 +63,39 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase(super.e);
 
   @override
-  int get schemaVersion => 4;
+  int get schemaVersion => 5;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
         onUpgrade: (m, from, to) async {
-          // v2 建表分支用当前（v4）schema 定义——已含全部新列，不能再
+          // v2 建表分支用当前 schema 定义——已含全部新列，不能再
           // addColumn（duplicate column）；只有 v2+ 的旧库才逐级补列。
           if (from < 2) {
             await m.createTable(scores);
           } else {
-            if (from < 3) await m.addColumn(scores, scores.noteUrl);
-            if (from < 4) await m.addColumn(scores, scores.deletedAt);
+            // 逐级补列，每一步先确认这一列还不存在。补列不在事务里，
+            // 版本号要等全部补完才写入：两步之间中断（进程被结束、磁盘
+            // 满）后，下次启动会从同一个旧版本重跑，不查的话会因重复
+            // 加列报错，数据库从此打不开。
+            final existing = {
+              for (final row
+                  in await customSelect('PRAGMA table_info(scores)').get())
+                row.read<String>('name'),
+            };
+            if (from < 3 && !existing.contains('note_url')) {
+              await m.addColumn(scores, scores.noteUrl);
+            }
+            if (from < 4 && !existing.contains('deleted_at')) {
+              await m.addColumn(scores, scores.deletedAt);
+            }
+            if (from < 5) {
+              if (!existing.contains('pinned')) {
+                await m.addColumn(scores, scores.pinned);
+              }
+              if (!existing.contains('last_opened_at')) {
+                await m.addColumn(scores, scores.lastOpenedAt);
+              }
+            }
           }
         },
       );
@@ -77,6 +106,13 @@ LazyDatabase openConnection() => LazyDatabase(() async {
       // exe 旁 data（第一顺位）→ Documents\GuitarBar 兜底。旧 AppData 库
       // 存在则一次性迁入（保打卡+曲谱），旧文件保留作备份。
       final root = await resolveDataRoot();
+      // 上次导入的整库归档还放在暂存位时，在打开数据库之前换入（"恢复要
+      // 重启才生效"指的就是这一步）。换入失败不挡启动：仍用原来的数据。
+      try {
+        await applyPendingRestore(root);
+      } catch (e) {
+        debugPrint('整库归档没有换入，继续使用原来的数据：$e');
+      }
       final file = File(p.join(root.path, 'guitarbar.sqlite'));
       return NativeDatabase(file, setup: (raw) {
         // 锁等待 5s：外部进程瞬锁先等待再失败。

@@ -629,6 +629,31 @@ test('count-in：预备拍先响、音符全部排在预备时长之后（首小
     await p.stop();
   });
 
+  test('循环间预备拍关闭：整曲重播（restartFrom）后第一次回到 A 仍打一小节',
+      () async {
+    // 整曲重播 = 又从 AB 段之前开始，应与从曲首起播同一口径：这一轮
+    // 第一次回到 A 点打一小节预备拍（此前重播会把"第一次"的标记用掉）。
+    final (p, e, _) = metMake();
+    p.countInOnLoops = false;
+    p.loopA = 8;
+    p.loopB = 16;
+    expect(await p.play(barsIr(8)), isTrue); // 从曲首（AB 段之前）起播
+    e.engineTimeValue = const Duration(seconds: 8); // 谱面 4s
+    p.onTick();
+    final mark = e.scheduleLog.length;
+    p.restartFrom(0);
+    expect(addedAts(e, mark), [8, 9, 10, 11].map((t) => closeTo(t, 1e-5)).toList(),
+        reason: '整曲重播：先打一小节预备拍，音乐从引擎 12s（谱面 0）起');
+    // 越过 B（谱面 16s ⇔ 引擎 28s）：本轮第一次回到 A，打一小节预备拍。
+    final mark2 = e.scheduleLog.length;
+    e.engineTimeValue = const Duration(seconds: 30);
+    p.onTick();
+    final added = addedAts(e, mark2);
+    expect(added.take(4).toList(), [30, 31, 32, 33].map((t) => closeTo(t, 1e-5)).toList(),
+        reason: '整曲重播后第一次回 A 应打预备拍 added=$added');
+    await p.stop();
+  });
+
   test('循环间预备拍关闭：从 A 点起播 → 起播那一小节即"第一次"，之后回 A 不再打',
       () async {
     final (p, e, _) = metMake();

@@ -167,4 +167,94 @@ void main() {
     final after = await db.select(db.scores).getSingle();
     expect(after.noteUrl, 'https://example.com');
   });
+
+  // —— v4→v5 迁移（2026-12-11：置顶常练 + 最近打开时间两列）——
+  test('v4→v5 迁移：旧行默认不置顶、未打开，原有数据无损', () async {
+    final tempDir = await Directory.systemTemp.createTemp('guitarbar_mig_v5');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+    final fixturePath = p.join(tempDir.path, 'guitarbar.sqlite');
+    // v4 形态 fixture：scores 表已有 note_url、deleted_at，还没有
+    // pinned、last_opened_at。时间列带默认值，与 drift 建表时一致。
+    final raw = sqlite3.open(fixturePath);
+    raw.execute('CREATE TABLE "scores" ('
+        '"id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, '
+        '"title" TEXT NOT NULL, "source_type" TEXT NOT NULL, '
+        '"source_path" TEXT NOT NULL, "ir_json" TEXT NULL, '
+        '"tuning" TEXT NULL, "note_url" TEXT NULL, "deleted_at" TEXT NULL, '
+        '"created_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+        '"updated_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)');
+    raw.execute('INSERT INTO scores (title, source_type, source_path, ir_json, '
+        'tuning, deleted_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        ['正常曲', 'gtp', 'scores/1/source.gpx', '{"measures":[]}',
+         'E2,A2,D3,G3,B3,E4', null, _isoLocal(DateTime(2026, 11, 1)),
+         _isoLocal(DateTime(2026, 11, 1))]);
+    raw.execute('INSERT INTO scores (title, source_type, source_path, '
+        'deleted_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+        ['回收站里的曲', 'pdf', 'scores/2/source.pdf',
+         _isoLocal(DateTime(2026, 12, 1)), _isoLocal(DateTime(2026, 11, 2)),
+         _isoLocal(DateTime(2026, 11, 2))]);
+    raw.execute('PRAGMA user_version = 4');
+    raw.close();
+
+    final db = AppDatabase(NativeDatabase(File(fixturePath)));
+    addTearDown(db.close);
+
+    final rows = await db.select(db.scores).get();
+    expect(rows.length, 2);
+    final kept = rows.firstWhere((r) => r.title == '正常曲');
+    // ① 新列的默认值：不置顶、从未打开。
+    expect(kept.pinned, isFalse);
+    expect(kept.lastOpenedAt, isNull);
+    // ② 既有数据原样保留（含识谱结果、调弦、回收站状态）。
+    expect(kept.irJson, '{"measures":[]}');
+    expect(kept.tuning, 'E2,A2,D3,G3,B3,E4');
+    expect(kept.deletedAt, isNull);
+    final recycled = rows.firstWhere((r) => r.title == '回收站里的曲');
+    expect(recycled.deletedAt, DateTime(2026, 12, 1));
+    expect(recycled.pinned, isFalse);
+
+    // ③ 新列可写（迁移目的）。
+    final opened = DateTime(2026, 12, 11, 16);
+    await (db.update(db.scores)..where((s) => s.id.equals(kept.id))).write(
+        ScoresCompanion(pinned: const Value(true), lastOpenedAt: Value(opened)));
+    final after = await (db.select(db.scores)..where((s) => s.id.equals(kept.id)))
+        .getSingle();
+    expect(after.pinned, isTrue);
+    expect(after.lastOpenedAt, opened);
+
+    // ④ 迁移后新插入的曲谱同样带默认值。
+    final newId = await db.into(db.scores).insert(ScoresCompanion.insert(
+        title: '新曲', sourceType: 'image', sourcePath: 'scores/3/source.jpg'));
+    final fresh = await (db.select(db.scores)..where((s) => s.id.equals(newId)))
+        .getSingle();
+    expect(fresh.pinned, isFalse);
+    expect(fresh.lastOpenedAt, isNull);
+  });
+
+  test('v4→v5 升级做到一半中断（只加了 pinned 列）：下次启动能接着完成', () async {
+    final tempDir = await Directory.systemTemp.createTemp('guitarbar_mig_v5b');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+    final fixturePath = p.join(tempDir.path, 'guitarbar.sqlite');
+    final raw = sqlite3.open(fixturePath);
+    raw.execute('CREATE TABLE "scores" ('
+        '"id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, '
+        '"title" TEXT NOT NULL, "source_type" TEXT NOT NULL, '
+        '"source_path" TEXT NOT NULL, "ir_json" TEXT NULL, '
+        '"tuning" TEXT NULL, "note_url" TEXT NULL, "deleted_at" TEXT NULL, '
+        '"created_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+        '"updated_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+        // 上次升级已经加上、但没来得及记下新版本号的那一列。
+        '"pinned" INTEGER NOT NULL DEFAULT 0)');
+    raw.execute('INSERT INTO scores (title, source_type, source_path) '
+        'VALUES (?, ?, ?)', ['中断前的曲', 'gtp', 'scores/1/source.gpx']);
+    raw.execute('PRAGMA user_version = 4');
+    raw.close();
+
+    final db = AppDatabase(NativeDatabase(File(fixturePath)));
+    addTearDown(db.close);
+    final row = (await db.select(db.scores).get()).single;
+    expect(row.title, '中断前的曲');
+    expect(row.pinned, isFalse);
+    expect(row.lastOpenedAt, isNull, reason: '缺的那一列在这次补上');
+  });
 }

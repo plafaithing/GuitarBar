@@ -127,11 +127,17 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
       final countIn = await (db.select(db.settings)
             ..where((t) => t.key.equals('countInOnLoops')))
           .getSingleOrNull();
+      final corner = await (db.select(db.settings)
+            ..where((t) => t.key.equals('playBarCorner')))
+          .getSingleOrNull();
       if (!mounted) return;
       setState(() {
         _tickMode = TickMode.fromStorage(tick?.value);
         _samplePlayer.tickMode = _tickMode;
         _samplePlayer.countInOnLoops = countIn?.value != '0';
+        _corner = corner?.value == 'left'
+            ? PlayBarCorner.left
+            : PlayBarCorner.right;
       });
     } catch (_) {
       // settings 读取失败维持默认（声音+视觉、原响度）
@@ -149,6 +155,27 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
             key: 'playMetronome', value: next.toStorage)));
     // 播放中切换即时生效（视觉关→开重建时间轴；声音关→开预载音源）。
     unawaited(_samplePlayer.setTickMode(next));
+  }
+
+  // —— 灵动岛播放条（2026-12-10 重设计）——
+  /// 停靠角（左下 / 右下）：换边后写进 settings 记住。
+  PlayBarCorner _corner = PlayBarCorner.right;
+
+  /// 工具翼展开态。由页面控制：点谱面空白 / 长按音符时直接收起。
+  bool _drawerOpen = false;
+
+  void _setCorner(PlayBarCorner c) {
+    setState(() => _corner = c);
+    unawaited(context
+        .read<AppDatabase>()
+        .into(context.read<AppDatabase>().settings)
+        .insertOnConflictUpdate(SettingsCompanion.insert(
+            key: 'playBarCorner',
+            value: c == PlayBarCorner.left ? 'left' : 'right')));
+  }
+
+  void _closePlayBarDrawer() {
+    if (_drawerOpen) setState(() => _drawerOpen = false);
   }
 
   /// 播放头拍位（ValueNotifier）：TabView 的播放头 painter repaint 直连。
@@ -296,6 +323,8 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
     final repo = _repo;
     if (repo == null) return;
     final row = await repo.getScore(widget.scoreId);
+    // 记一次打开：曲谱库的"最近打开"区按它排序（规格书 2.2）。
+    if (row != null) await repo.touchOpened(widget.scoreId);
     ScoreIr? ir;
     final raw = row?.irJson;
     if (raw != null) {
@@ -357,6 +386,8 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
   Future<void> _editNote(int m, int i, NoteIr n) async {
     final ir = _ir;
     if (ir == null) return;
+    // 长按菜单是底部弹层：先收起工具翼，免得两个浮层叠在一起。
+    _closePlayBarDrawer();
     // 长按操作菜单（2026-11-19 AB 谱面点选主路径——业界标准：谱面
     // 直接点选区间端点；播头快捷键路径保留在 PlayBar A/B 钮）。
     final action = await showModalBottomSheet<String>(
@@ -703,17 +734,58 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
     if (nextA != null && nextB != null && nextA == nextB) return;
     _loopA = nextA;
     _loopB = nextB;
+    _commitLoop();
+  }
+
+  /// 工具翼的清除钮：A、B 一起清掉（渐进随之关闭）。
+  void _clearLoop() {
+    _loopA = null;
+    _loopB = null;
+    _commitLoop();
+  }
+
+  /// AB 两点改动后的统一收尾：误序交换、同步到两个播放器；循环被清除
+  ///（两点不再成段）时渐进提速一并关闭：渐进依赖 AB 循环，留着它开着
+  /// 速度步进器会一直被锁住（12-03 用户实测"关闭 AB 段后没法调整倍速"）。
+  /// 速度保持在关闭时的数值。
+  void _commitLoop() {
     _normalizeLoop();
     _syncLoopToPlayers();
-    // 循环被清除（两点不再成段）时渐进提速一并关闭：渐进依赖 AB 循环；
-    // 留着它开着，倍速下拉会一直被锁住（12-03 用户实测"关闭 AB 段后
-    // 没法调整倍速"）。速度保持在关闭时的数值。
     if (!(_loopA != null && _loopB != null)) {
       _samplePlayer.progressiveOn = false;
       _player.progressiveOn = false;
     }
     _loopDirty = true;
     setState(() {});
+  }
+
+  /// 灵动岛上的回放钮（2026-12-11 用户定）。设好 AB 段 = 回 A 点重新
+  /// 开始循环：播放中回到 A；暂停中恢复并从 A 起（含预备拍）；停止态按
+  /// AB 优先的起播规则从 A 起播。没设 AB 段 = 整曲从头重新播放：播放中 /
+  /// 暂停中都先打一小节预备拍；停止态忽略插针，从曲首起播。
+  void _replay() {
+    if (_rendering) return;
+    final a = _loopA, b = _loopB;
+    final abFormed = a != null && b != null && b > a;
+    final active = _activePlayer;
+    if (active.playing) {
+      if (abFormed) {
+        if (active.paused) {
+          active.resume(fromLoopStart: true);
+        } else {
+          active.restartLoopFromA();
+        }
+      } else {
+        active.restartFrom(0);
+      }
+    } else {
+      // 停止态：AB 成段时起播规则本身会从 A 起；否则明确从曲首起。
+      unawaited(_togglePlay(startAt: abFormed ? null : 0));
+    }
+    // 播放中 / 暂停中回 A 已经按"AB 改过了"重新从 A 起了一遍：这份"改动
+    // 待消费"的标记到此用掉，之后的普通暂停恢复从暂停点继续。
+    _loopDirty = false;
+    if (mounted) setState(() {});
   }
 
   /// 误序容错：B < A 时交换。
@@ -830,221 +902,265 @@ class _ScoreDetailPageState extends State<ScoreDetailPage> {
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
+    final showPlayBar = _ir != null && !_immersive;
     // 沉浸态（2026-11-30 用户需求"单击应用内全屏"）：隐藏顶部标题栏，
     // 谱面/查看器撑满——不是窗口最大化。仅 pdf/图片源谱查看器单击触发。
-    return Scaffold(
-      // v2：透明 Scaffold + 统一光晕背景层（独立路由，自带外壳）。
-      backgroundColor: Colors.transparent,
-      // 曲谱文件名称居中（2026-11-08 用户反馈）。
-      appBar: _immersive
-          ? null
-          : AppBar(
-          centerTitle: true,
-          title: Text(_row?.title ?? '曲谱'), actions: [
-        // 链接备注（2026-11-03 走查三件套）：有链接先显"打开"，编辑钮
-        // 常驻（无备注 = 添加图标，有备注 = 编辑图标）。行未加载时隐藏
-        //（dsh P3：点了没反应像坏掉）。
-        if (_row != null) ...[
-          if ((_row?.noteUrl ?? '').isNotEmpty)
+    return GbarBackground(
+      // 光晕包在页面最外层：顶栏和内容区贯通，不再被顶栏截断。
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        // 曲谱文件名称居中（2026-11-08 用户反馈）。
+        appBar: _immersive
+            ? null
+            : AppBar(
+            centerTitle: true,
+            // 点标题栏空白也收起工具翼（它不在正文的点击监听范围内）。
+            flexibleSpace: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTap: _closePlayBarDrawer),
+            title: Text(_row?.title ?? '曲谱'), actions: [
+          // 链接备注（2026-11-03 走查三件套）：有链接先显"打开"，编辑钮
+          // 常驻（无备注 = 添加图标，有备注 = 编辑图标）。行未加载时隐藏
+          //（dsh P3：点了没反应像坏掉）。
+          if (_row != null) ...[
+            if ((_row?.noteUrl ?? '').isNotEmpty)
+              IconButton(
+                  tooltip: '打开备注链接',
+                  icon: const Icon(Icons.open_in_new, size: 20),
+                  onPressed: _openNoteUrl),
             IconButton(
-                tooltip: '打开备注链接',
-                icon: const Icon(Icons.open_in_new, size: 20),
-                onPressed: _openNoteUrl),
-          IconButton(
-              tooltip: (_row?.noteUrl ?? '').isEmpty ? '添加链接备注' : '编辑链接备注',
-              icon: Icon(
-                  (_row?.noteUrl ?? '').isEmpty
-                      ? Icons.note_add_outlined
-                      : Icons.edit_note,
-                  size: 22),
-              onPressed: _editNoteUrl),
-          const SizedBox(width: 8),
-        ],
-      ]),
-      body: GbarBackground(
-        child: (_pages == null)
+                tooltip: (_row?.noteUrl ?? '').isEmpty ? '添加链接备注' : '编辑链接备注',
+                icon: Icon(
+                    (_row?.noteUrl ?? '').isEmpty
+                        ? Icons.note_add_outlined
+                        : Icons.edit_note,
+                    size: 22),
+                onPressed: _editNoteUrl),
+            const SizedBox(width: 8),
+          ],
+        ]),
+        body: (_pages == null)
             ? const Center(child: CircularProgressIndicator())
-            : LayoutBuilder(builder: (ctx, box) {
-              final wide = box.maxWidth >= 900; // 与 root.dart 宽窄阈值一致
-              final isGtp = _row?.sourceType == 'gtp';
-              final viewer = SourceViewer(
-                pagePngs: _pages!,
-                onToggleImmersive: () =>
-                    setState(() => _immersive = !_immersive),
-              );
-              final tabArea = (_ir == null)
-                  ? Center(
-                      child: Text('谱面数据不可用', style: TextStyle(color: p.muted)))
-                  // 调弦/变调夹信息条 + 谱面。宽窄两布局共用此 Column。
-                  // 2026-11-08 用户反馈：调弦说明左对齐（原 Column 默认
-                  // center 把信息条挤到中间）。
-                  : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Padding(
-                        // 左缩进 16 与谱面 TabLayout.leftPad 对齐。
-                        padding: const EdgeInsets.only(left: 16, bottom: 8),
-                        // 调弦直达（2026-12-01）：左上角调弦可点 → 跳到调音器
-                        // 照着调弦。当前调弦 = 曲谱调弦（未匹配预设则建
-                        // "曲名-暂存"）。热区：整条文字 + 右侧小箭头。
-                        child: InkWell(
-                          onTap: _jumpToTuner,
-                          borderRadius: BorderRadius.circular(6),
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(0, 4, 6, 4),
-                            child: Row(mainAxisSize: MainAxisSize.min, children: [
-                              Text(
-                                  '${_tuningLabel(_ir!, context.watch<TuningState>().custom)}'
-                                  ' · ${_ir!.tempo.round()} BPM',
-                                  // Capo 标注已在谱面第 1 小节上方（capo:N，
-                                  // 制谱基准 同位置）——信息条不再重复（2026-11-08）。
-                                  style: TextStyle(
-                                      fontSize: 12,
-                                      color: p.muted,
-                                      fontFeatures: const [
-                                        FontFeature.tabularFigures()
-                                      ])),
-                              const SizedBox(width: 2),
-                              Icon(Icons.chevron_right,
-                                  size: 14, color: p.muted),
-                            ]),
-                          ),
-                        ),
-                      ),
-                      Expanded(
-                        child: Builder(builder: (ctx) {
-                          // 播放头走 positionListenable（painter repaint
-                          // 直连，2026-11-24 重构）——这里只在 setState
-                          // 时重建（AB 打点/播放态切换），不再 16ms 一次。
-                          // 展开拍位（含反复跳回）→ 线性谱面拍位换算移到
-                          // _syncPlayheadBeat（listener，不走 build）；AB
-                          // 标记同样经 playBeatAt（延长记号顺延）。
-                          // AB 标记读页面统一保存的两点（与按钮/起播同一
-                          // 份数据源），同样经 playBeatAt（延长记号顺延）。
-                          final p = _axisPlayer;
-                          final (loopA, loopB) = (_loopA, _loopB);
-                          return TabView(
-                            ir: _ir!,
-                            positionListenable: _playheadBeat,
-                            loopABeats: (
-                              loopA == null
-                                  ? null
-                                  : p.linearBeatAt(p.playBeatAt(loopA)),
-                              loopB == null
-                                  ? null
-                                  : p.linearBeatAt(p.playBeatAt(loopB)),
+            : Stack(children: [
+                // 谱面 / 查看器。点谱面之外的空白（调弦信息条四周、并排间隙
+                // 等）收起工具翼；谱面内部由 TabView.onBlankTap 区分音符与
+                // 空白——点音符只插针，不收起。
+                Positioned.fill(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onTap: _closePlayBarDrawer,
+                    child: LayoutBuilder(builder: (ctx, box) {
+                    final wide = box.maxWidth >= 900; // 与 root.dart 宽窄阈值一致
+                    final isGtp = _row?.sourceType == 'gtp';
+                    final viewer = SourceViewer(
+                      pagePngs: _pages!,
+                      // 单击查看器：工具翼展开着的时候，先只收起工具翼，不
+                      // 切换沉浸态（否则一次单击既收起又进全屏）；进入沉浸态
+                      // 时工具翼一并收起，不带着它进全屏。
+                      onToggleImmersive: () {
+                        if (_drawerOpen) {
+                          _closePlayBarDrawer();
+                          return;
+                        }
+                        setState(() => _immersive = !_immersive);
+                      },
+                    );
+                    final tabArea = (_ir == null)
+                        ? Center(
+                            child: Text('谱面数据不可用', style: TextStyle(color: p.muted)))
+                        // 调弦/变调夹信息条 + 谱面。宽窄两布局共用此 Column。
+                        // 2026-11-08 用户反馈：调弦说明左对齐（原 Column 默认
+                        // center 把信息条挤到中间）。
+                        : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            Padding(
+                              // 左缩进 16 与谱面 TabLayout.leftPad 对齐。
+                              padding: const EdgeInsets.only(left: 16, bottom: 8),
+                              // 调弦直达（2026-12-01）：左上角调弦可点 → 跳到调音器
+                              // 照着调弦。当前调弦 = 曲谱调弦（未匹配预设则建
+                              // "曲名-暂存"）。热区：整条文字 + 右侧小箭头。
+                              child: InkWell(
+                                onTap: _jumpToTuner,
+                                borderRadius: BorderRadius.circular(6),
+                                child: Padding(
+                                  padding: const EdgeInsets.fromLTRB(0, 4, 6, 4),
+                                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                    Text(
+                                        '${_tuningLabel(_ir!, context.watch<TuningState>().custom)}'
+                                        ' · ${_ir!.tempo.round()} BPM',
+                                        // Capo 标注已在谱面第 1 小节上方（capo:N，
+                                        // 制谱基准 同位置）——信息条不再重复（2026-11-08）。
+                                        style: TextStyle(
+                                            fontSize: 12,
+                                            color: p.muted,
+                                            fontFeatures: const [
+                                              FontFeature.tabularFigures()
+                                            ])),
+                                    const SizedBox(width: 2),
+                                    Icon(Icons.chevron_right,
+                                        size: 14, color: p.muted),
+                                  ]),
+                                ),
+                              ),
                             ),
-                            // 播放时谱面自动滚动跟随（走查反馈 ②）。
-                            followPlayhead: true,
-                            // 点击音符=从此起播（2026-11-01 走查）；
-                            // 编辑移到长按。
-                            onNoteTap: _playFromNote,
-                            onNoteLongPress: _editNote,
-                            onFailedTap: _clearMeasure,
-                          );
-                        }),
-                      ),
-                    ]);
-              if (wide) {
-                // 13.4：GTP 全屏谱面（右侧"没有页图"空态无意义，删除并排）。
-                if (isGtp) return tabArea;
-                // 图片/PDF 纯查看器；有历史 IR 数据则谱面 + 原图并排保留。
-                if (_ir == null || _immersive) return viewer;
-                return Row(children: [
-                  Expanded(child: tabArea),
-                  SizedBox(width: 360, child: viewer),
-                ]);
-              }
-              // 窄屏：GTP 无原图直接谱面；未识谱（图片谱）只出查看器；
-              // 有 IR 的图片谱 Tab 切换（谱面/原图）。
-              if (isGtp) return tabArea;
-              if (_ir == null || _immersive) return viewer;
-              return DefaultTabController(
-                length: 2,
-                child: Column(children: [
-                  TabBar(
-                    tabs: const [Tab(text: '谱面'), Tab(text: '原图')],
-                    labelColor: p.ink,
-                    unselectedLabelColor: p.muted,
-                    indicatorColor: p.dataHue,
+                            Expanded(
+                              child: Builder(builder: (ctx) {
+                                // 播放头走 positionListenable（painter repaint
+                                // 直连，2026-11-24 重构）——这里只在 setState
+                                // 时重建（AB 打点/播放态切换），不再 16ms 一次。
+                                // 展开拍位（含反复跳回）→ 线性谱面拍位换算移到
+                                // _syncPlayheadBeat（listener，不走 build）；AB
+                                // 标记同样经 playBeatAt（延长记号顺延）。
+                                // AB 标记读页面统一保存的两点（与按钮/起播同一
+                                // 份数据源），同样经 playBeatAt（延长记号顺延）。
+                                final p = _axisPlayer;
+                                final (loopA, loopB) = (_loopA, _loopB);
+                                return TabView(
+                                  ir: _ir!,
+                                  positionListenable: _playheadBeat,
+                                  loopABeats: (
+                                    loopA == null
+                                        ? null
+                                        : p.linearBeatAt(p.playBeatAt(loopA)),
+                                    loopB == null
+                                        ? null
+                                        : p.linearBeatAt(p.playBeatAt(loopB)),
+                                  ),
+                                  // 播放时谱面自动滚动跟随（走查反馈 ②）。
+                                  followPlayhead: true,
+                                  // 点击音符=从此起播（2026-11-01 走查）；
+                                  // 编辑移到长按。
+                                  onNoteTap: _playFromNote,
+                                  onNoteLongPress: _editNote,
+                                  onFailedTap: _clearMeasure,
+                                  // 点谱面空白收起工具翼（点音符不收起）。
+                                  onBlankTap: _closePlayBarDrawer,
+                                );
+                              }),
+                            ),
+                          ]);
+                    if (wide) {
+                      // 13.4：GTP 全屏谱面（右侧"没有页图"空态无意义，删除并排）。
+                      if (isGtp) return tabArea;
+                      // 图片/PDF 纯查看器；有历史 IR 数据则谱面 + 原图并排保留。
+                      if (_ir == null || _immersive) return viewer;
+                      return Row(children: [
+                        Expanded(child: tabArea),
+                        SizedBox(width: 360, child: _viewerWithReserve(viewer)),
+                      ]);
+                    }
+                    // 窄屏：GTP 无原图直接谱面；未识谱（图片谱）只出查看器；
+                    // 有 IR 的图片谱 Tab 切换（谱面/原图）。
+                    if (isGtp) return tabArea;
+                    if (_ir == null || _immersive) return viewer;
+                    return DefaultTabController(
+                      length: 2,
+                      child: Column(children: [
+                        TabBar(
+                          tabs: const [Tab(text: '谱面'), Tab(text: '原图')],
+                          labelColor: p.ink,
+                          unselectedLabelColor: p.muted,
+                          indicatorColor: p.dataHue,
+                        ),
+                        Expanded(
+                          child: TabBarView(children: [tabArea, _viewerWithReserve(viewer)]),
+                        ),
+                      ]),
+                    );
+                    }),
                   ),
-                  Expanded(
-                    child: TabBarView(children: [tabArea, viewer]),
-                  ),
-                ]),
-              );
-            })), // LayoutBuilder + GbarBackground child 闭合
-      // 播放控制条：有谱面数据才显示；进度由 position notifier 50ms 驱动，
-      // playing/paused 态经 setState 切换（_togglePlay/_stopPlay）。
-      bottomSheet: (_ir == null || _immersive)
-          ? null
-          // 2026-11-12 四轮根治（用户三轮"背后色块"反馈）：**不加
-          // Material 包裹**——Material(transparent) 在 bottomSheet 槽的
-          // 约束下仍画出不透明 panel 底（浅色 (237,235,230) 全宽灰带，
-          // golden A/B 实验：Material 换红→整带变红；去掉→干净透底）。
-          // 11-10 加它本想盖"暗带"，实际它就是色块本体。裸放
-          // ListenableBuilder+PlayBar（底板已透明，见 play_bar），真机上
-          // bottomSheet 区透出 root 壳 ground（与谱面背景同色）。
-          : ListenableBuilder(
-              listenable: _activePlayer.positionSeconds,
-              builder: (ctx, _) => PlayBar(
+                ),
+                // 灵动岛播放条浮层（有谱面数据、非沉浸态）：贴底进度线 +
+                // 角落岛身；工具翼收起时不挡底下的谱面。
+                if (showPlayBar)
+                  Positioned(
+                      left: 0, right: 0, bottom: 0, child: _playBar()),
+              ]), // Stack + GbarBackground child 闭合
+      ),
+    );
+  }
+
+  /// 查看器底部留出灵动岛的高度：查看器右下角的页号 / 工具条不能被停在
+  /// 右下角的岛身盖住。
+  Widget _viewerWithReserve(Widget viewer) =>
+      Padding(padding: const EdgeInsets.only(bottom: 60), child: viewer);
+
+  /// 灵动岛播放条（浮在谱面之上，2026-12-10 重设计；取代原 bottomSheet
+  /// 底栏）：有谱面数据才显示；进度由 position notifier 50ms 驱动，
+  /// playing/paused 态经 setState 切换（_togglePlay/_stopPlay）。
+  Widget _playBar() {
+    final active = _activePlayer;
+    // 停止态：活动播放器是还没装载的合成音色播放器（时长 0）。时长改读
+    // 采样播放器（本曲播放过一次之后才有；下次起播就走它），这样进度线
+    // 在停止态也能定位。
+    final stopped = !active.playing && !active.paused;
+    final duration = stopped && _samplePlayer.durationSeconds > 0
+        ? _samplePlayer.durationSeconds
+        : active.durationSeconds;
+    // 停止态的进度头跟着插针走：点音符只是插针，插针就是当前位置。
+    final position = stopped
+        ? (_needleSeconds ?? 0.0)
+        : active.positionSeconds.value;
+    return ListenableBuilder(
+        listenable: _activePlayer.positionSeconds,
+        builder: (ctx, _) => PlayBar(
                 playing: _activePlayer.playing,
                 paused: _activePlayer.paused,
-                positionSeconds: _activePlayer.positionSeconds.value,
-                durationSeconds: _activePlayer.durationSeconds,
-                busy: _rendering,
-                onToggle: () => _togglePlay(),
-                onStop: _stopPlay,
-                onSeek: _onSeek,
-                rate: _statePlayer.rate,
-                onRateChanged: _onRateChanged,
-                loopA: _loopA,
-                loopB: _loopB,
-                onLoopA: _onLoopA,
-                onLoopB: _onLoopB,
-                progressiveOn: _statePlayer.progressiveOn,
-                onToggleProgressive: () {
-                  // 渐进状态属于正在播放 / 将要播放的播放器。停止态两个
-                  // 播放器都设——起播走采样，采样失败时走合成音色，两条
-                  // 路径都要生效。
-                  final target = _statePlayer;
-                  final opening = !target.progressiveOn;
-                  setState(() {
-                    target.progressiveOn = opening;
-                    if (!target.playing && !target.paused) {
-                      _player.progressiveOn = opening;
-                      _player.rate = target.rate;
-                    }
-                  });
-                  if (opening && mounted) {
-                    // 开启反馈：原速开启时播放器自动降 0.75 起步；正在
-                    // 播放时还会回到 A 点、按新速度打一小节预备拍。
-                    final fromA = target.playing && !target.paused;
-                    ScaffoldMessenger.of(context).showSnackBar(tipBar(
-                        Text(
-                            '渐进提速已开：当前 ${target.rate.toStringAsFixed(2)}x，'
-                            '${fromA ? '从 A 点重新开始，' : ''}'
-                            '每 3 遍 +5% 到原速自动停'),
-                        duration: const Duration(seconds: 2)));
-                  }
-                },
-                // 播放打点（2026-12-01 跟练；12-07 改三选）：模式是"下次
-                // 播放的偏好"，**恒显示**（12-02 用户实测：未播放时开关
-                // 消失不合理）；状态持久化到 settings（默认声音+视觉）。
-                // 灯排仅采样路径有能力（合成音色降级不显示），且"关"时
-                // 不显示。
-                tickMode: _tickMode,
-                onToggleTickMode: _toggleTickMode,
-                tickBeat: (_tickMode.hasVisual &&
-                        _activePlayer is SampleScorePlayer)
-                    ? (_activePlayer as SampleScorePlayer).tickBeat
-                    : null,
-                tickPerBar: (_tickMode.hasVisual &&
-                        _activePlayer is SampleScorePlayer)
-                    ? (_activePlayer as SampleScorePlayer).tickPerBar
-                    : null,
-                volume: _theme.scoreVolume,
-                onVolumeChanged: _setVolume,
-              ),
-            ),
-    );
+                positionSeconds: position,
+                durationSeconds: duration,
+          busy: _rendering,
+          onToggle: () => _togglePlay(),
+          onStop: _stopPlay,
+          onSeek: _onSeek,
+          rate: _statePlayer.rate,
+          onRateChanged: _onRateChanged,
+          loopA: _loopA,
+          loopB: _loopB,
+          onLoopA: _onLoopA,
+          onLoopB: _onLoopB,
+          progressiveOn: _statePlayer.progressiveOn,
+          onToggleProgressive: () {
+            // 渐进状态属于正在播放 / 将要播放的播放器。停止态两个
+            // 播放器都设——起播走采样，采样失败时走合成音色，两条
+            // 路径都要生效。
+            final target = _statePlayer;
+            final opening = !target.progressiveOn;
+            setState(() {
+              target.progressiveOn = opening;
+              if (!target.playing && !target.paused) {
+                _player.progressiveOn = opening;
+                _player.rate = target.rate;
+              }
+            });
+            if (opening && mounted) {
+              // 开启反馈：原速开启时播放器自动降 0.75 起步；正在
+              // 播放时还会回到 A 点、按新速度打一小节预备拍。
+              final fromA = target.playing && !target.paused;
+              ScaffoldMessenger.of(context).showSnackBar(tipBar(
+                  Text(
+                      '渐进提速已开：当前 ${target.rate.toStringAsFixed(2)}x，'
+                      '${fromA ? '从 A 点重新开始，' : ''}'
+                      '每 3 遍 +5% 到原速自动停'),
+                  duration: const Duration(seconds: 2)));
+            }
+          },
+          // 播放打点（2026-12-01 跟练；12-07 改三选）：模式是"下次
+          // 播放的偏好"，**恒显示**（12-02 用户实测：未播放时开关
+          // 消失不合理）；状态持久化到 settings（默认声音+视觉）。
+          tickMode: _tickMode,
+          onToggleTickMode: _toggleTickMode,
+          // 灯排数据恒传（灯排只读采样播放器）：打点关闭时岛上的槽位
+          // 保留为空心圈；合成音色降级路径上采样播放器不推进，灯全灭。
+          tickBeat: _samplePlayer.tickBeat,
+          tickPerBar: _samplePlayer.tickPerBar,
+          volume: _theme.scoreVolume,
+          onVolumeChanged: _setVolume,
+          corner: _corner,
+          onCornerChanged: _setCorner,
+          drawerOpen: _drawerOpen,
+          onDrawerOpenChanged: (open) => setState(() => _drawerOpen = open),
+          onReplay: _replay,
+          onClearLoop: _clearLoop,
+        ),
+      );
   }
 }

@@ -7,6 +7,8 @@ Score _s(int id, String title) => Score(
     title: title,
     sourceType: 'gtp',
     sourcePath: '',
+    pinned: false,
+    lastOpenedAt: null,
     createdAt: DateTime(2026, 11, 4),
     updatedAt: DateTime(2026, 11, 4));
 

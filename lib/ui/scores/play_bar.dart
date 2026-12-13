@@ -1,36 +1,81 @@
+import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 import '../../audio/play_metronome.dart';
 import '../theme.dart';
 
-/// 播放控制条（v1：播放/暂停/停止 + 进度；变速/AB/多轨为 M5）。
-/// 进度条可拖动定位（2026-11-01 走查）：拖动中只更新视觉（_dragValue），
-/// 松手才 seek——避免拖动过程连续触发现场声部切换的爆音。
+/// 灵动岛停靠角（左下 / 右下两档）。
+enum PlayBarCorner { left, right }
+
+/// 速度预设 8 档（工具翼里点速度数字原地展开）。
+const playBarRatePresets = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+
+/// 贴底进度线底轨色。设计稿建议的浅色 controlBorder / muted@35% 与深色
+/// border 提亮，实测对页面底色只有 1.3–2.0:1，达不到同一条要求的 3:1，
+/// 两套主题都用 muted（浅 4.6:1、深 7.6:1）。
+Color playBarTrackColor(GuitarBarPalette p) => p.muted;
+
+/// 工具翼内音量滑杆的未填充轨道色：必须与翼底反差明显，否则音量低时
+/// 大半条轨道看不见（2026-12-09 用户实测）。
+Color playBarVolumeTrackColor(GuitarBarPalette p) =>
+    identical(p, darkPalette) ? p.ink.withValues(alpha: 0.7) : p.muted;
+
+/// 速度文字：整十的百分位写一位小数（1.0x、0.5x），其余两位（0.75x）。
+String _rateLabel(double r) {
+  final cents = (r * 100).round();
+  return cents % 10 == 0
+      ? '${(cents / 100).toStringAsFixed(1)}x'
+      : '${(cents / 100).toStringAsFixed(2)}x';
+}
+
+/// 秒 → `m:ss`。
+String _clock(double seconds) {
+  final s = seconds.round().clamp(0, 1 << 30);
+  return '${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
+}
+
+PlayBarCorner _other(PlayBarCorner c) =>
+    c == PlayBarCorner.left ? PlayBarCorner.right : PlayBarCorner.left;
+
+/// 曲谱页播放条（2026-12-10 重设计：可拖动角落灵动岛）。三层：
+/// 贴底全宽进度线 + 角落灵动岛（走带 / 节拍灯 / 工具翼入口）+ 同侧展开的
+/// 工具翼（速度、AB 循环、跟练辅助、音量）。收起工具翼时除岛身与进度线
+/// 外不占命中面积，底下的谱面照常点击与滚动。
 class PlayBar extends StatefulWidget {
-  const PlayBar(
-      {super.key,
-      required this.playing,
-      required this.paused,
-      required this.positionSeconds,
-      required this.durationSeconds,
-      required this.onToggle,
-      required this.onStop,
-      required this.onSeek,
-      required this.rate,
-      required this.onRateChanged,
-      this.loopA,
-      this.loopB,
-      required this.onLoopA,
-      required this.onLoopB,
-      this.progressiveOn,
-      this.onToggleProgressive,
-      this.busy = false,
-      this.tickMode = TickMode.off,
-      this.onToggleTickMode,
-      this.tickBeat,
-      this.tickPerBar,
-      this.volume,
-      this.onVolumeChanged});
+  const PlayBar({
+    super.key,
+    required this.playing,
+    required this.paused,
+    required this.positionSeconds,
+    required this.durationSeconds,
+    required this.onToggle,
+    required this.onStop,
+    required this.onSeek,
+    required this.rate,
+    required this.onRateChanged,
+    this.loopA,
+    this.loopB,
+    required this.onLoopA,
+    required this.onLoopB,
+    this.progressiveOn,
+    this.onToggleProgressive,
+    this.busy = false,
+    this.tickMode = TickMode.off,
+    this.onToggleTickMode,
+    this.tickBeat,
+    this.tickPerBar,
+    this.volume,
+    this.onVolumeChanged,
+    this.corner = PlayBarCorner.right,
+    this.onCornerChanged,
+    this.drawerOpen = false,
+    this.onDrawerOpenChanged,
+    this.onReplay,
+    this.onClearLoop,
+  });
   final bool playing;
 
   /// 暂停中（playing 仍为真）：主按钮显示 play（恢复语义）。
@@ -41,13 +86,13 @@ class PlayBar extends StatefulWidget {
   /// 播放/暂停切换（主按钮）。
   final VoidCallback onToggle;
 
-  /// 停止（小按钮）：归零回开头（暂停≠归零）；暂停态也可停。
+  /// 停止：归零回开头（暂停≠归零）；暂停态也可停。
   final VoidCallback onStop;
 
   /// 拖动定位（松手回调，参数为目标秒；未播放时调用方负责起播）。
   final void Function(double seconds) onSeek;
 
-  /// 速度倍率与回调（2026-11-01 跟练：变速播放）。
+  /// 速度倍率与回调。
   final double rate;
   final void Function(double rate) onRateChanged;
 
@@ -55,466 +100,1349 @@ class PlayBar extends StatefulWidget {
   final double? loopA;
   final double? loopB;
 
-  /// 渐进提速开关（2026-11-23）：AB 已设才可用；开启后每 3 遍 +5%
-  /// 直到原速自动停（播放器内部逻辑）。null = 不显示（无播放器能力）。
+  /// 渐进提速开关：AB 已设才可用；开启后速度由渐进接管，步进器锁定。
+  /// null = 不显示（无播放器能力）。
   final bool? progressiveOn;
   final VoidCallback? onToggleProgressive;
   final VoidCallback onLoopA;
   final VoidCallback onLoopB;
 
-  /// 渲染/加载忙碌（真实谱 0.3-1s，Task 15 备案）：按钮换 16×16 spinner
-  /// 并禁点（onPressed: null），视觉与交互一致。
+  /// 一次性清除 A、B 两点（调用方联动关闭渐进）。
+  final VoidCallback? onClearLoop;
+
+  /// 渲染/加载忙碌：主按钮换 16×16 spinner 并禁点走带按钮。
   final bool busy;
 
-  /// 播放打点模式（2026-12-01 跟练；12-07 改三选）与循环切换回调。模式
-  /// 是"下次播放的偏好"，未播放时也显示（12-02 用户实测：未播放时开关
-  /// 消失不合理）。
+  /// 播放打点模式与循环切换回调（点工具翼里的三态钮或岛上灯排）。
   final TickMode tickMode;
   final VoidCallback? onToggleTickMode;
 
-  /// 视觉打点（形态 A·灯排）：当前拍在小节内的位（0 基；-1 无；-2 =
-  /// count-in 预备中全闪）与每小节拍数。null = 不显示灯排。
+  /// 视觉打点（灯排）：当前拍在小节内的位（0 基；-1 无；-2 = 预备中全
+  /// 闪）与每小节拍数。null = 不显示灯（槽位保留）。
   final ValueNotifier<int>? tickBeat;
   final ValueNotifier<int>? tickPerBar;
 
-  /// 曲谱播放音量（0–1）与调整回调（2026-12-08 用户需求：放在曲谱页里，
-  /// 随时可调，不必切到设置页）。null = 不显示音量按钮。
+  /// 曲谱播放音量（0–1）与调整回调。null = 不显示音量。
   final double? volume;
   final ValueChanged<double>? onVolumeChanged;
+
+  /// 停靠角与换边回调（调用方持久化）。
+  final PlayBarCorner corner;
+  final ValueChanged<PlayBarCorner>? onCornerChanged;
+
+  /// 工具翼展开态（由宿主控制：点谱面空白 / 长按音符时宿主可直接收起）。
+  final bool drawerOpen;
+  final ValueChanged<bool>? onDrawerOpenChanged;
+
+  /// 回放钮：设好 AB 段 = 回 A 点重新开始循环；没设 AB 段 = 整曲从头
+  /// 重新播放（2026-12-11 用户定）。忙碌时禁用。
+  final VoidCallback? onReplay;
 
   @override
   State<PlayBar> createState() => _PlayBarState();
 }
 
-class _PlayBarState extends State<PlayBar> {
-  /// 拖动中的临时值（0-1 比例）：非空时进度条显示它而非实时 position，
-  /// 50ms tick 的回拉被压制；松手 seek 后清空回归实时。
+class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
+  /// 进度线拖动中的临时值（0-1）：非空时进度线显示它而非实时 position，
+  /// 松手 seek 后清空回归实时（避免拖动过程连续切音的爆音）。
   double? _dragRatio;
+  bool _lineActive = false;
+  bool _lineHover = false;
+  bool _lineDragging = false;
 
-  /// 音量按钮的位置锚点：竖向滑杆从它正上方弹出。
-  final _volumeKey = GlobalKey();
+  /// 速度预设网格展开态。
+  bool _presetsOpen = false;
 
-  OverlayEntry? _volumeEntry;
+  /// 岛身拖拽：[_dx] 是相对停靠位的水平位移（右为正），仅拖拽与吸附
+  /// 动画期间非 0。[_corner] 是当前位移所参照的停靠角。
+  final _islandKey = GlobalKey();
+  double _laneW = 0;
+  double _dx = 0;
+  bool _dragging = false;
+  late PlayBarCorner _corner;
+  PlayBarCorner? _pendingCorner;
+  late final AnimationController _snap = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 240),
+  );
+  Animation<double> _snapAnim = const AlwaysStoppedAnimation(0);
+  late final AnimationController _drawer = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 220),
+    value: widget.drawerOpen ? 1 : 0,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _corner = widget.corner;
+    _snap
+      ..addListener(() => setState(() => _dx = _snapAnim.value))
+      ..addStatusListener((s) {
+        if (s != AnimationStatus.completed) return;
+        setState(() {
+          if (_pendingCorner != null) _corner = _pendingCorner!;
+          _pendingCorner = null;
+          _dx = 0;
+        });
+      });
+  }
+
+  @override
+  void didUpdateWidget(PlayBar old) {
+    super.didUpdateWidget(old);
+    if (widget.drawerOpen != old.drawerOpen) {
+      if (widget.drawerOpen) {
+        _drawer.forward();
+      } else {
+        _drawer.reverse();
+        _presetsOpen = false;
+      }
+    }
+    // 拖拽 / 吸附动画期间以本地位置为准，动画结束后回到宿主给的角。
+    if (!_dragging && !_snap.isAnimating) _corner = widget.corner;
+  }
 
   @override
   void dispose() {
-    _closeVolume();
+    _snap.dispose();
+    _drawer.dispose();
     super.dispose();
   }
 
-  void _closeVolume() {
-    _volumeEntry?.remove();
-    _volumeEntry = null;
+  double get _islandW =>
+      (_islandKey.currentContext?.findRenderObject() as RenderBox?)
+          ?.size
+          .width ??
+      0;
+
+  /// 岛身可移动的总行程（两侧各留 16）。
+  double get _travel => math.max(1.0, _laneW - _islandW - 32);
+
+  void _onIslandDragStart(DragStartDetails d) {
+    _snap.stop();
+    setState(() {
+      // 上一次吸附还没走完就又被抓住：从岛现在所在的位置接着拖，不跳回
+      // 停靠位；换边到一半的，先把停靠角定成要去的这一侧。
+      final pending = _pendingCorner;
+      if (pending != null) {
+        _dx -= _restDx(pending);
+        _corner = pending;
+        _pendingCorner = null;
+      }
+      _dragging = true;
+    });
+    if (widget.drawerOpen) widget.onDrawerOpenChanged?.call(false);
   }
 
-  /// 音量滑杆（2026-12-08 用户需求，参照常见视频播放器的音量键）：点
-  /// 音量按钮，在按钮**正上方**弹出一条竖向滑杆——浮层实现，不占播放
-  /// 条的位置；拖动即时生效，点别处关闭。
-  void _toggleVolume() {
-    if (_volumeEntry != null) {
-      _closeVolume();
-      return;
-    }
-    final overlay = Overlay.of(context);
-    final overlayBox = overlay.context.findRenderObject() as RenderBox;
-    final button = _volumeKey.currentContext!.findRenderObject() as RenderBox;
-    final origin = button.localToGlobal(Offset.zero, ancestor: overlayBox);
-    // 面板底边停在播放条上沿之上（留一点间隙），不压在播放条上。
-    final barTop = (context.findRenderObject() as RenderBox)
-        .localToGlobal(Offset.zero, ancestor: overlayBox)
-        .dy;
-    final p = context.palette;
-    // 按色板本身判断深浅：与配色直接同源。
-    final dark = identical(p, darkPalette);
-    const width = 36.0;
-    const height = 116.0;
-    _volumeEntry = OverlayEntry(
-      builder: (context) => Stack(children: [
-        // 透明的全屏层：点 anywhere 关闭滑杆。
-        Positioned.fill(
-          child: GestureDetector(
-              behavior: HitTestBehavior.opaque, onTap: _closeVolume),
-        ),
-        // 音量面板（2026-12-09 用户："当前音量条我都看不到了"，参照常见
-        // 视频播放器的音量面板重做）：不透明的面板底 + 描边 + 投影，能从
-        // 页面背景里分出来；顶部居中显示当前音量（百分数，不带 % 号），
-        // 下面是竖向滑杆。未填充的轨道必须用与面板反差大的颜色——系统
-        // 滑杆的默认色与面板底色几乎相同，音量低时大半条轨道看不见。
-        Positioned(
-          left: origin.dx + button.size.width / 2 - width / 2,
-          // 窗口很矮、放不下整块面板时，贴着屏幕上沿显示（不跑到屏幕外）。
-          top: barTop < height + 12 ? 6 : barTop - height - 6,
-          width: width,
-          height: height,
-          child: Material(
-            type: MaterialType.transparency,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: p.surface,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: p.controlBorder),
-                boxShadow: [
-                  BoxShadow(
-                      color: Colors.black.withValues(alpha: dark ? 0.5 : 0.18),
-                      blurRadius: 12,
-                      offset: const Offset(0, 4)),
-                ],
-              ),
-              child: Padding(
-                padding: const EdgeInsets.all(8),
-                child: _VolumeSlider(
-                  value: widget.volume ?? 0,
-                  color: p.dataHue,
-                  // 未填充轨道：暗色主题用接近白色的墨色，浅色主题用中灰。
-                  // 未填充轨道：暗色主题用接近白色的墨色，浅色主题用中灰。
-                  // 必须是不透明色——带透明度时叠在面板上会变暗。
-                  trackColor: dark ? p.ink : p.muted,
-                  onChanged: widget.onVolumeChanged ?? (_) {},
-                ),
-              ),
-            ),
-          ),
-        ),
-      ]),
+  void _onIslandDragUpdate(DragUpdateDetails d) {
+    final max = _travel;
+    setState(
+      () => _dx = (_dx + d.delta.dx).clamp(
+        _corner == PlayBarCorner.right ? -max : 0.0,
+        _corner == PlayBarCorner.right ? 0.0 : max,
+      ),
     );
-    overlay.insert(_volumeEntry!);
   }
 
-  /// 速度下拉（2026-11-10 用户需求：**播放中实时变速**——0.25-2.0 八档
-  /// 精调；KS 降级路径在 detail page 里重渲染接续）。
+  /// 松手：拖过 22% 行程或朝另一侧的甩动速度超过 350px/s 就吸到对侧，
+  /// 否则弹回原侧。
+  void _onIslandDragEnd(DragEndDetails d) {
+    final toward = _corner == PlayBarCorner.right ? -1.0 : 1.0;
+    final toOther =
+        _dx * toward > _travel * 0.22 ||
+        (d.primaryVelocity ?? 0) * toward > 350;
+    _settleTo(toOther ? _other(_corner) : _corner);
+  }
+
+  /// 停到 [target] 侧时，相对当前 [_corner] 停靠位要移动到的位移。
+  double _restDx(PlayBarCorner target) => target == _corner
+      ? 0.0
+      : _corner == PlayBarCorner.right
+      ? -_travel
+      : _travel;
+
+  void _settleTo(PlayBarCorner target) {
+    final switchSide = target != _corner;
+    _snapAnim = _snap.drive(Tween(begin: _dx, end: _restDx(target)));
+    _pendingCorner = switchSide ? target : null;
+    setState(() => _dragging = false);
+    _snap
+      ..reset()
+      ..forward();
+    if (switchSide) widget.onCornerChanged?.call(target);
+  }
+
+  void _seekPreview(double ratio) =>
+      setState(() => _dragRatio = ratio.clamp(0.0, 1.0));
+
+  /// 按下后、拖动还没开始时指针被取消（如窗口失焦）：丢弃预览，不 seek。
   ///
-  /// 渐进提速开启期间（2026-12-02 用户需求）：速度由渐进接管（逐档自动
-  /// 上升），下拉**置灰、不可选**，直到渐进关闭。此时显示**实际**速度
-  /// ——渐进档位（如 0.85x）不在固定八档里，下拉只能显示 1.0x，会误导。
-  ///
-  /// 当前速度不在固定八档里时（如渐进提速中途关闭后停在 0.8x）：把它
-  /// 作为一项加进下拉，显示**实际**速度——此前回落显示 1.0x，与实际
-  /// 播放速度不符（2026-12-03 用户实测）。选了别的档位后这一项即消失。
-  Widget _speedDropdown(
-      BuildContext context, PlayBar w, GuitarBarPalette p) {
-    const rates = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-    var options = rates;
-    if (!rates.contains(w.rate)) {
-      options = [...rates, w.rate]..sort();
-    }
-    final muted = p.muted.withValues(alpha: 0.5);
-    if (w.progressiveOn ?? false) {
-      // 与下拉态同构（同字号文字 + 同尺寸箭头），宽度随速度文字而定。
-      return Row(mainAxisSize: MainAxisSize.min, children: [
-        Text('${w.rate.toStringAsFixed(2)}x',
-            style: TextStyle(fontSize: 12, color: muted)),
-        Icon(Icons.arrow_drop_down, color: muted),
-      ]);
-    }
-    return DropdownButton<double>(
-      value: w.rate,
-      underline: const SizedBox.shrink(),
-      isDense: true,
-      dropdownColor: p.panel,
-      borderRadius: BorderRadius.circular(10),
-      items: [
-        for (final r in options)
-          DropdownMenuItem(
-              value: r,
-              child: Text(rates.contains(r) ? '${r}x' : '${r.toStringAsFixed(2)}x',
-                  style: TextStyle(
-                      fontSize: 12,
-                      color: r == w.rate ? p.dataHue : p.muted))),
-      ],
-      // 播放中可选（实时变速——sample_player 在线重锚；不再禁用）。
-      onChanged: (v) => w.onRateChanged(v!),
-    );
+  /// 拖动已经开始后指针被取消，系统会把它当成正常松手报给 onEnd（只有
+  /// 还没接手时才报 onCancel），这种情况按松手定位——实践中拖到一半时
+  /// 窗口失焦极少见，定位到的也是用户正拖向的位置。
+  void _seekCancel() => setState(() {
+    _dragRatio = null;
+    _lineActive = false;
+    _lineDragging = false;
+  });
+
+  void _seekCommit() {
+    // 单击时点击 recognizer 先提交、拖动 recognizer 随后被取消：第二次
+    // 进来已没有预览值，直接返回。
+    if (_dragRatio == null) return;
+    widget.onSeek(_dragRatio! * widget.durationSeconds);
+    setState(() {
+      _dragRatio = null;
+      _lineActive = false;
+      _lineDragging = false;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
     final w = widget;
-    final liveRatio = w.durationSeconds == 0
-        ? 0.0
-        : (w.positionSeconds / w.durationSeconds).clamp(0.0, 1.0);
-    // 固定一行高（2026-10-31 走查修复：bottomSheet 槽的宽松约束下
-    // Container 会被拉满可用高度盖住谱面——Scaffold 实测三形态复现；
-    // IconButton 48 + padding 16 = 64）。
-    return SizedBox(
-      height: 72,
-      child: Container(
-        decoration: BoxDecoration(
-          // 底板（2026-12-02 用户实测调整）：打点灯排加入后播放条元素变
-          // 多，全透明（2026-11-12 定案）让控件与谱面混在一起看不清——
-          // 恢复半透明 panel 底（85%），与曲谱可分辨、又不至于全实。
-          // 历史备案：11-12 去底板是因 bottomSheet 的 Material 包裹画出
-          // 色块（主源在 detail page，已去除）；本卡自身加半透明不复现。
-          color: p.panel.withValues(alpha: 0.85),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: Row(children: [
-          IconButton(
-              onPressed: w.busy ? null : w.onToggle,
-              icon: w.busy
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2))
-                  : Icon(w.playing && !w.paused ? Icons.pause : Icons.play_arrow,
-                      color: p.ink)),
-          // 小停止按钮：未播放无可停，禁点。
-          IconButton(
-              iconSize: 20,
-              onPressed: (!w.playing || w.busy) ? null : w.onStop,
-              icon: Icon(Icons.stop, color: p.ink)),
-          Expanded(
-            child: Slider(
-              value: _dragRatio ?? liveRatio,
-              onChanged: w.busy || w.durationSeconds == 0
-                  ? null
-                  : (v) => setState(() => _dragRatio = v),
-              onChangeEnd: (v) {
-                w.onSeek(v * w.durationSeconds);
-                setState(() => _dragRatio = null);
-              },
-              activeColor: p.dataHue,
+    return LayoutBuilder(
+      builder: (context, box) {
+        _laneW = box.maxWidth;
+        return SafeArea(
+          top: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // 工具翼：收起后透明且不响应点击（占位留在原处，岛身不动）。
+              // 淡出期间仍看得见，所以等动画走完才让点击穿过去。
+              IgnorePointer(
+                ignoring: !w.drawerOpen && !_drawer.isAnimating,
+                child: AnimatedBuilder(
+                  animation: _drawer,
+                  builder: (context, _) {
+                    final t = Curves.easeOutCubic.transform(_drawer.value);
+                    return Align(
+                      // 同侧对齐：岛在左下则翼的左缘对齐岛的左缘，右下同理。
+                      alignment: _corner == PlayBarCorner.left
+                          ? Alignment.bottomLeft
+                          : Alignment.bottomRight,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: Opacity(
+                          opacity: t,
+                          child: Transform.translate(
+                            offset: Offset(0, (1 - t) * 8),
+                            child: Transform.scale(
+                              scale: 0.97 + 0.03 * t,
+                              alignment: _corner == PlayBarCorner.left
+                                  ? Alignment.bottomLeft
+                                  : Alignment.bottomRight,
+                              child: _PracticeDrawer(
+                                bar: w,
+                                width: math.min(_laneW - 32, 420),
+                                presetsOpen:
+                                    _presetsOpen && !(w.progressiveOn ?? false),
+                                onPresetsToggle: () => setState(
+                                  () => _presetsOpen = !_presetsOpen,
+                                ),
+                                onPresetsClose: () =>
+                                    setState(() => _presetsOpen = false),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 8),
+              // 岛身车道 + 贴底进度线（总高 64）：岛底距进度线 10；进度线
+              // 热区高 20（顶部 6px 与岛底重叠，岛在上层优先命中）。拖动
+              // 时的时间胶囊画在最上层，不被岛身盖住。
+              SizedBox(
+                height: 64,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      height: 20,
+                      child: _buildProgressLine(p),
+                    ),
+                    // 车道宽 = 全宽 - 两侧 16。
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      top: 0,
+                      height: 50,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: Stack(
+                          // 不裁剪：岛身占满车道高度，投影要画到车道之外。
+                          clipBehavior: Clip.none,
+                          children: [
+                            Align(
+                              alignment: _corner == PlayBarCorner.left
+                                  ? Alignment.centerLeft
+                                  : Alignment.centerRight,
+                              child: Transform.translate(
+                                offset: Offset(_dx, 0),
+                                child: AnimatedScale(
+                                  scale: _dragging ? 1.03 : 1,
+                                  duration: const Duration(milliseconds: 120),
+                                  // 极窄窗口放不下时整体等比缩小，绝不横向溢出。
+                                  child: ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      maxWidth: math.max(0.0, _laneW - 32),
+                                    ),
+                                    child: FittedBox(
+                                      key: const Key('playbar-island'),
+                                      fit: BoxFit.scaleDown,
+                                      child: _buildIsland(p),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (_dragRatio != null)
+                      Positioned(
+                        left: ((_dragRatio! * _laneW) - 22).clamp(
+                          0.0,
+                          math.max(0.0, _laneW - 44),
+                        ),
+                        // 胶囊底边离加粗后的轨道上沿 12（轨道 10 + 12）。
+                        bottom: 22,
+                        child: _TimeCapsule(
+                          seconds: _dragRatio! * w.durationSeconds,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildIsland(GuitarBarPalette p) {
+    final w = widget;
+    final dark = identical(p, darkPalette);
+    final abFormed = w.loopA != null && w.loopB != null && w.loopB! > w.loopA!;
+    final prog = w.progressiveOn ?? false;
+    return MouseRegion(
+      cursor: _dragging ? SystemMouseCursors.grabbing : MouseCursor.defer,
+      child: RawGestureDetector(
+        behavior: HitTestBehavior.opaque,
+        gestures: {
+          // 6px 死区：位移不足 6px 抬起算点击（按钮照常触发），达到即进入
+          // 拖拽、不再触发按钮。
+          _IslandDragRecognizer:
+              GestureRecognizerFactoryWithHandlers<_IslandDragRecognizer>(
+                // down：越过死区的那一次移动距离也要算进去（默认 start 会
+                // 丢掉它，岛身起步时比手指慢一截）。
+                () => _IslandDragRecognizer(),
+                (g) => g
+                  ..dragStartBehavior = DragStartBehavior.down
+                  ..onStart = _onIslandDragStart
+                  ..onUpdate = _onIslandDragUpdate
+                  ..onEnd = _onIslandDragEnd
+                  ..onCancel = () => _settleTo(_corner),
+              ),
+        },
+        child: DecoratedBox(
+          key: _islandKey,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: dark ? 0.45 : 0.14),
+                blurRadius: 16,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(16),
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: p.overlay,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: p.controlBorder),
+                ),
+                // 固定高 50：内容区上下各留 6，走带键（34）垂直居中。
+                child: SizedBox(
+                  height: 50,
+                  child: Padding(
+                    padding: const EdgeInsets.all(6),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // 拖拽抓手：纯视觉暗示，整块岛身都能拖。
+                        MouseRegion(
+                          cursor: SystemMouseCursors.grab,
+                          child: SizedBox(
+                            width: 14,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Icon(
+                                Icons.drag_indicator,
+                                size: 16,
+                                color: p.muted.withValues(alpha: 0.55),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        _IslandButton(
+                          size: 34,
+                          radius: 10,
+                          background: p.dataHue,
+                          onPressed: w.busy ? null : w.onToggle,
+                          child: w.busy
+                              ? SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: dark ? p.ground : p.surface,
+                                  ),
+                                )
+                              : Icon(
+                                  w.playing && !w.paused
+                                      ? Icons.pause
+                                      : Icons.play_arrow,
+                                  size: 20,
+                                  color: dark ? p.ground : p.surface,
+                                ),
+                        ),
+                        const SizedBox(width: 6),
+                        _IslandButton(
+                          size: 28,
+                          radius: 8,
+                          background: p.surface,
+                          border: p.border,
+                          tooltip: '停止',
+                          onPressed: (w.playing && !w.busy) ? w.onStop : null,
+                          child: Icon(Icons.stop, size: 17, color: p.ink),
+                        ),
+                        const SizedBox(width: 6),
+                        _IslandButton(
+                          size: 28,
+                          radius: 8,
+                          background: p.surface,
+                          border: p.border,
+                          // 没设 AB 段时这个钮是"整曲从头重播"，所以常亮。
+                          tooltip: abFormed ? '回到 A 点' : '从头重播',
+                          onPressed: !w.busy ? w.onReplay : null,
+                          child: Icon(Icons.replay, size: 16, color: p.ink),
+                        ),
+                        const SizedBox(width: 8),
+                        // 节拍灯排：打点关闭时槽位保留，全部为空心描边圈。
+                        GestureDetector(
+                          key: const Key('playbar-lights'),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: w.onToggleTickMode,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                              minWidth: 48,
+                              minHeight: 34,
+                            ),
+                            child: Center(
+                              child: _BeatLights(
+                                tickBeat: w.tickBeat,
+                                tickPerBar: w.tickPerBar,
+                                dim: w.tickMode == TickMode.off,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 42,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              _clock(w.positionSeconds),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: p.muted,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        _Chip(
+                          key: const Key('playbar-drawer-toggle'),
+                          height: 30,
+                          tooltip: '练琴工具',
+                          radius: 10,
+                          active: w.drawerOpen,
+                          onTap: w.onDrawerOpenChanged == null
+                              ? null
+                              : () =>
+                                    w.onDrawerOpenChanged?.call(!w.drawerOpen),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              // 速度、闪电两位的宽度固定：开关节进提速时
+                              // 入口宽度不变，左边的走带键不会跟着挪。
+                              SizedBox(
+                                width: 34,
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerLeft,
+                                  child: Text(
+                                    _rateLabel(w.rate),
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: prog ? p.dataHue : p.ink,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 2),
+                              SizedBox(
+                                width: 14,
+                                child: prog
+                                    ? Center(
+                                        child: Icon(
+                                          Icons.bolt,
+                                          size: 14,
+                                          color: p.dataHue,
+                                        ),
+                                      )
+                                    : null,
+                              ),
+                              const SizedBox(width: 2),
+                              Icon(
+                                w.drawerOpen
+                                    ? Icons.keyboard_arrow_down
+                                    : Icons.more_horiz,
+                                size: 16,
+                                color: p.muted,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             ),
           ),
-          // 速度（2026-11-01 跟练三件套）：变速播放，慢练主用。
-          _speedDropdown(context, w, p),
-          // AB 循环：A 打起点、B 打终点，两钮同亮 = 循环中；点亮的再点清除。
-          IconButton(
-              tooltip: 'A 点（循环起点）',
-              visualDensity: VisualDensity.compact,
-              onPressed: w.onLoopA,
-              icon: Text('A',
-                  style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                      color: w.loopA != null ? p.dataHue : p.muted))),
-          IconButton(
-              tooltip: 'B 点（循环终点）',
-              visualDensity: VisualDensity.compact,
-              onPressed: w.onLoopB,
-              icon: Text('B',
-                  style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                      color: w.loopB != null ? p.dataHue : p.muted))),
-          // 渐进提速（2026-11-23 跟练）：AB 已设才可开启——开启时自动降
-          // 0.75 起步、每 3 遍 +5% 到原速自动停；**开启中图标位显示当
-          // 前速度数字**（实时变化可见——用户实测"没感觉"的修正）。
-          // 渐进开着时按钮必须保持可点：AB 被清除后若按钮变灰，渐进关
-          // 不掉、倍速下拉又被它锁住（12-03 用户实测）。
-          if (w.progressiveOn != null)
-            IconButton(
-                tooltip: '渐进提速：AB 循环每 3 遍 +5%，到原速自动停'
-                    '（开启时自动降 0.75 起步）',
-                visualDensity: VisualDensity.compact,
-                onPressed:
-                    ((w.loopA != null && w.loopB != null) || (w.progressiveOn ?? false))
-                        ? w.onToggleProgressive
-                        : null,
-                icon: (w.progressiveOn ?? false)
-                    ? Text(w.rate.toStringAsFixed(2),
-                        style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            color: p.dataHue,
-                            fontFeatures: const [FontFeature.tabularFigures()]))
-                    : Icon(Icons.speed,
-                        size: 20,
-                        color: (w.loopA != null && w.loopB != null)
-                            ? p.muted
-                            : p.muted.withValues(alpha: 0.4))),
-          // 曲谱播放音量（2026-12-08 用户需求：在曲谱页里随时可调）：点
-          // 按钮在它正上方弹出竖向滑杆，拖动即时生效，点别处关闭。
-          if (w.volume != null)
-            IconButton(
-                key: _volumeKey,
-                tooltip: '曲谱播放音量 ${(w.volume! * 100).round()}%（点击调整）',
-                visualDensity: VisualDensity.compact,
-                onPressed: w.onVolumeChanged == null ? null : _toggleVolume,
-                icon: Icon(
-                    w.volume! <= 0
-                        ? Icons.volume_off
-                        : w.volume! < 0.5
-                            ? Icons.volume_down
-                            : Icons.volume_up,
-                    size: 20,
-                    color: p.muted)),
-          // 播放打点三选（2026-12-07 用户需求：原开/关改三态，同一个
-          // 按钮循环切换，不新增控件）：关 → 仅视觉 → 声音+视觉。
-          // 图标：关 = 空心节拍器（灰）；仅视觉 = 眼睛（亮）；声音+视觉
-          // = 实心节拍器（亮）。恒显示（未播放也可先选好）。
-          if (w.onToggleTickMode != null)
-            IconButton(
-                tooltip: switch (w.tickMode) {
-                  TickMode.off => '播放打点：关（点击切换为仅视觉）',
-                  TickMode.visual => '播放打点：仅视觉（点击切换为声音+视觉）',
-                  TickMode.full => '播放打点：声音+视觉（点击关闭）',
-                },
-                visualDensity: VisualDensity.compact,
-                onPressed: w.onToggleTickMode,
-                icon: Icon(
-                    switch (w.tickMode) {
-                      TickMode.off => Icons.av_timer_outlined,
-                      TickMode.visual => Icons.visibility_outlined,
-                      TickMode.full => Icons.av_timer,
-                    },
-                    size: 20,
-                    color: w.tickMode == TickMode.off
-                        ? p.muted
-                        : p.dataHue)),
-          // 视觉打点灯排（形态 A，用户定稿）：每拍亮一灯——小节首拍红
-          //（重音）其余黄（强拍）；count-in 预备中全闪。
-          if (w.tickBeat != null && w.tickPerBar != null)
-            _BeatLights(
-                tickBeat: w.tickBeat!, tickPerBar: w.tickPerBar!),
-          Text(
-            '${w.positionSeconds.toStringAsFixed(1)}/${w.durationSeconds.toStringAsFixed(1)}s',
-            style: TextStyle(
-                fontSize: 12,
-                color: p.muted,
-                fontFeatures: const [FontFeature.tabularFigures()]),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildProgressLine(GuitarBarPalette p) {
+    final w = widget;
+    final live = w.durationSeconds == 0
+        ? 0.0
+        : (w.positionSeconds / w.durationSeconds).clamp(0.0, 1.0);
+    final canSeek = !w.busy && w.durationSeconds > 0;
+    final width = _laneW;
+    return MouseRegion(
+      onEnter: (_) => setState(() => _lineHover = true),
+      onExit: (_) => setState(() => _lineHover = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        dragStartBehavior: DragStartBehavior.down,
+        // 热区高 20、底对齐：按下即预览，松手才 seek。拖动从按下点起算
+        //（与系统滑杆一致：按到哪里，进度就跟到哪里）。
+        onTapDown: canSeek
+            ? (d) => setState(() {
+                _lineActive = true;
+                _dragRatio = (d.localPosition.dx / width).clamp(0.0, 1.0);
+              })
+            : null,
+        onTapUp: canSeek ? (_) => _seekCommit() : null,
+        // 按住后拖成拖动时也会收到取消：此时预览由拖动接管，不清。
+        onTapCancel: canSeek
+            ? () {
+                if (_lineDragging) return;
+                setState(() {
+                  _dragRatio = null;
+                  _lineActive = false;
+                });
+              }
+            : null,
+        onHorizontalDragStart: canSeek
+            ? (d) => setState(() {
+                _lineDragging = true;
+                _lineActive = true;
+                _dragRatio = (d.globalPosition.dx / width).clamp(0.0, 1.0);
+              })
+            : null,
+        onHorizontalDragUpdate: canSeek
+            ? (d) => _seekPreview(_dragRatio! + d.delta.dx / width)
+            : null,
+        onHorizontalDragEnd: canSeek ? (_) => _seekCommit() : null,
+        onHorizontalDragCancel: canSeek ? _seekCancel : null,
+        child: Align(
+          alignment: Alignment.bottomCenter,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            height: _lineActive || _lineHover ? 10 : 4,
+            // 没有子节点的 CustomPaint 在宽松约束下宽度是 0（渲染图核对
+            // 发现整条进度线没画出来）：用 SizedBox.expand 撑满宽度。
+            child: SizedBox.expand(
+              child: CustomPaint(
+                painter: _TrackPainter(
+                  ratio: _dragRatio ?? live,
+                  loopA: w.loopA,
+                  loopB: w.loopB,
+                  duration: w.durationSeconds,
+                  // 还没法定位时（时长未知 / 加载中）底轨画淡一些，表示
+                  // 现在点不动。
+                  track: canSeek
+                      ? playBarTrackColor(p)
+                      : playBarTrackColor(p).withValues(alpha: 0.45),
+                  fill: p.dataHue,
+                  ink: p.ink,
+                ),
+              ),
+            ),
           ),
-        ]),
+        ),
       ),
     );
   }
 }
 
-/// 竖向音量滑杆（浮层里用）：顶部是当前音量的数字，下面把一条系统滑杆
-/// 旋转 90°，下端是小音量。拖动中用本地值即时显示（浮层不会随播放条的
-/// 重建而刷新），每次变化都通知 [onChanged]。
-///
-/// 尺寸与配色（用户 2026-12-09 实测定）：圆钮默认半径 10，缩到 6（小
-/// 40%）；不再整体缩放滑杆（整体缩到 80% 时圆钮比轨道还细、轨道更短）。
-/// [trackColor] 是未填充轨道的颜色，由面板按主题给出，保证与面板底色
-/// 反差明显。
-class _VolumeSlider extends StatefulWidget {
-  const _VolumeSlider(
-      {required this.value,
-      required this.color,
-      required this.trackColor,
-      required this.onChanged});
-  final double value;
+/// 岛身拖拽的死区（像素）：位移不足它抬起算点击，达到才算拖拽。
+const double kIslandDragSlop = 6;
 
-  /// 数据色：已填充的轨道和圆钮。
-  final Color color;
-
-  /// 未填充轨道的颜色。
-  final Color trackColor;
-  final ValueChanged<double> onChanged;
-
+/// 岛身拖拽识别器：任何指针（含鼠标）都要移动超过 [kIslandDragSlop] 才
+/// 算拖拽。系统的水平拖拽识别器对鼠标固定用 1px 阈值、不看手势设置——
+/// 鼠标点岛上按钮时手抖 2–5px 就会被判成拖拽，按钮反而不触发。
+class _IslandDragRecognizer extends HorizontalDragGestureRecognizer {
   @override
-  State<_VolumeSlider> createState() => _VolumeSliderState();
+  bool hasSufficientGlobalDistanceToAccept(
+    PointerDeviceKind pointerDeviceKind,
+    double? deviceTouchSlop,
+  ) => globalDistanceMoved.abs() > kIslandDragSlop;
 }
 
-class _VolumeSliderState extends State<_VolumeSlider> {
-  late double _value = widget.value;
+/// 岛上的方形按键（主播放键 / 停止 / 回 A 点）。[onPressed] 为空 = 禁用
+/// （整体 38% 不透明度，不响应点击）。
+class _IslandButton extends StatelessWidget {
+  const _IslandButton({
+    super.key,
+    required this.size,
+    required this.radius,
+    required this.background,
+    required this.child,
+    this.border,
+    this.tooltip,
+    this.onPressed,
+  });
+
+  final double size;
+  final double radius;
+  final Color background;
+  final Color? border;
+  final Widget child;
+  final String? tooltip;
+  final VoidCallback? onPressed;
 
   @override
   Widget build(BuildContext context) {
-    return Column(children: [
-      // 占满面板宽度并居中：数字较宽（如 100）时也不偏到一边。
-      SizedBox(
-        width: double.infinity,
-        child: Text('${(_value * 100).round()}',
-            textAlign: TextAlign.center,
-            style: Theme.of(context).textTheme.labelMedium!.copyWith(
-                color: context.palette.ink, fontWeight: FontWeight.w600)),
+    Widget button = DecoratedBox(
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(radius),
+        border: border == null ? null : Border.all(color: border!),
       ),
-      const SizedBox(height: 4),
-      Expanded(
-        child: RotatedBox(
-          quarterTurns: 3, // 左端（小音量）转到下方
-          child: SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              trackHeight: 4,
-              activeTrackColor: widget.color,
-              inactiveTrackColor: widget.trackColor,
-              thumbColor: widget.color,
-              // 圆钮不带投影描边（参考样式是纯色圆点，与下方已填充的轨道
-              // 连成一体）。
-              thumbShape: const RoundSliderThumbShape(
-                  enabledThumbRadius: 6,
-                  disabledThumbRadius: 6,
-                  elevation: 0,
-                  pressedElevation: 0),
-              overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
-              overlayColor: widget.color.withValues(alpha: 0.12),
-              // 音量数字已显示在上方，拖动时不再弹出系统气泡。
-              showValueIndicator: ShowValueIndicator.never,
-            ),
-            child: Slider(
-              // 不额外留空：轨道尽量占满面板（两端按圆钮半径留出即可）。
-              padding: EdgeInsets.zero,
-              value: _value,
-              onChanged: (v) {
-                setState(() => _value = v);
-                widget.onChanged(v);
-              },
-            ),
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(radius),
+          onTap: onPressed,
+          child: SizedBox(
+            width: size,
+            height: size,
+            child: Center(child: child),
           ),
         ),
       ),
-    ]);
+    );
+    if (onPressed == null) button = Opacity(opacity: 0.38, child: button);
+    if (tooltip != null) button = Tooltip(message: tooltip, child: button);
+    return button;
   }
 }
 
-/// 视觉打点灯排（形态 A，用户定稿）：每拍一灯——小节首拍红（重音）、
-/// 其余黄（强拍）；count-in 预备中全闪（呼吸感由闪烁节奏天然给出）。
-/// 数据源 = 播放器的 tickBeat/tickPerBar（按播放位置每帧反查，与声音
-/// 同步）。
-class _BeatLights extends StatelessWidget {
-  const _BeatLights({required this.tickBeat, required this.tickPerBar});
-  final ValueNotifier<int> tickBeat;
-  final ValueNotifier<int> tickPerBar;
+/// 胶囊 / 药丸按钮：工具翼里的各切换钮与岛上的工具翼入口共用。
+/// [active] = 数据色高亮；[onTap] 为空 = 置灰不可点。
+class _Chip extends StatelessWidget {
+  const _Chip({
+    super.key,
+    required this.child,
+    required this.onTap,
+    this.height = 34,
+    this.radius = 8,
+    this.active = false,
+    this.tooltip,
+  });
+
+  final Widget child;
+  final VoidCallback? onTap;
+  final double height;
+  final double radius;
+  final bool active;
+  final String? tooltip;
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
-    return ValueListenableBuilder<int>(
-        valueListenable: tickPerBar,
-        builder: (context, perBar, _) => ValueListenableBuilder<int>(
-            valueListenable: tickBeat,
-            builder: (context, beat, _) {
-              final lights = perBar.clamp(1, 8);
-              return Row(mainAxisSize: MainAxisSize.min, children: [
-                for (var i = 0; i < lights; i++)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 2),
-                    child: _Dot(
-                        color: beat == -2
-                            ? p.dataHue // 预备中：全闪
-                            : beat == i
-                                ? (i == 0 ? const Color(0xFFE05B4B) : p.dataHue)
-                                : null,
-                        down: beat == -2 || (beat == i && i == 0)),
-                  ),
-              ]);
-            }));
+    Widget chip = Material(
+      type: MaterialType.transparency,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(radius),
+        onTap: onTap,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: active ? p.dataHue.withValues(alpha: 0.16) : p.panel,
+            borderRadius: BorderRadius.circular(radius),
+            border: Border.all(
+              color: active ? p.dataHue.withValues(alpha: 0.4) : p.border,
+            ),
+          ),
+          child: SizedBox(
+            height: height,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Center(child: child),
+            ),
+          ),
+        ),
+      ),
+    );
+    if (onTap == null) chip = Opacity(opacity: 0.45, child: chip);
+    if (tooltip != null) chip = Tooltip(message: tooltip, child: chip);
+    return chip;
   }
 }
 
-class _Dot extends StatelessWidget {
-  const _Dot({required this.color, required this.down});
-  final Color? color; // null = 熄灭
-  final bool down;
+/// 拖动进度时浮在进度点上方的时间胶囊。
+class _TimeCapsule extends StatelessWidget {
+  const _TimeCapsule({required this.seconds});
+  final double seconds;
 
   @override
   Widget build(BuildContext context) {
-    final lit = color != null;
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 60),
-      width: down ? 12 : 10,
-      height: down ? 12 : 10,
+    final p = context.palette;
+    return DecoratedBox(
       decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        color: lit ? color : Colors.transparent,
-        border: Border.all(color: lit ? color! : Colors.transparent, width: 1),
-        boxShadow: lit
-            ? [BoxShadow(color: color!.withValues(alpha: 0.55), blurRadius: 6)]
-            : const [],
+        color: p.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: p.controlBorder),
       ),
+      child: SizedBox(
+        width: 44,
+        height: 22,
+        child: Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              _clock(seconds),
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: p.ink,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 贴底进度线：底轨 + 已播放 + AB 区间带（两端刻线）。
+class _TrackPainter extends CustomPainter {
+  const _TrackPainter({
+    required this.ratio,
+    required this.loopA,
+    required this.loopB,
+    required this.duration,
+    required this.track,
+    required this.fill,
+    required this.ink,
+  });
+
+  final double ratio;
+  final double? loopA;
+  final double? loopB;
+  final double duration;
+  final Color track;
+  final Color fill;
+  final Color ink;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final r = Radius.circular(size.height / 2);
+    canvas.drawRRect(
+      RRect.fromRectAndCorners(Offset.zero & size, topLeft: r, bottomLeft: r),
+      Paint()..color = track,
+    );
+    if (ratio > 0) {
+      canvas.drawRRect(
+        RRect.fromRectAndCorners(
+          Rect.fromLTWH(0, 0, size.width * ratio, size.height),
+          topLeft: r,
+          bottomLeft: r,
+        ),
+        Paint()..color = fill,
+      );
+    }
+    final a = loopA, b = loopB;
+    if (a != null && b != null && b > a && duration > 0) {
+      final left = (a / duration).clamp(0.0, 1.0) * size.width;
+      final right = (b / duration).clamp(0.0, 1.0) * size.width;
+      canvas.drawRect(
+        Rect.fromLTRB(left, 0, right, size.height),
+        Paint()..color = fill.withValues(alpha: 0.35),
+      );
+      final tick = Paint()..color = ink;
+      canvas.drawRect(Rect.fromLTRB(left, 0, left + 2, size.height), tick);
+      canvas.drawRect(Rect.fromLTRB(right - 2, 0, right, size.height), tick);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_TrackPainter old) =>
+      ratio != old.ratio ||
+      loopA != old.loopA ||
+      loopB != old.loopB ||
+      duration != old.duration ||
+      track != old.track ||
+      fill != old.fill ||
+      ink != old.ink;
+}
+
+/// 工具翼：速度（步进 + 预设）、AB 循环、跟练辅助、曲谱音量。宽 ≥ 380
+/// 两列，更窄单列堆叠。
+class _PracticeDrawer extends StatelessWidget {
+  const _PracticeDrawer({
+    required this.bar,
+    required this.width,
+    required this.presetsOpen,
+    required this.onPresetsToggle,
+    required this.onPresetsClose,
+  });
+
+  final PlayBar bar;
+  final double width;
+  final bool presetsOpen;
+  final VoidCallback onPresetsToggle;
+
+  /// 选了预设后收起预设网格。
+  final VoidCallback onPresetsClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final modules = [_speed(p), _loop(p), _assist(p), _volume(context, p)];
+    const rowGap = SizedBox(height: 12);
+    // 预设网格紧贴速度步进器的下方：两列时横跨整行（挤在半宽里时四个
+    // 档位放不下一行文字），单列时留在速度模块下面。
+    final presets = presetsOpen
+        ? Padding(padding: const EdgeInsets.only(top: 8), child: _presets(p))
+        : null;
+    Widget row(Widget a, Widget b) => Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(child: a),
+        const SizedBox(width: 14),
+        Expanded(child: b),
+      ],
+    );
+    final content = width >= 348
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              row(modules[0], modules[1]),
+              ?presets,
+              rowGap,
+              row(modules[2], modules[3]),
+            ],
+          )
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              modules[0],
+              ?presets,
+              rowGap,
+              modules[1],
+              rowGap,
+              modules[2],
+              rowGap,
+              modules[3],
+            ],
+          );
+    return DecoratedBox(
+      key: const Key('playbar-drawer'),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(
+              alpha: identical(p, darkPalette) ? 0.45 : 0.14,
+            ),
+            blurRadius: 16,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(16),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: p.overlay,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: p.controlBorder),
+            ),
+            child: SizedBox(
+              width: width,
+              child: Padding(
+                // 预设网格开合时工具翼高度平滑变化（岛身不动，翼向上长）。
+                padding: const EdgeInsets.all(14),
+                child: AnimatedSize(
+                  duration: const Duration(milliseconds: 180),
+                  alignment: Alignment.bottomCenter,
+                  child: content,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _header(GuitarBarPalette p, String title, {Widget? trailing}) =>
+      SizedBox(
+        height: 16,
+        child: Row(
+          children: [
+            Text(title, style: TextStyle(fontSize: 11, color: p.muted)),
+            if (trailing != null) ...[const SizedBox(width: 6), trailing],
+          ],
+        ),
+      );
+
+  Widget _speed(GuitarBarPalette p) {
+    final w = bar;
+    final locked = w.progressiveOn ?? false;
+    Widget step(IconData icon, double delta) => InkWell(
+      onTap: () => w.onRateChanged(
+        double.parse((w.rate + delta).clamp(0.25, 2.0).toStringAsFixed(2)),
+      ),
+      child: SizedBox(
+        width: 34,
+        height: 34,
+        child: Icon(icon, size: 16, color: p.ink),
+      ),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _header(
+          p,
+          '速度',
+          trailing: locked
+              ? Text('渐进接管中', style: TextStyle(fontSize: 11, color: p.dataHue))
+              : null,
+        ),
+        const SizedBox(height: 6),
+        AbsorbPointer(
+          absorbing: locked,
+          child: Opacity(
+            opacity: locked ? 0.5 : 1,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: p.panel,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: p.border),
+              ),
+              child: SizedBox(
+                height: 34,
+                child: Row(
+                  children: [
+                    step(Icons.remove, -0.05),
+                    Expanded(
+                      child: InkWell(
+                        onTap: onPresetsToggle,
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _rateLabel(w.rate),
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: w.rate == 1.0 ? p.ink : p.dataHue,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                            Icon(
+                              Icons.arrow_drop_down,
+                              size: 16,
+                              color: p.muted,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    step(Icons.add, 0.05),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 速度预设网格：4 列 × 2 行，当前档高亮；选后立即生效并收起。
+  Widget _presets(GuitarBarPalette p) {
+    final w = bar;
+    return DecoratedBox(
+      key: const Key('playbar-rate-presets'),
+      decoration: BoxDecoration(
+        color: p.panel,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: p.border),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(8),
+        child: Column(
+          children: [
+            for (var row = 0; row < 2; row++)
+              Padding(
+                padding: EdgeInsets.only(top: row == 0 ? 0 : 6),
+                child: Row(
+                  children: [
+                    for (var col = 0; col < 4; col++)
+                      Expanded(
+                        child: Padding(
+                          padding: EdgeInsets.only(left: col == 0 ? 0 : 6),
+                          child: _Chip(
+                            height: 26,
+                            radius: 8,
+                            active: playBarRatePresets[row * 4 + col] == w.rate,
+                            onTap: () {
+                              w.onRateChanged(
+                                playBarRatePresets[row * 4 + col],
+                              );
+                              onPresetsClose();
+                            },
+                            child: Text(
+                              _rateLabel(playBarRatePresets[row * 4 + col]),
+                              // 只许一行：放不下时省略，不折行压到别的内容上。
+                              maxLines: 1,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _loop(GuitarBarPalette p) {
+    final w = bar;
+    // A、B 两钮同构：未设显示"设 A / 设 B"，已设显示打点时间并高亮。
+    Widget loopChip(
+      String name,
+      double? mark,
+      String tooltip,
+      VoidCallback onTap,
+    ) => Expanded(
+      child: _Chip(
+        tooltip: tooltip,
+        active: mark != null,
+        onTap: onTap,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            mark == null ? '设 $name' : '$name ${_clock(mark)}',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: mark == null ? p.ink : p.dataHue,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+      ),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _header(p, 'AB 循环'),
+        const SizedBox(height: 6),
+        SizedBox(
+          height: 34,
+          child: Row(
+            children: [
+              loopChip('A', w.loopA, 'A 点（循环起点）', w.onLoopA),
+              const SizedBox(width: 6),
+              loopChip('B', w.loopB, 'B 点（循环终点）', w.onLoopB),
+              if ((w.loopA != null || w.loopB != null) &&
+                  w.onClearLoop != null) ...[
+                const SizedBox(width: 6),
+                _IslandButton(
+                  key: const Key('playbar-clear-loop'),
+                  size: 28,
+                  radius: 8,
+                  background: p.surface,
+                  border: p.border,
+                  tooltip: '清除 A、B',
+                  onPressed: w.onClearLoop,
+                  child: Icon(Icons.close, size: 16, color: p.muted),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _assist(GuitarBarPalette p) {
+    final w = bar;
+    final prog = w.progressiveOn ?? false;
+    final abFormed = w.loopA != null && w.loopB != null && w.loopB! > w.loopA!;
+    final tickOn = w.tickMode != TickMode.off;
+    TextStyle label(Color color) =>
+        TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: color);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _header(p, '跟练辅助'),
+        const SizedBox(height: 6),
+        SizedBox(
+          height: 34,
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (w.onToggleProgressive != null) ...[
+                    _Chip(
+                      key: const Key('playbar-progressive'),
+                      tooltip:
+                          '渐进提速：AB 循环每 3 遍 +5%，到原速自动停'
+                          '（开启时自动降 0.75 起步）',
+                      active: prog,
+                      onTap: (abFormed || prog) ? w.onToggleProgressive : null,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.bolt,
+                            size: 14,
+                            color: prog ? p.dataHue : p.ink,
+                          ),
+                          const SizedBox(width: 4),
+                          Text('渐进', style: label(prog ? p.dataHue : p.ink)),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  if (w.onToggleTickMode != null)
+                    _Chip(
+                      key: const Key('playbar-tick'),
+                      tooltip: switch (w.tickMode) {
+                        TickMode.off => '播放打点：关（点击切换为仅视觉）',
+                        TickMode.visual => '播放打点：仅视觉（点击切换为声音+视觉）',
+                        TickMode.full => '播放打点：声音+视觉（点击关闭）',
+                      },
+                      active: tickOn,
+                      onTap: w.onToggleTickMode,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            switch (w.tickMode) {
+                              TickMode.off => Icons.av_timer_outlined,
+                              TickMode.visual => Icons.visibility_outlined,
+                              TickMode.full => Icons.av_timer,
+                            },
+                            size: 14,
+                            color: tickOn ? p.dataHue : p.ink,
+                          ),
+                          const SizedBox(width: 4),
+                          // 标签带上"打点"二字（2026-12-10 用户在渲染图里找不到
+                          // 这个设置）：只写"关"看不出它管的是什么。
+                          Text(switch (w.tickMode) {
+                            TickMode.off => '打点 关',
+                            TickMode.visual => '打点 仅视觉',
+                            TickMode.full => '打点 声+视',
+                          }, style: label(tickOn ? p.dataHue : p.ink)),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _volume(BuildContext context, GuitarBarPalette p) {
+    final v = bar.volume;
+    final percent = TextStyle(
+      fontSize: 11,
+      color: p.muted,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          height: 16,
+          child: Row(
+            children: [
+              Text('曲谱音量', style: TextStyle(fontSize: 11, color: p.muted)),
+              const Spacer(),
+              if (v != null) Text('${(v * 100).round()}%', style: percent),
+            ],
+          ),
+        ),
+        const SizedBox(height: 6),
+        SizedBox(
+          height: 34,
+          child: v == null
+              ? null
+              : SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    trackHeight: 4,
+                    activeTrackColor: p.dataHue,
+                    inactiveTrackColor: playBarVolumeTrackColor(p),
+                    thumbColor: p.dataHue,
+                    thumbShape: const RoundSliderThumbShape(
+                      enabledThumbRadius: 6,
+                      disabledThumbRadius: 6,
+                      elevation: 0,
+                      pressedElevation: 0,
+                    ),
+                    overlayShape: const RoundSliderOverlayShape(
+                      overlayRadius: 12,
+                    ),
+                    overlayColor: p.dataHue.withValues(alpha: 0.12),
+                    showValueIndicator: ShowValueIndicator.never,
+                  ),
+                  child: Slider(
+                    key: const Key('playbar-volume'),
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    value: v,
+                    onChanged: bar.onVolumeChanged,
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+}
+
+/// 视觉打点灯排（形态 A，用户定稿）：每拍一灯——小节首拍红（重音）、
+/// 其余琥珀；count-in 预备中全闪。[dim] = 打点关闭：槽位保留，全部是
+/// 极低对比的空心描边圈。
+class _BeatLights extends StatelessWidget {
+  const _BeatLights({this.tickBeat, this.tickPerBar, required this.dim});
+  final ValueNotifier<int>? tickBeat;
+  final ValueNotifier<int>? tickPerBar;
+  final bool dim;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final beat = tickBeat, perBar = tickPerBar;
+    if (beat == null || perBar == null) return const SizedBox(width: 48);
+    return ValueListenableBuilder<int>(
+      valueListenable: perBar,
+      builder: (context, count, _) => ValueListenableBuilder<int>(
+        valueListenable: beat,
+        builder: (context, current, _) => _row(p, count, current),
+      ),
+    );
+  }
+
+  Widget _row(GuitarBarPalette p, int count, int beat) {
+    final lights = count.clamp(1, 8);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < lights; i++)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 60),
+              width: i == 0 ? 10 : 8,
+              height: i == 0 ? 10 : 8,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                // 点亮：首拍红（重音），其余琥珀；预备中（-2）全琥珀。
+                color: !dim && (beat == -2 || beat == i)
+                    ? (beat == -2 || i != 0 ? p.dataHue : p.negative)
+                    : Colors.transparent,
+                // 未点亮画空心圈：打点关闭时降到极低对比。
+                border: Border.all(
+                  color: dim ? p.border.withValues(alpha: 0.4) : p.border,
+                  width: 1,
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

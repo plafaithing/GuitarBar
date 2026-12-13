@@ -158,6 +158,9 @@ class SoundEngine {
   /// [OutputDeviceStartFailure]——调用方据此提示用户，而不是停在"看起来
   /// 在播放、实际无声"的状态。
   Future<void> startDevice() async {
+    // 本进程里第一个用到引擎的功能（例如一打开应用就进节拍器）：引擎还
+    // 没初始化时直接启动设备会失败，先初始化（已初始化则立即返回）。
+    await init();
     try {
       await SoLoud.instance.startAudioDevice();
     } catch (_) {

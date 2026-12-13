@@ -14,6 +14,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/core/score/score_files.dart';
 import 'package:guitarbar/core/score/score_repository.dart';
 import 'package:guitarbar/data/database.dart';
+import 'package:guitarbar/state/tuning_state.dart';
 import 'package:guitarbar/ui/scores/scores_page.dart';
 import 'package:guitarbar/ui/theme.dart';
 import 'package:image/image.dart' as imgpkg;
@@ -54,7 +55,11 @@ void main() {
         FakeSelector([a.path, b.path, c.path]);
 
     await tester.pumpWidget(MultiProvider(
-      providers: [Provider<AppDatabase>.value(value: db)],
+      providers: [
+        Provider<AppDatabase>.value(value: db),
+        // 曲谱库页按当前调弦预设匹配曲谱的调弦（副标题、筛选项）。
+        ChangeNotifierProvider<TuningState>.value(value: TuningState(db)),
+      ],
       child: MaterialApp(
           theme: GuitarBarTheme.light(),
           home: ScoresPage(

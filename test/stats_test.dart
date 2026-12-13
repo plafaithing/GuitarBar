@@ -49,4 +49,18 @@ void main() {
     ]);
     expect(m[DateTime(2026, 10, 25)], 30);
   });
+
+  test('分钟按天聚合：同一天两条不足一分钟的记录，合计后再折成分钟', () {
+    // 2026-12-12 用户实测：32 秒 + 49 秒两次练习，逐条截断会都算成 0。
+    final m = minutesPerDay([
+      row(DateTime(2026, 10, 25, 9), 32),
+      row(DateTime(2026, 10, 25, 10), 49),
+    ]);
+    expect(m[DateTime(2026, 10, 25)], 1);
+  });
+
+  test('分钟按天聚合：当天有记录但合计不足一分钟的按 1 分钟计', () {
+    final m = minutesPerDay([row(DateTime(2026, 10, 25, 9), 45)]);
+    expect(m[DateTime(2026, 10, 25)], 1);
+  });
 }

@@ -191,7 +191,7 @@ class _PresetSheetState extends State<PresetSheet> {
         Expanded(
           child: InkWell(
             onTap: onToggle,
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(10),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
               child: Row(children: [

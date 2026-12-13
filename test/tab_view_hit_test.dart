@@ -152,4 +152,41 @@ void main() {
     expect(failedHit, m);
     expect(noteHit, isNull);
   });
+
+  testWidgets('点谱面空白触发 onBlankTap；点音符 / 失败小节不触发', (tester) async {
+    // 2026-12-10 播放条重设计：宿主靠它收起工具翼——点音符只插针，不收起。
+    var blanks = 0;
+    (int, int, NoteIr)? hit;
+    int? failedHit;
+    await tester.pumpWidget(MaterialApp(
+      theme: GuitarBarTheme.light(),
+      home: Scaffold(
+        body: TabView(
+          ir: makeIr(2, failed: {1}),
+          onNoteTap: (m, i, n) => hit = (m, i, n),
+          onFailedTap: (m) => failedHit = m,
+          onBlankTap: () => blanks++,
+        ),
+      ),
+    ));
+    await tester.pump();
+
+    // 小节 0 首音（beat 0 / 1 弦）：内容 (16, 28)，未滚动即视口坐标。
+    await tester.tapAt(Offset(_noteX(0), _rowTop(0)));
+    expect(hit?.$1, 0);
+    expect(blanks, 0, reason: '点音符不算空白');
+
+    // 小节 1（failed）中心。
+    final layout = TabLayout(makeIr(2, failed: {1}));
+    await tester.tapAt(Offset(
+        layout.measureX(1, 800) + layout.measureWidthAt(1, 800) / 2,
+        TabLayout.topPad + (5 * TabLayout.stringGap) / 2));
+    expect(failedHit, 1);
+    expect(blanks, 0, reason: '点失败小节不算空白');
+
+    // 行尾右侧的页边距空白。
+    await tester.tapAt(const Offset(797, 60));
+    expect(blanks, 1);
+    expect(hit?.$1, 0, reason: '点空白不触发音符点击');
+  });
 }

@@ -11,11 +11,13 @@ import 'package:provider/provider.dart';
 import '../../core/score/score_ir.dart';
 import '../../core/score/score_repository.dart';
 import '../../data/database.dart';
+import '../../state/tuning_state.dart';
 import '../gbar_background.dart';
 import '../theme.dart';
 import '../tip_bar.dart';
 import 'recycle_bin_page.dart';
 import 'score_detail_page.dart';
+import 'score_filter.dart';
 import 'score_sorting.dart';
 import 'tab_view.dart';
 
@@ -40,9 +42,21 @@ class _ScoresPageState extends State<ScoresPage> {
   String? _batchProgress;
   // 曲谱库打开失败信息（null = 正常）——转圈态不再静默吞异常。
   String? _initError;
-  // 搜索与类型筛选（2026-11-03 走查三件套）。
+  // 搜索与筛选（2026-11-03 走查三件套；2026-12-11 规格书 2.2 重做）。
   final _searchCtrl = TextEditingController();
+  final _searchFocus = FocusNode();
   String? _typeFilter;
+  // 调弦筛选：null = 全部；其余取值见 score_filter.dart（未设置 / 预设 /
+  // 原始音名 / 其他特殊调弦）。
+  String? _tuningFilter;
+  // 调弦下拉：冷门调弦默认折叠，点过"展开全部"后全部列出。
+  bool _expandSpecial = false;
+  // 调弦下拉里的过滤词（条目多时才显示过滤框）。
+  final _tuningSearchCtrl = TextEditingController();
+  final _tuningMenuCtl = MenuController();
+  final _typeMenuCtl = MenuController();
+  // 曲名的拼音检索文本缓存（按曲名）。
+  final _pinyin = <String, List<String>>{};
   // 多选模式（2026-11-05 用户定案：双端统一 iOS 信息 app 交互）。
   bool _selecting = false;
   final Set<int> _selected = {};
@@ -73,6 +87,8 @@ class _ScoresPageState extends State<ScoresPage> {
   @override
   void dispose() {
     _searchCtrl.dispose();
+    _searchFocus.dispose();
+    _tuningSearchCtrl.dispose();
     _scrollCtrl.dispose();
     super.dispose();
   }
@@ -94,7 +110,7 @@ class _ScoresPageState extends State<ScoresPage> {
         if (!mounted) return;
         final db = context.read<AppDatabase>();
         repo = await ScoreRepository.createDefault(db);
-        // 回收站超期清理（30 天）：后台执行不阻塞首屏。
+        // 回收站超期清理（7 天）：后台执行不阻塞首屏。
         unawaited(repo.purgeExpired());
       }
       if (!mounted) return;
@@ -321,30 +337,127 @@ class _ScoresPageState extends State<ScoresPage> {
         },
       );
 
+  /// 当前搜索词（按空格拆开，大小写不敏感）。
+  List<String> get _tokens => splitTokens(_searchCtrl.text);
+
+  /// 有没有筛选条件（搜索词、类型、调弦任一项）。
+  bool get _filtering =>
+      _searchCtrl.text.trim().isNotEmpty ||
+      _typeFilter != null ||
+      _tuningFilter != null;
+
+  void _scrollTop() {
+    if (_scrollCtrl.hasClients) _scrollCtrl.jumpTo(0);
+  }
+
+  /// 清空搜索词和全部筛选（搜索框尾部的 ×、空结果页的按钮、"重置全部"）。
+  void _resetAllFilters() {
+    _searchCtrl.clear();
+    setState(() {
+      _typeFilter = null;
+      _tuningFilter = null;
+    });
+    _scrollTop();
+  }
+
+  /// 一份曲谱是否通过当前的类型、调弦和搜索词（三者取交集）。
+  bool _matches(
+      Score s, TuningRef ref, List<String> tokens, Set<String> collapsed) {
+    if (_typeFilter != null && s.sourceType != _typeFilter) return false;
+    if (!matchesTuningFilter(ref, _tuningFilter, collapsed)) return false;
+    if (tokens.isEmpty) return true;
+    return matchesTokens(
+        searchHaystack(s, ref, _pinyin[s.title] ??= pinyinKeys(s.title)), tokens);
+  }
+
+  /// 当前筛选结果（类型、调弦、搜索词取交集）。删除时按它再筛一遍：被筛
+  /// 掉的曲谱即使之前勾过，也不进批量删除队列。
+  List<Score> _filteredList(TuningState tuning) {
+    final list = _scores ?? const <Score>[];
+    final refs = {for (final s in list) s.id: resolveTuning(s.tuning, tuning)};
+    final collapsed = collapsedKeys(tuningMenuData(list, refs).raws);
+    final tokens = _tokens;
+    return [
+      for (final s in list)
+        if (_matches(s, refs[s.id]!, tokens, collapsed)) s
+    ];
+  }
+
+  /// 置顶 / 取消置顶（2026-12-11 练琴工作台）。
+  Future<void> _togglePin(Score s) async {
+    final repo = _repo;
+    if (repo == null || !mounted) return;
+    final next = !s.pinned;
+    try {
+      await repo.setPinned(s.id, next);
+      await _reload();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(tipBar(Text(
+            next ? '已置顶「${s.title}」至常练区' : '已取消「${s.title}」置顶')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(tipBar(Text('操作失败：$e')));
+      }
+    }
+  }
+
+  /// 打开曲谱（列表行、工作台卡片、长按卡片共用）。
+  Future<void> _openScore(Score s) async {
+    _swipedId = null;
+    await Navigator.push(
+        context, MaterialPageRoute(builder: (_) => ScoreDetailPage(scoreId: s.id)));
+    if (mounted) _reload();
+  }
+
+  void _setTypeFilter(String? value) {
+    _typeMenuCtl.close();
+    setState(() => _typeFilter = value);
+    _scrollTop();
+  }
+
+  void _setTuningFilter(String? value) {
+    _tuningMenuCtl.close();
+    setState(() => _tuningFilter = value);
+    _scrollTop();
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
     final scores = _scores;
     final repo = _repo;
-    return Scaffold(
-      // v2：透明 Scaffold + 统一光晕背景层（全产品单一背景来源）。
-      backgroundColor: Colors.transparent,
-      // 多选模式垃圾桶（2026-11-05 iOS 交互）：右下角，带已选数量。
-      floatingActionButton: _selecting && _selected.isNotEmpty
-          ? FloatingActionButton.extended(
-              heroTag: 'batchDelete',
-              backgroundColor: p.negative,
-              foregroundColor: Colors.white,
-              onPressed: _deleteSelected,
-              icon: const Icon(Icons.delete_outline),
-              label: Text('删除 ${_selected.length}'))
-          : null,
-      appBar: AppBar(
+    final tuning = context.watch<TuningState>();
+    final list = scores ?? const <Score>[];
+    // 调弦归属每次构建都按当前预设重新匹配：预设改名或新增后立刻生效。
+    final refs = {for (final s in list) s.id: resolveTuning(s.tuning, tuning)};
+    final tokens = _tokens;
+    final menu = tuningMenuData(list, refs);
+    final collapsed = collapsedKeys(menu.raws);
+    final filtered = [
+      for (final s in list)
+        if (_matches(s, refs[s.id]!, tokens, collapsed)) s
+    ];
+    return GbarBackground(
+      // 光晕包在页面最外层：顶栏和内容区贯通，不再被顶栏截断。
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        // 多选模式垃圾桶（2026-11-05 iOS 交互）：右下角，带已选数量。
+        floatingActionButton: _selecting && _selected.isNotEmpty
+            ? FloatingActionButton.extended(
+                heroTag: 'batchDelete',
+                backgroundColor: p.negative,
+                foregroundColor: Colors.white,
+                onPressed: _deleteSelected,
+                icon: const Icon(Icons.delete_outline),
+                label: Text('删除 ${_selected.length}'))
+            : null,
+        appBar: AppBar(
           title: Text(_selecting
               ? (_selected.isEmpty ? '选择曲谱' : '已选 ${_selected.length} 项')
               : '曲谱库'),
           actions: [
-            // 回收站入口（2026-11-05 用户定案：删除先进回收站 30 天自动清）。
+            // 回收站入口（2026-11-05 用户定案：删除先进回收站，7 天后自动清）。
             IconButton(
                 tooltip: '回收站',
                 icon: const Icon(Icons.delete_outline, size: 22),
@@ -360,8 +473,7 @@ class _ScoresPageState extends State<ScoresPage> {
             // 选择/对勾（双端统一 iOS 信息 app 交互）：进入与退出多选。
             IconButton(
                 tooltip: _selecting ? '完成' : '选择',
-                icon: Icon(_selecting ? Icons.check : Icons.checklist,
-                    size: 22),
+                icon: Icon(_selecting ? Icons.check : Icons.checklist, size: 22),
                 onPressed: () {
                   if (_selecting) {
                     _exitSelecting();
@@ -369,269 +481,735 @@ class _ScoresPageState extends State<ScoresPage> {
                     setState(() => _selecting = true);
                   }
                 }),
-          ]),
-      body: CallbackShortcuts(
-        // 桌面增强：Ctrl+A 全选 / Esc 退出多选（仅多选模式生效）。
-        bindings: {
-          const SingleActivator(LogicalKeyboardKey.keyA, control: true): () {
-            if (!_selecting || scores == null) return;
-            setState(() =>
-                _selected.addAll(scores.map((s) => s.id)));
-          },
-          const SingleActivator(LogicalKeyboardKey.escape): () {
-            if (_selecting) _exitSelecting();
-          },
-        },
-        child: GestureDetector(
-          // 左滑后点其他任意位置收回展开行（2026-11-05 用户需求）：
-          // 行内点击被内层消费，只有点空白/组头等非交互区才冒泡到这。
-          onTap: () {
-            if (_swipedId != null) setState(() => _swipedId = null);
-          },
-          child: GbarBackground(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            if (_batchProgress != null)
-              Padding(
-                  padding: const EdgeInsets.only(right: 12),
-                  child: Row(children: [
-                    const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2)),
-                    const SizedBox(width: 8),
-                    // Flexible + 省略号：长文件名窄窗口不溢出（dsh P3）。
-                    Flexible(
-                        child: Text(_batchProgress!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style:
-                                TextStyle(fontSize: 12, color: p.muted))),
-                  ])),
-            const Spacer(),
-            // child 参数放忙碌/空闲图标（builder 重建时复用），按钮本体在
-            // builder 内构建（onPressed 需闭包捕获 controller）。
-            MenuAnchor(
-              menuChildren: [
-                MenuItemButton(
-                    onPressed: repo == null || _busy ? null : _importFile,
-                    child: const Text(
-                        '导入文件（gtp/gp3/gp4/gp5/gpx/PDF/图片）')),
-                MenuItemButton(
-                    onPressed: repo == null || _busy ? null : _importFolder,
-                    child: const Text('导入文件夹（多图合成多页）')),
-                // iOS 场景（2026-11-06 用户需求）：文件选择器选不了文件夹，
-                // 多选图片合并为一个曲谱 + 导入前拖拽排序。
-                MenuItemButton(
-                    onPressed: repo == null || _busy ? null : _importImageBatch,
-                    child: const Text('批量导入图片（合并为一个曲谱）')),
-              ],
-              builder: (ctx, controller, child) => FilledButton.icon(
-                onPressed: () =>
-                    controller.isOpen ? controller.close() : controller.open(),
-                icon: child,
-                label: const Text('导入'),
-              ),
-              child: _busy
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.upload_file, size: 18),
-            ),
-          ]),
-          // 搜索 + 类型筛选（2026-11-03 走查三件套；2026-11-04 类型下拉
-          // 移到搜索框最左侧——用户要求，默认全部）。实时过滤无需回车；
-          // × 同时清文字与筛选。
-          Row(children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              decoration: BoxDecoration(
-                  color: p.panel,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: p.border)),
-              child: DropdownButtonHideUnderline(
-                child: DropdownButton<String?>(
-                  value: _typeFilter,
-                  // 显式样式（2026-11-04 走查：默认继承色在 panel 底上
-                  // 对比不足看不清）；选中与 hint 同字号防宽度跳变。
-                  style: TextStyle(fontSize: 14, color: p.ink),
-                  // 未选时走 hint（"全部类型"）；null item 供点开菜单后
-                  // 从任意类型切回全部（2026-11-04 走查：删了 null item
-                  // 后无法回"全部"，只能靠 × 清空——加回，hint 管收起态
-                  // 显示，item 管菜单可选）。
-                  hint: Text('全部类型',
-                      style: TextStyle(fontSize: 14, color: p.muted)),
-                  icon: Icon(Icons.expand_more, size: 18, color: p.ink),
-                  dropdownColor: p.panel,
-                  borderRadius: BorderRadius.circular(10),
-                  items: const [
-                    DropdownMenuItem(value: null, child: Text('全部类型')),
-                    DropdownMenuItem(value: 'gtp', child: Text('GTP')),
-                    DropdownMenuItem(value: 'pdf', child: Text('PDF')),
-                    DropdownMenuItem(value: 'image', child: Text('图片')),
-                  ],
-                  onChanged: (v) => setState(() => _typeFilter = v),
-                ),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: TextField(
-                controller: _searchCtrl,
-                decoration: InputDecoration(
-                  hintText: '按曲名搜索…',
-                  prefixIcon: const Icon(Icons.search),
-                  isDense: true,
-                  suffixIcon: (_searchCtrl.text.isEmpty && _typeFilter == null)
-                      ? null
-                      : IconButton(
-                          tooltip: '清空',
-                          icon: const Icon(Icons.close, size: 18),
-                          onPressed: () {
-                            _searchCtrl.clear();
-                            _typeFilter = null;
-                            setState(() {});
-                          }),
-                ),
-                onChanged: (_) => setState(() {}),
-              ),
-            ),
-          ]),
-          const SizedBox(height: 16),
-          if (_initError != null)
-            Expanded(
-              child: Center(
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  Icon(Icons.error_outline, size: 48, color: p.negative),
-                  const SizedBox(height: 12),
-                  Text(_initError!,
-                      style: TextStyle(fontSize: 13, color: p.ink)),
-                  const SizedBox(height: 12),
-                  FilledButton.tonal(
-                    onPressed: () {
-                      setState(() => _initError = null);
-                      _initRepo();
-                    },
-                    child: const Text('重试'),
-                  ),
-                ]),
-              ),
-            )
-          else if (repo == null || scores == null)
-            const Expanded(
-                child: Center(
-                    child: Padding(
-                        padding: EdgeInsets.all(40),
-                        child: CircularProgressIndicator())))
-          else if (scores.isEmpty)
-            Expanded(
-              child: Center(
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  Icon(Icons.library_music_outlined, size: 48, color: p.muted),
-                  const SizedBox(height: 12),
-                  Text('还没有曲谱，点右上角导入图片或 PDF',
-                      style: TextStyle(fontSize: 14, color: p.muted)),
-                ]),
-              ),
-            )
-          else
-            Expanded(
-              child: Builder(builder: (ctx) {
-                // 实时过滤（2026-11-03 走查三件套）：名字模糊（大小写
-                // 不敏感）+ 类型筛选（下拉值）。
-                final query = _searchCtrl.text.trim().toLowerCase();
-                final filtered = scores.where((s) {
-                  final matchQ =
-                      query.isEmpty || s.title.toLowerCase().contains(query);
-                  final matchT =
-                      _typeFilter == null || s.sourceType == _typeFilter;
-                  return matchQ && matchT;
-                }).toList();
-                if (filtered.isEmpty) {
-                  return Center(
-                    child: Text('无匹配曲谱',
-                        style: TextStyle(fontSize: 14, color: p.muted)),
-                  );
-                }
-                // 首字母分组（2026-11-04 用户需求，iPhone 通讯录式）：
-                // 英文名按首字母、中文名按拼音首字母，同组英文在前；
-                // 右侧索引条点击定位到组第一个文件。
-                final sections = groupScoresByLetter(filtered);
-                final items = <_ListItem>[
-                  for (final sec in sections) ...[
-                    _ListItem.header(sec.letter, sec.scores.length),
-                    for (final s in sec.scores) _ListItem.row(s),
-                  ],
-                ];
-                return Stack(children: [
-                  // 非懒 ListView（dsh P1-1：懒构建下视口外的组头
-                  // currentContext 为 null，索引条定位会静默失败）。
-                  // 曲谱量级几十条，全量构建无压力。
-                  SingleChildScrollView(
-                    controller: _scrollCtrl,
-                    // 右侧留索引条宽度，底部留呼吸。
-                    padding: const EdgeInsets.only(right: 40, bottom: 24),
-                    child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          for (var i = 0; i < items.length; i++)
-                            _buildItem(ctx, p, items[i], i),
-                        ]),
-                  ),
-                  // 字母索引条（右侧悬浮，iPhone 通讯录式）：只显示有
-                  // 内容的字母，点击滚动定位到该组 header。overlay 玻璃
-                  // 底 + Material 包裹（波纹可见）+ 加大命中区。
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 4, vertical: 5),
-                      decoration: BoxDecoration(
-                          color: p.overlay,
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: p.border)),
-                      child: Material(
-                        color: Colors.transparent,
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            for (final sec in sections)
-                              InkWell(
-                                onTap: () => _scrollToSection(sec.letter),
-                                child: SizedBox(
-                                  width: 20,
-                                  height: 20,
-                                  child: Center(
-                                    child: Text(sec.letter,
-                                        style: TextStyle(
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w600,
-                                            color: p.primary)),
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ]);
-              }),
-            ),
           ],
         ),
+        body: LayoutBuilder(builder: (context, c) {
+          // 窄屏（< 520）收紧边距、导入按钮缩小，保证搜索框有足够宽度。
+          final narrow = c.maxWidth < 520;
+          return CallbackShortcuts(
+            // 桌面快捷键：Ctrl+F 聚焦搜索；多选态 Ctrl+A 只全选当前筛选
+            // 结果（被筛掉的曲谱不能进批量删除队列）；Esc 依次收起左滑行、
+            // 退出多选、清空筛选。
+            bindings: {
+              const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
+                _searchFocus.requestFocus();
+              },
+              const SingleActivator(LogicalKeyboardKey.keyA, control: true): () {
+                if (!_selecting) return;
+                // 全选 = 只选当前筛选结果：之前勾过、后来被筛掉的曲谱一并
+                // 取消，不让它们留在批量删除队列里。
+                setState(() => _selected
+                  ..clear()
+                  ..addAll(filtered.map((s) => s.id)));
+              },
+              const SingleActivator(LogicalKeyboardKey.escape): () {
+                if (_swipedId != null) {
+                  setState(() => _swipedId = null);
+                } else if (_selecting) {
+                  _exitSelecting();
+                } else if (_filtering) {
+                  _resetAllFilters();
+                } else {
+                  _searchFocus.unfocus();
+                }
+              },
+            },
+            // 进入本页即取得焦点，上面的快捷键不用先点一下页面就能用。
+            child: Focus(
+              autofocus: true,
+              child: GestureDetector(
+                // 左滑后点其他任意位置收回展开行（2026-11-05 用户需求）：
+                // 行内点击被内层消费，只有点空白等非交互区才冒泡到这。
+                onTap: () {
+                  if (_swipedId != null) setState(() => _swipedId = null);
+                },
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(narrow ? 14 : 24, 8, narrow ? 14 : 24, 0),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    // 批量导入进度：只在导入进行中占一行，平时不占首屏高度。
+                    if (_batchProgress != null) ...[
+                      Row(children: [
+                        const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2)),
+                        const SizedBox(width: 8),
+                        // Flexible + 省略号：长文件名窄窗口不溢出（dsh P3）。
+                        Flexible(
+                            child: Text(_batchProgress!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 12, color: p.muted))),
+                      ]),
+                      const SizedBox(height: 10),
+                    ],
+                    // 第 1 行：搜索框与「导入」同行。
+                    Row(children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _searchCtrl,
+                          focusNode: _searchFocus,
+                          style: TextStyle(fontSize: 14, color: p.ink),
+                          decoration: InputDecoration(
+                            hintText: '搜曲名、拼音、调弦或类型（空格组合，如：押尾 dadgad）',
+                            hintStyle: TextStyle(fontSize: 13, color: p.muted),
+                            prefixIcon: Icon(Icons.search, size: 18, color: p.muted),
+                            isDense: true,
+                            // 搜索词非空或有任一筛选时显示：一键重置全部条件。
+                            suffixIcon: !_filtering
+                                ? null
+                                : IconButton(
+                                    tooltip: '清空全部条件',
+                                    icon: const Icon(Icons.close, size: 18),
+                                    onPressed: _resetAllFilters),
+                          ),
+                          onChanged: (_) {
+                            setState(() {});
+                            _scrollTop();
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      // child 参数放忙碌/空闲图标（builder 重建时复用），按钮
+                      // 本体在 builder 内构建（onPressed 需闭包捕获 controller）。
+                      MenuAnchor(
+                        menuChildren: [
+                          MenuItemButton(
+                              onPressed: repo == null || _busy ? null : _importFile,
+                              child: const Text(
+                                  '导入文件（gtp/gp3/gp4/gp5/gpx/PDF/图片）')),
+                          MenuItemButton(
+                              onPressed: repo == null || _busy ? null : _importFolder,
+                              child: const Text('导入文件夹（多图合成多页）')),
+                          // iOS 场景（2026-11-06 用户需求）：文件选择器选不了
+                          // 文件夹，多选图片合并为一个曲谱 + 导入前拖拽排序。
+                          MenuItemButton(
+                              onPressed: repo == null || _busy ? null : _importImageBatch,
+                              child: const Text('批量导入图片（合并为一个曲谱）')),
+                        ],
+                        builder: (ctx, controller, child) => FilledButton.icon(
+                          onPressed: () =>
+                              controller.isOpen ? controller.close() : controller.open(),
+                          style: FilledButton.styleFrom(
+                              padding: EdgeInsets.symmetric(
+                                  horizontal: narrow ? 11 : 16)),
+                          icon: child,
+                          label: const Text('导入'),
+                        ),
+                        child: _busy
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2))
+                            : const Icon(Icons.upload_file, size: 18),
+                      ),
+                    ]),
+                    const SizedBox(height: 10),
+                    // 第 2 行：类型与调弦筛选胶囊（窄屏自动折行）。
+                    _filterStrip(p, list, menu, filtered.length),
+                    const SizedBox(height: 14),
+                    if (_initError != null)
+                      Expanded(
+                        child: Center(
+                          child: Column(mainAxisSize: MainAxisSize.min, children: [
+                            Icon(Icons.error_outline, size: 48, color: p.negative),
+                            const SizedBox(height: 12),
+                            Text(_initError!,
+                                style: TextStyle(fontSize: 13, color: p.ink)),
+                            const SizedBox(height: 12),
+                            FilledButton.tonal(
+                              onPressed: () {
+                                setState(() => _initError = null);
+                                _initRepo();
+                              },
+                              child: const Text('重试'),
+                            ),
+                          ]),
+                        ),
+                      )
+                    else if (repo == null || scores == null)
+                      const Expanded(
+                          child: Center(
+                              child: Padding(
+                                  padding: EdgeInsets.all(40),
+                                  child: CircularProgressIndicator())))
+                    else if (scores.isEmpty)
+                      Expanded(
+                        child: Center(
+                          child: Column(mainAxisSize: MainAxisSize.min, children: [
+                            Icon(Icons.library_music_outlined, size: 48, color: p.muted),
+                            const SizedBox(height: 12),
+                            Text('还没有曲谱，点右上角导入图片或 PDF',
+                                style: TextStyle(fontSize: 14, color: p.muted)),
+                          ]),
+                        ),
+                      )
+                    else if (filtered.isEmpty)
+                      Expanded(
+                        child: Center(
+                          child: Column(mainAxisSize: MainAxisSize.min, children: [
+                            Icon(Icons.search_off, size: 42, color: p.muted),
+                            const SizedBox(height: 10),
+                            Text('当前筛选条件下无匹配曲谱',
+                                style: TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w500,
+                                    color: p.ink)),
+                            const SizedBox(height: 4),
+                            // 已激活的条件摘要：让用户知道是哪一条筛没了。
+                            Text(
+                                '激活条件：${[
+                                      if (_searchCtrl.text.trim().isNotEmpty)
+                                        '关键词「${_searchCtrl.text.trim()}」',
+                                      if (_typeFilter != null)
+                                        '类型「${scoreTypeLabel(_typeFilter!)}」',
+                                      if (_tuningFilter != null)
+                                        '调弦「${_tuningFilter == unsetTuningKey ? '未设置调弦' : _tuningFilter == otherSpecialTuningKey ? '其他特殊调弦' : ([...menu.presets, ...menu.raws].where((o) => o.key == _tuningFilter).firstOrNull?.label ?? '已选')}」',
+                                    ].join(' · ')}',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(fontSize: 12, color: p.muted)),
+                            const SizedBox(height: 14),
+                            FilledButton.tonal(
+                              onPressed: _resetAllFilters,
+                              style: FilledButton.styleFrom(
+                                  backgroundColor: p.dataHue.withValues(alpha: 0.14),
+                                  foregroundColor: p.ink,
+                                  side: BorderSide(
+                                      color: p.dataHue.withValues(alpha: 0.36))),
+                              child: const Text('清空全部筛选'),
+                            ),
+                          ]),
+                        ),
+                      )
+                    else
+                      Expanded(
+                        child: _scoreList(p, list, filtered, refs, tokens),
+                      ),
+                  ]),
+                ),
+              ),
+            ),
+          );
+        }),
       ),
-        ),
-      ),
-        ),
     );
   }
 
+  /// 类型与调弦两个筛选胶囊，后面跟着命中数量和"重置全部"（有筛选时才显示）。
+  Widget _filterStrip(GuitarBarPalette p, List<Score> scores,
+      ({int unsetCount, List<TuningOption> presets, List<TuningOption> raws}) menu,
+      int shown) {
+    int typeCount(String? t) => t == null
+        ? scores.length
+        : scores.where((s) => s.sourceType == t).length;
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        MenuAnchor(
+          controller: _typeMenuCtl,
+          menuChildren: [
+            for (final (value, label) in const [
+              (null, '全部类型'),
+              ('gtp', 'GTP'),
+              ('pdf', 'PDF'),
+              ('image', '图片'),
+            ])
+              _menuItem(
+                  p,
+                  label: label,
+                  count: typeCount(value),
+                  selected: _typeFilter == value,
+                  onTap: () => _setTypeFilter(value)),
+          ],
+          builder: (ctx, controller, _) => _pill(
+              p,
+              label: '类型: ${_typeFilter == null ? '全部' : scoreTypeLabel(_typeFilter!)}',
+              active: _typeFilter != null,
+              onTap: () => controller.isOpen ? controller.close() : controller.open(),
+              onClear: _typeFilter != null ? () => _setTypeFilter(null) : null),
+        ),
+        MenuAnchor(
+          controller: _tuningMenuCtl,
+          style: const MenuStyle(
+            // 下拉限高、内部滚动，大曲库不会撑出屏幕。
+            maximumSize: WidgetStatePropertyAll(Size(300, 360)),
+            minimumSize: WidgetStatePropertyAll(Size(220, 0)),
+          ),
+          menuChildren: _tuningMenuChildren(p, menu, scores.length),
+          builder: (ctx, controller, _) => _pill(
+              p,
+              label: '调弦: ${_tuningFilter == null ? '全部' : _tuningName(menu)}',
+              active: _tuningFilter != null,
+              onTap: () {
+                if (controller.isOpen) {
+                  controller.close();
+                  return;
+                }
+                // 每次打开都从头显示全部条目：清掉上次留在过滤框里的词，
+                // 不会留下一个看不见的筛选。
+                setState(_tuningSearchCtrl.clear);
+                controller.open();
+              },
+              onClear: _tuningFilter != null ? () => _setTuningFilter(null) : null),
+        ),
+        if (_filtering) ...[
+          Text('共 $shown 首',
+              style: TextStyle(
+                  fontSize: 12,
+                  color: p.muted,
+                  fontFeatures: const [FontFeature.tabularFigures()])),
+          InkWell(
+            onTap: _resetAllFilters,
+            borderRadius: BorderRadius.circular(6),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              child: Text('重置全部',
+                  style: TextStyle(fontSize: 12, color: p.dataHue)),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  /// 选中的调弦在胶囊上显示的名字；那个调弦已经不在曲库里时显示"已选"。
+  String _tuningName(
+          ({int unsetCount, List<TuningOption> presets, List<TuningOption> raws})
+              menu) =>
+      switch (_tuningFilter) {
+        unsetTuningKey => '未设置调弦',
+        otherSpecialTuningKey => '其他特殊调弦',
+        final key =>
+          [...menu.presets, ...menu.raws]
+                  .where((o) => o.key == key)
+                  .firstOrNull
+                  ?.label ??
+              '已选',
+      };
+
+  /// 筛选胶囊：32px 高、10px 圆角。未选 = panel 底 + 控件描边 + 灰字 + 下拉
+  /// 箭头；选中 = 琥珀微光底 + 琥珀描边 + 墨色字，右侧的小 × 只清这一项。
+  Widget _pill(GuitarBarPalette p,
+      {required String label,
+      required bool active,
+      required VoidCallback onTap,
+      VoidCallback? onClear}) {
+    final dataHue = p.dataHue;
+    final shape = RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(
+            color: active ? dataHue.withValues(alpha: 0.36) : p.controlBorder));
+    return Material(
+      color: active ? dataHue.withValues(alpha: 0.14) : p.panel,
+      shape: shape,
+      child: InkWell(
+        customBorder: shape,
+        onTap: onTap,
+        child: SizedBox(
+          height: 32,
+          child: Padding(
+            padding: EdgeInsets.only(left: 12, right: active ? 6 : 10),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 200),
+                child: Text(label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: active ? FontWeight.w500 : FontWeight.w400,
+                        color: active ? p.ink : p.muted)),
+              ),
+              const SizedBox(width: 4),
+              if (active && onClear != null)
+                InkResponse(
+                  onTap: onClear,
+                  radius: 12,
+                  child: Padding(
+                    padding: const EdgeInsets.all(2),
+                    child: Icon(Icons.close, size: 16, color: dataHue),
+                  ),
+                )
+              else
+                Icon(Icons.expand_more, size: 18, color: p.muted),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 下拉里的一项：名称在左、曲数在右；选中项琥珀底。
+  Widget _menuItem(GuitarBarPalette p,
+      {required String label,
+      required int count,
+      required bool selected,
+      required VoidCallback onTap}) {
+    return MenuItemButton(
+      onPressed: onTap,
+      style: MenuItemButton.styleFrom(
+        backgroundColor:
+            selected ? p.dataHue.withValues(alpha: 0.14) : Colors.transparent,
+        foregroundColor: p.ink,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+      ),
+      child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+        Flexible(
+            child: Text(label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 13))),
+        const SizedBox(width: 8),
+        Text('$count',
+            style: TextStyle(
+                fontSize: 11,
+                color: p.muted,
+                fontFeatures: const [FontFeature.tabularFigures()])),
+      ]),
+    );
+  }
+
+  Widget _groupLabel(String text, GuitarBarPalette p) => Padding(
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 4),
+        child: Text(text,
+            style: TextStyle(
+                fontSize: 11, fontWeight: FontWeight.w500, color: p.muted)),
+      );
+
+  /// 调弦下拉的内容，分三层：全部与未设置；命中的预设；未命名的原始音名
+  ///（超过 5 种时只列曲数最多的 5 种，其余归入"其他特殊调弦"）。条目超过
+  /// 12 项时顶部出现过滤框。
+  List<Widget> _tuningMenuChildren(
+      GuitarBarPalette p,
+      ({int unsetCount, List<TuningOption> presets, List<TuningOption> raws})
+          menu,
+      int total) {
+    final q = _tuningSearchCtrl.text.trim().toLowerCase();
+    bool hit(String s) => q.isEmpty || s.toLowerCase().contains(q);
+    final optionCount =
+        1 + (menu.unsetCount > 0 ? 1 : 0) + menu.presets.length + menu.raws.length;
+    // 没有过滤词时冷门调弦默认折叠；输入了过滤词就按词查全部。
+    final needCollapse =
+        menu.raws.length > specialKeep && !_expandSpecial && q.isEmpty;
+    final shownRaws = needCollapse
+        ? menu.raws.take(specialKeep).toList()
+        : menu.raws.where((r) => hit(r.label)).toList();
+    final hidden =
+        needCollapse ? menu.raws.skip(specialKeep).toList() : const <TuningOption>[];
+    final presets = menu.presets.where((o) => hit(o.label)).toList();
+    final showUnset = menu.unsetCount > 0 && hit('未设置调弦');
+    final nothing = !hit('全部调弦') && !showUnset && presets.isEmpty && shownRaws.isEmpty && hidden.isEmpty;
+    return [
+      if (optionCount > 12)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+          child: TextField(
+            controller: _tuningSearchCtrl,
+            style: TextStyle(fontSize: 12, color: p.ink),
+            decoration: InputDecoration(
+              hintText: '过滤调弦名称或音名…',
+              hintStyle: TextStyle(fontSize: 12, color: p.muted),
+              isDense: true,
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            ),
+            onChanged: (_) => setState(() {}),
+          ),
+        ),
+      if (hit('全部调弦'))
+        _menuItem(p,
+            label: '全部调弦',
+            count: total,
+            selected: _tuningFilter == null,
+            onTap: () => _setTuningFilter(null)),
+      if (showUnset)
+        _menuItem(p,
+            label: '未设置调弦 (PDF/图片)',
+            count: menu.unsetCount,
+            selected: _tuningFilter == unsetTuningKey,
+            onTap: () => _setTuningFilter(unsetTuningKey)),
+      if (presets.isNotEmpty) ...[
+        _groupLabel('已命中调弦预设（按曲数降序）', p),
+        for (final o in presets)
+          _menuItem(p,
+              label: o.label,
+              count: o.count,
+              selected: _tuningFilter == o.key,
+              onTap: () => _setTuningFilter(o.key)),
+      ],
+      if (shownRaws.isNotEmpty || hidden.isNotEmpty) ...[
+        _groupLabel(
+            menu.raws.length > specialKeep
+                ? '特殊调弦（未命中预设 · 冷门调弦已折叠）'
+                : '特殊调弦（未命中预设）',
+            p),
+        for (final o in shownRaws)
+          _menuItem(p,
+              label: o.label,
+              count: o.count,
+              selected: _tuningFilter == o.key,
+              onTap: () => _setTuningFilter(o.key)),
+        if (needCollapse) ...[
+          _menuItem(p,
+              label: '其他特殊调弦（${hidden.length} 种）',
+              count: hidden.fold(0, (sum, o) => sum + o.count),
+              selected: _tuningFilter == otherSpecialTuningKey,
+              onTap: () => _setTuningFilter(otherSpecialTuningKey)),
+          _switchItem('展开全部 ${menu.raws.length} 种特殊调弦 ▾', () {
+            setState(() => _expandSpecial = true);
+          }),
+        ] else if (menu.raws.length > specialKeep && _expandSpecial && q.isEmpty)
+          _switchItem('收起冷门特殊调弦 ▴', () {
+            setState(() => _expandSpecial = false);
+          }),
+      ],
+      if (nothing)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 14, 10, 14),
+          child: Text('无匹配调弦',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: p.muted)),
+        ),
+    ];
+  }
+
+  /// "展开全部 / 收起"这类居中的次要操作项。
+  Widget _switchItem(String text, VoidCallback onPressed) => MenuItemButton(
+        onPressed: onPressed,
+        style: MenuItemButton.styleFrom(
+          foregroundColor: context.palette.muted,
+          alignment: Alignment.center,
+        ),
+        child: Text(text, style: const TextStyle(fontSize: 12)),
+      );
+
+  /// 主列表：可选的练琴工作台（置顶常练 + 最近打开）+ A–Z 分组的曲谱行，
+  /// 右侧悬浮字母索引条。曲谱量级几十到几百条，全量构建。
+  Widget _scoreList(GuitarBarPalette p, List<Score> scores, List<Score> filtered,
+      Map<int, TuningRef> refs, List<String> tokens) {
+    // 首字母分组（2026-11-04 用户需求，iPhone 通讯录式）：英文名按首字母、
+    // 中文名按拼音首字母，同组英文在前；右侧索引条点击定位到组头。
+    final sections = groupScoresByLetter(filtered);
+    final items = <_ListItem>[
+      for (final sec in sections) ...[
+        _ListItem.header(sec.letter, sec.scores.length),
+        for (final s in sec.scores) _ListItem.row(s),
+      ],
+    ];
+    return Stack(children: [
+      // 非懒列表（dsh P1-1：懒构建下视口外的组头 currentContext 为 null，
+      // 索引条定位会静默失败）。
+      SingleChildScrollView(
+        controller: _scrollCtrl,
+        // 右侧留索引条宽度，底部留呼吸。
+        padding: const EdgeInsets.only(right: 40, bottom: 24),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          // 工作台只在没有任何筛选、不在多选时显示，免得把列表挤出视野。
+          if (!_filtering && !_selecting)
+            _workbench(p, scores, refs, MediaQuery.sizeOf(context).width < 600),
+          for (var i = 0; i < items.length; i++)
+            _buildItem(p, items[i], i, refs, tokens),
+        ]),
+      ),
+      // 字母索引条（右侧悬浮，iPhone 通讯录式）：只显示有内容的字母，点击
+      // 滚动定位到该组 header。overlay 玻璃底 + Material 包裹（波纹可见）。
+      Align(
+        alignment: Alignment.centerRight,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 5),
+          decoration: BoxDecoration(
+              color: p.overlay,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: p.border)),
+          child: Material(
+            color: Colors.transparent,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final sec in sections)
+                  InkWell(
+                    onTap: () => _scrollToSection(sec.letter),
+                    child: SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: Center(
+                          child: Text(sec.letter,
+                              style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: p.primary))),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ]);
+  }
+
+  /// 练琴工作台（2026-12-11 规格书 2.2）：① 置顶常练，② 最近打开。
+  /// 置顶的曲谱不会被新打开的曲谱挤出；最近打开只列未置顶的最近 5 首。
+  Widget _workbench(GuitarBarPalette p, List<Score> scores, Map<int, TuningRef> refs,
+      bool narrow) {
+    final pinned = scores.where((s) => s.pinned).toList()
+      ..sort(compareScoresByLetter);
+    final recent = scores
+        .where((s) => !s.pinned && s.lastOpenedAt != null)
+        .toList()
+      ..sort((a, b) {
+        final c = b.lastOpenedAt!.compareTo(a.lastOpenedAt!);
+        return c != 0 ? c : a.id.compareTo(b.id);
+      });
+    if (recent.length > 5) recent.removeRange(5, recent.length);
+    if (pinned.isEmpty && recent.isEmpty) return const SizedBox.shrink();
+    final cards = <Widget>[
+      for (final s in pinned) _wbCard(p, s, refs[s.id]!, narrow, pinned: true),
+    ];
+    final recentCards = [
+      for (final s in recent) _wbCard(p, s, refs[s.id]!, narrow, pinned: false),
+    ];
+    Widget section(String title, String? tip, List<Widget> list) => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(shape: BoxShape.circle, color: p.dataHue),
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                    child: Text(title,
+                        style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: p.muted))),
+                if (tip != null) ...[
+                  const SizedBox(width: 8),
+                  Text(tip,
+                      style: TextStyle(
+                          fontSize: 11, color: p.muted.withValues(alpha: 0.8))),
+                ],
+              ]),
+              const SizedBox(height: 8),
+              narrow
+                  // 窄屏横向滚动，不把下面的曲库挤出视野。
+                  ? SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(children: list))
+                  : Wrap(spacing: 8, runSpacing: 8, children: list),
+            ]);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (cards.isNotEmpty)
+          section('置顶常练（热手 / 保留曲目 · ${pinned.length} 首）',
+              narrow ? null : '不会被新打开曲谱挤出', cards),
+        if (cards.isNotEmpty && recentCards.isNotEmpty) const SizedBox(height: 12),
+        if (recentCards.isNotEmpty)
+            section('最近打开（自动去重 · 固定最多 5 首）', null, recentCards),
+      ]),
+    );
+  }
+
+  /// 工作台小卡片（204×64）：曲名 + 图钉，下面一行类型和调弦。置顶的卡片
+  /// 带琥珀微光底和琥珀描边。
+  Widget _wbCard(GuitarBarPalette p, Score s, TuningRef ref, bool narrow,
+      {required bool pinned}) {
+    final dataHue = p.dataHue;
+    // 与列表行一致：鼠标右键打开预览卡片。监听要包在整张卡片外面才
+    // 生效（放在卡片内部的点击层里，右键事件到不了）。
+    return GestureDetector(
+      onSecondaryTapUp: (_) => _showScoreCard(s),
+      child: Container(
+      key: ValueKey('wb-${pinned ? 'pinned' : 'recent'}-${s.id}'),
+      width: 204,
+      height: 64,
+      margin: narrow ? const EdgeInsets.only(right: 8) : EdgeInsets.zero,
+      decoration: BoxDecoration(
+        color: pinned ? null : p.surface,
+        gradient: pinned
+            ? LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [dataHue.withValues(alpha: 0.14), p.surface],
+                stops: const [0, 0.58])
+            : null,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+            color: pinned ? dataHue.withValues(alpha: 0.36) : p.border),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () => _openScore(s),
+          // 长按同样打开预览卡片。
+          onLongPress: () => _showScoreCard(s),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 9, 6, 9),
+            child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(children: [
+                    Expanded(
+                        child: Text(s.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                                color: p.ink))),
+                    _pinButton(p, s),
+                  ]),
+                  Row(children: [
+                    Text(scoreTypeLabel(s.sourceType),
+                        style: TextStyle(fontSize: 11, color: p.muted)),
+                    const SizedBox(width: 6),
+                    Text('·', style: TextStyle(fontSize: 11, color: p.muted)),
+                    const SizedBox(width: 6),
+                    Expanded(
+                        child: Text(ref.isUnset ? '未设调弦' : ref.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: ref.isUnset
+                                    ? FontWeight.w400
+                                    : FontWeight.w500,
+                                color: ref.isUnset ? p.muted : dataHue))),
+                  ]),
+                ]),
+          ),
+        ),
+      ),
+      ),
+    );
+  }
+
+  /// 图钉按钮：已置顶显示实心琥珀图钉，未置顶显示空心。
+  Widget _pinButton(GuitarBarPalette p, Score s) => Tooltip(
+        message: s.pinned ? '取消置顶' : '置顶为常练热手',
+        child: InkResponse(
+          onTap: () => _togglePin(s),
+          radius: 12,
+          child: SizedBox(
+            width: 22,
+            height: 22,
+            child: Icon(s.pinned ? Icons.push_pin : Icons.push_pin_outlined,
+                size: 14, color: s.pinned ? p.dataHue : p.muted),
+          ),
+        ),
+      );
+
   /// 列表条目构建（组头 / 曲谱行）：从 build 抽出复用。
-  Widget _buildItem(BuildContext ctx, GuitarBarPalette p, _ListItem it, int i) {
+  Widget _buildItem(GuitarBarPalette p, _ListItem it, int i, Map<int, TuningRef> refs,
+      List<String> tokens) {
     if (it.isHeader) {
       return Container(
         key: _sectionKeys[it.header],
@@ -648,19 +1226,20 @@ class _ScoresPageState extends State<ScoresPage> {
       );
     }
     final s = it.score!;
-    return _buildScoreRow(ctx, p, s);
+    return _buildScoreRow(p, s, refs[s.id]!, tokens);
   }
 
   /// 曲谱行（2026-11-05 双端统一 iOS 交互）：
-  /// - 多选模式：左侧圆形勾选键，点行=切换选中（三点菜单已删——左滑/
-  ///   长按/多选三通道全覆盖）
-  /// - 左滑露「重命名 / 删除」两枚 iOS 全高色块按钮（单行展开）
+  /// - 多选模式：左侧圆形勾选键，点行 = 切换选中（行尾没有三点菜单——
+  ///   左滑 / 长按 / 多选三个入口已经够用）
+  /// - 左滑露出「置顶 / 重命名 / 删除」三枚全高色块按钮（单行展开）
   /// - 长按：卡片式展开（首图预览 + 元信息），点浮层外关闭
-  Widget _buildScoreRow(BuildContext ctx, GuitarBarPalette p, Score s) {
+  /// - 置顶的曲谱在曲名后带"常练置顶"标记
+  Widget _buildScoreRow(GuitarBarPalette p, Score s, TuningRef ref, List<String> tokens) {
     final swiped = _swipedId == s.id;
     final checked = _selected.contains(s.id);
-    // 前景行：swiped 时右移出按钮区宽（116px = 两按钮 72+72 交叠 28）。
-    const swipeWidth = 116.0;
+    // 左滑后前景行让出的宽度：三枚按钮各 72。
+    const swipeWidth = 216.0;
     final row = Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
@@ -678,16 +1257,22 @@ class _ScoresPageState extends State<ScoresPage> {
                   size: 22,
                   color: checked ? p.primary : p.muted)
               : null,
-          title: Text(s.title,
-              style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w500,
-                  color: p.ink)),
-          subtitle: Text(
-              '${s.sourceType == 'pdf' ? 'PDF' : s.sourceType == 'gtp' ? 'GTP' : '图片'}'
-              '${s.sourceType == 'gtp' ? '' : ' · ${_pageCounts?[s.id] ?? 0} 页'}'
-              ' · ${s.irJson == null ? '查看器' : '可播放'}',
-              style: TextStyle(fontSize: 12, color: p.muted)),
+          title: Row(children: [
+            Flexible(child: _titleText(p, s, tokens)),
+            if (s.pinned) ...[
+              const SizedBox(width: 7),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                decoration: BoxDecoration(
+                    color: p.dataHue.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: p.dataHue.withValues(alpha: 0.36))),
+                child: Text('常练置顶',
+                    style: TextStyle(fontSize: 10, color: p.dataHue)),
+              ),
+            ],
+          ]),
+          subtitle: _subtitle(p, s, ref, tokens),
           onTap: () async {
             if (_selecting) {
               setState(() => checked
@@ -695,18 +1280,13 @@ class _ScoresPageState extends State<ScoresPage> {
                   : _selected.add(s.id));
               return;
             }
-            _swipedId = null;
-            await Navigator.push(
-                context,
-                MaterialPageRoute(
-                    builder: (_) => ScoreDetailPage(scoreId: s.id)));
-            if (mounted) _reload();
+            await _openScore(s);
           },
           onLongPress: () => _showScoreCard(s),
         ),
       ),
     );
-    // 左滑操作层：iOS 全高色块按钮（行同高、图标居中），前景平移露出。
+    // 左滑操作层：iOS 全高色块按钮（行同高、图标居中），前景行平移露出。
     return GestureDetector(
       // 桌面右键同样开卡片（Windows 鼠标长按易抖动超拖动阈值被抢赢——
       // 用户实测"GTP 卡片打不开"根因；右键是桌面直觉）。
@@ -728,6 +1308,12 @@ class _ScoresPageState extends State<ScoresPage> {
               borderRadius: BorderRadius.circular(10),
               child: Row(mainAxisSize: MainAxisSize.min, children: [
                 const Spacer(),
+                _swipeButton(
+                    p,
+                    s.pinned ? Icons.push_pin : Icons.push_pin_outlined,
+                    s.pinned ? '取消置顶' : '置顶常练',
+                    () => _togglePin(s),
+                    p.dataHue),
                 _swipeButton(p, Icons.edit_outlined, '重命名',
                     () => _renameScore(s), p.primary),
                 _swipeButton(p, Icons.delete_outline, '删除',
@@ -736,25 +1322,86 @@ class _ScoresPageState extends State<ScoresPage> {
             ),
           ),
         ),
-        AnimatedSlide(
+        // 按像素平移（AnimatedSlide 的偏移是相对自身宽度的比例，行宽不同
+        // 时让出的宽度会不对）。
+        TweenAnimationBuilder<double>(
+          tween: Tween(end: swiped ? 1.0 : 0.0),
           duration: const Duration(milliseconds: 150),
           curve: Curves.easeOut,
-          offset: swiped
-              ? const Offset(-swipeWidth / 600, 0)
-              : Offset.zero,
+          builder: (_, t, child) =>
+              Transform.translate(offset: Offset(-swipeWidth * t, 0), child: child),
           child: row,
         ),
       ]),
     );
   }
 
+  /// 曲名：有搜索词时把命中的片段高亮。
+  Widget _titleText(GuitarBarPalette p, Score s, List<String> tokens) {
+    final style = TextStyle(
+        fontSize: 16, fontWeight: FontWeight.w500, color: p.ink);
+    return Text.rich(
+        TextSpan(
+            children: tokens.isEmpty
+                ? [TextSpan(text: s.title)]
+                : _highlightedSpans(s.title, tokens, style, p)),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: style);
+  }
+
+  /// 副标题：类型（页数）· 调弦 · 可播放 / 查看器。没设置调弦的谱不显示
+  /// 调弦，也不误标成标准调弦。
+  Widget _subtitle(GuitarBarPalette p, Score s, TuningRef ref, List<String> tokens) {
+    final base = TextStyle(fontSize: 12, color: p.muted);
+    final tuningStyle =
+        TextStyle(fontSize: 12, color: p.dataHue, fontWeight: FontWeight.w500);
+    return Text.rich(TextSpan(children: [
+      ..._highlightedSpans(
+          '${scoreTypeLabel(s.sourceType)}'
+          '${s.sourceType == 'gtp' ? '' : ' · ${_pageCounts?[s.id] ?? 0} 页'}',
+          tokens,
+          base,
+          p),
+      if (!ref.isUnset) ...[
+        const TextSpan(text: ' · '),
+        ..._highlightedSpans(ref.label, tokens, tuningStyle, p),
+      ],
+      TextSpan(text: ' · ${s.irJson == null ? '查看器' : '可播放'}'),
+    ]));
+  }
+
+  /// 把文本按命中片段拆成普通段和高亮段（琥珀底 + 琥珀字）。
+  List<TextSpan> _highlightedSpans(
+      String text, List<String> tokens, TextStyle style, GuitarBarPalette p) {
+    final ranges = hitRanges(text, tokens);
+    if (ranges.isEmpty) return [TextSpan(text: text, style: style)];
+    final hitStyle = style.copyWith(
+        color: p.dataHue, backgroundColor: p.dataHue.withValues(alpha: 0.14));
+    final spans = <TextSpan>[];
+    var pos = 0;
+    for (final (start, end) in ranges) {
+      if (start > pos) {
+        spans.add(TextSpan(text: text.substring(pos, start), style: style));
+      }
+      spans.add(TextSpan(text: text.substring(start, end), style: hitStyle));
+      pos = end;
+    }
+    if (pos < text.length) {
+      spans.add(TextSpan(text: text.substring(pos), style: style));
+    }
+    return spans;
+  }
+
   /// 左滑露出的 iOS 式操作按钮：全高色块（图标+文字居中，底色按动作
-  /// 语义：重命名=primary 墨色、删除=negative 红）。
+  /// 语义：置顶=dataHue 琥珀、重命名=primary 墨色、删除=negative 红）。
   Widget _swipeButton(GuitarBarPalette p, IconData icon, String label,
       VoidCallback onTap, Color bg) {
     return InkWell(
       onTap: () {
-        _swipedId = null;
+        // 先让行弹回原位再执行动作：后面的对话框点"取消"时，展开的行
+        // 已经收回，不会一直敞着。
+        setState(() => _swipedId = null);
         onTap();
       },
       child: Container(
@@ -779,6 +1426,7 @@ class _ScoresPageState extends State<ScoresPage> {
     final repo = _repo;
     if (repo == null || !mounted) return;
     final p = context.palette;
+    final ref = resolveTuning(s.tuning, context.read<TuningState>());
     final pages = repo.files.pagePngs(s.id);
     // GTP：同步解码 irJson（几十小节 JSON ms 级）供谱面预览。
     ScoreIr? gtpIr;
@@ -797,7 +1445,7 @@ class _ScoresPageState extends State<ScoresPage> {
         child: Material(
           color: p.panel,
           shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(12),
               side: BorderSide(color: p.border)),
           clipBehavior: Clip.antiAlias,
           child: SizedBox(
@@ -811,7 +1459,12 @@ class _ScoresPageState extends State<ScoresPage> {
                 height: 320,
                 width: double.infinity,
                 child: pages.isNotEmpty
-                    ? Image.file(pages.first, fit: BoxFit.contain)
+                    ? Image.file(pages.first, fit: BoxFit.contain,
+                        // 页图文件损坏时不显示出错的红屏，改显示占位图标。
+                        errorBuilder: (_, _, _) => Icon(
+                            Icons.broken_image_outlined,
+                            size: 72,
+                            color: p.muted))
                     : gtpIr != null
                         ? Material(
                             color: p.ground,
@@ -832,24 +1485,32 @@ class _ScoresPageState extends State<ScoresPage> {
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                   Text(
-                      '${s.sourceType == 'pdf' ? 'PDF' : s.sourceType == 'gtp' ? 'GTP' : '图片'}'
+                      // 调弦与列表副标题同一套判定（命中预设显示预设名）。
+                      '${scoreTypeLabel(s.sourceType)}'
                       '${s.sourceType == 'gtp' ? '' : ' · ${_pageCounts?[s.id] ?? 0} 页'}'
+                      '${ref.isUnset ? '' : ' · ${ref.label}'}'
                       ' · ${s.irJson == null ? '查看器' : '可播放'}'
                       ' · 导入于 ${s.createdAt.year}/${s.createdAt.month}/${s.createdAt.day}',
                       style: TextStyle(fontSize: 12, color: p.muted)),
                   const SizedBox(height: 16),
                   Row(children: [
                     FilledButton.tonalIcon(
+                        // 走 _openScore：返回曲谱库后会重新读取，"最近打开"
+                        // 的顺序才会更新。
                         onPressed: () {
                           Navigator.pop(ctx);
-                          Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                  builder: (_) =>
-                                      ScoreDetailPage(scoreId: s.id)));
+                          _openScore(s);
                         },
                         icon: const Icon(Icons.open_in_full, size: 16),
                         label: const Text('打开')),
+                    const SizedBox(width: 8),
+                    FilledButton.tonal(
+                        // 置顶 / 取消置顶（练琴工作台的第三个入口）。
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _togglePin(s);
+                        },
+                        child: Text(s.pinned ? '取消置顶' : '置顶常练')),
                     const Spacer(),
                     IconButton(
                         tooltip: '重命名',
@@ -881,8 +1542,14 @@ class _ScoresPageState extends State<ScoresPage> {
     final repo = _repo;
     final scores = _scores;
     if (repo == null || _selected.isEmpty || !mounted) return;
-    final picked =
-        scores!.where((s) => _selected.contains(s.id)).toList();
+    final visible = _filteredList(context.read<TuningState>());
+    final picked = scores!
+        .where((s) => _selected.contains(s.id) && visible.contains(s))
+        .toList();
+    if (picked.isEmpty) {
+      _exitSelecting();
+      return;
+    }
     final preview = picked
         .take(3)
         .map((s) => s.title)
@@ -890,10 +1557,11 @@ class _ScoresPageState extends State<ScoresPage> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('删除 ${picked.length} 份曲谱'),
-        content: Text('将删除：$preview'
-            '${picked.length > 3 ? ' 等 ${picked.length} 份' : ''}，'
-            '原谱文件与识谱结果一并删除，不可恢复。'),
+        // 删除 = 移入回收站（软删），提示要说清楚还能恢复。
+        title: Text('将 ${picked.length} 份曲谱移入回收站？'),
+        content: Text('将移入回收站：$preview'
+            '${picked.length > 3 ? ' 等 ${picked.length} 份' : ''}。'
+            '7 天内可以在右上角的回收站里恢复，超期自动清除。'),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),
@@ -1018,16 +1686,16 @@ class _ScoresPageState extends State<ScoresPage> {
     }
   }
 
-  /// 删除确认（对齐识谱模型配置页的确认模式）→ 行+文件+页图全清。
+  /// 删除确认：确认后曲谱移入回收站（软删，7 天后由回收站自动清除）。
   Future<void> _confirmDelete(Score s) async {
     final repo = _repo;
     if (repo == null || !mounted) return;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('删除曲谱'),
-        content: Text(
-            '确定删除「${s.title}」？原谱文件与识谱结果将一并删除，不可恢复。'),
+        title: const Text('将曲谱移入回收站？'),
+        content: Text('「${s.title}」将移入回收站。'
+            '7 天内可以在右上角的回收站里恢复，超期自动清除。'),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),

@@ -12,6 +12,9 @@ include: package:flutter_lints/flutter.yaml
 analyzer:
   exclude:
     - build/**
+    # tasks/ 是开发过程中的一次性诊断脚本和探针，不参与产品构建；不排除
+    # 的话，这些脚本的写法问题会让不带参数的 `flutter analyze` 报警告。
+    - tasks/**
     - windows/**
 
 linter:

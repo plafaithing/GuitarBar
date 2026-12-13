@@ -140,6 +140,88 @@ void main() {
         lessThanOrEqualTo(l.measureWidth - TabLayout.notePad));
   });
 
+  // 打点口径（每小节几拍 / 音乐拍长）取全曲占时最长的小节拍号。
+  // 2026-12-11 用户反馈"节拍灯有时只有一个红点"：口径此前取第一小节，
+  // Flower 这类弱起谱（首小节 1/4、其余 4/4）全曲只剩一拍——灯排只有
+  // 一盏、预备拍只打一声。
+  Future<(SampleScorePlayer, FakeEngine)> playMixed(
+      {required String first, required int fullBars}) async {
+    final firstBeats = measureQuarterBeats(first, fallback: 4);
+    final ir = ScoreIr(
+      version: 1, title: 'T', tempo: 60, timeSignature: '4/4',
+      tuning: const ['E2', 'A2', 'D3', 'G3', 'B3', 'E4'], capo: 0,
+      tracks: [
+        TrackIr(name: 'T', measures: [
+          MeasureIr(
+            index: 0,
+            timeSignature: first,
+            confidence: 0.9,
+            failed: false,
+            notes: [
+              for (var k = 0; k < firstBeats * 2; k++)
+                NoteIr(beat: k * 0.5, duration: 0.5, string: 1, fret: 0,
+                    technique: null),
+            ],
+          ),
+          for (var m = 1; m <= fullBars; m++)
+            MeasureIr(
+              index: m,
+              confidence: 0.9,
+              failed: false,
+              notes: [
+                for (var b = 0; b < 4; b++)
+                  NoteIr(beat: b.toDouble(), duration: 1, string: 1,
+                      fret: 0, technique: null),
+              ],
+            ),
+        ]),
+      ],
+    );
+    final engine = FakeEngine();
+    final bank = SteelSampleBank(engine, assetLoader: (_) async => ByteData(4));
+    final player = SampleScorePlayer(engine, bank)..tickMode = TickMode.full;
+    expect(await player.play(ir), isTrue);
+    return (player, engine);
+  }
+
+  /// 引擎时刻升序的全部调度时间。
+  List<double> sortedTimes(FakeEngine engine) => [
+        for (final (at, _) in engine.scheduleLog) at.inMicroseconds / 1e6
+      ]..sort();
+
+  test('sample 打点口径：弱起谱（首小节 1/4）按 4/4 算——灯排 4 盏、预备拍 4 声',
+      () async {
+    final (player, engine) = await playMixed(first: '1/4', fullBars: 2);
+    expect(player.tickPerBar.value, 4, reason: '灯排应是 4 盏，不是 1 盏');
+    // 起播时先打一小节预备拍（引擎时刻 0–3s），音乐从 4s 起；tempo 60
+    // 下 4/4 每秒一声。
+    expect(sortedTimes(engine).take(4).toList(),
+        [0, 1, 2, 3].map((t) => closeTo(t, 1e-6)).toList(),
+        reason: '预备拍应打满一小节 4 声');
+    await player.stop();
+  });
+
+  test('sample 打点口径：只有一小节完整的弱起练习曲也取 4/4', () async {
+    // 弱起小节 1 拍、完整小节 4 拍：按小节个数数是 1:1 并列，按占时算
+    // 完整小节胜出。
+    final (player, engine) = await playMixed(first: '1/4', fullBars: 1);
+    expect(player.tickPerBar.value, 4);
+    expect(sortedTimes(engine).take(4).toList(),
+        [0, 1, 2, 3].map((t) => closeTo(t, 1e-6)).toList());
+    await player.stop();
+  });
+
+  test('sample 打点口径：首小节 12/8、其余 4/4——预备拍按 4/4 每秒一声', () async {
+    // 12/8 和 4/4 都是每小节 4 个音乐拍，但 12/8 的音乐拍长 1.5 个四分拍：
+    // 按拍数混在一起统计的话，拍长会错取成 1.5 秒一声。
+    final (player, engine) = await playMixed(first: '12/8', fullBars: 3);
+    expect(player.tickPerBar.value, 4);
+    expect(sortedTimes(engine).take(4).toList(),
+        [0, 1, 2, 3].map((t) => closeTo(t, 1e-6)).toList(),
+        reason: '预备拍应是 4/4 的拍长（1 秒一声），不是 12/8 的 1.5 秒');
+    await player.stop();
+  });
+
   test('staccato 短时值不被余振补齐（dsh P1-2）', () async {
     // 单小节单 staccato 四分音，同弦后续无事件 → natural = 1.2 > 0.48，
     // fixedDur 挡住补齐（此前被拉到 1.2s，"时值减半留空拍感"失效）。

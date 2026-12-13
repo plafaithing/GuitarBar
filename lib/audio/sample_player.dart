@@ -142,18 +142,61 @@ class SampleScorePlayer implements ScorePlayback {
     _jumpToLoopStart();
   }
 
-  /// 回到 A 点（调用方保证正在播放、未暂停、AB 成段）：打点开着且音源
-  /// 就绪时先按当前速度打一小节预备拍，否则直接从 A 点续播。
+  /// 回到 [seconds] 重新开始（没设 AB 段时的"整曲重播"）：暂停中先恢复
+  /// 播放，再直接从该点重来——不先按暂停点重排，那会排入一批立刻被切
+  /// 的音。
+  @override
+  void restartFrom(double seconds) {
+    if (!_playing) return;
+    // 暂停中：与 resume 同一套恢复步骤（解除暂停、保持设备运行、重来
+    // 之后重启两个计时器），只是起点由调用方给。
+    final resuming = _paused;
+    if (resuming) {
+      _paused = false;
+      _sound.setDeviceKeepAlive(true);
+    }
+    // "本次播放的第一次回 A"标记与从该点起播时一致：起播点在 AB 段内
+    // 才算第一次。整曲重播后第一次回到 A 点仍打预备拍（除非开了循环间
+    // 预备拍）。
+    final a = loopA, b = loopB;
+    _loopCountInDone = a != null && b != null && seconds >= a && seconds < b;
+    _restartAt(seconds, asLoopStart: false);
+    if (resuming) _startTimers();
+  }
+
+  /// 回到 A 点（调用方保证正在播放、未暂停、AB 成段）。
   void _jumpToLoopStart() {
     final a = loopA, b = loopB;
     if (a == null || b == null || b <= a) return;
+    _restartAt(a, asLoopStart: true);
+  }
+
+  /// 回到 [startRaw]（调用方保证正在播放、未暂停）：打点开着且音源就绪
+  /// 时先按当前速度打一小节预备拍，否则直接从该点续播。
+  ///
+  /// [asLoopStart]：这次算不算"本次播放的第一次回 A"（回 A 点算；之后
+  /// 回 A 不再补预备拍，除非开了循环间预备拍）。
+  void _restartAt(double startRaw, {required bool asLoopStart}) {
     final fullSec = _tickPerBar * _tickMusicBeatSeconds;
     if (tickMode.hasVisual && fullSec > 0) {
-      _loopCountInDone = true; // 这次预备拍就是本次播放的"第一次"
-      _beginCountIn(a, fullSec);
+      if (asLoopStart) _loopCountInDone = true;
+      _beginCountIn(startRaw, fullSec);
     } else {
-      _reanchor(a, keepPause: false);
+      _reanchor(startRaw, keepPause: false);
     }
+  }
+
+  /// 恢复 / 重播共用的收尾：重启调度与位置刷新两个计时器。
+  void _startTimers() {
+    _timer = Timer.periodic(const Duration(milliseconds: 50), (_) => onTick());
+    _posTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
+      if (_playing && !_paused) {
+        _publishPosition();
+        _updateTickBeat();
+        _advanceSlides();
+        _advanceVolumeRamps();
+      }
+    });
   }
 
   @override
@@ -937,8 +980,8 @@ class SampleScorePlayer implements ScorePlayback {
   /// 上次铺轨的 IR（播放中打开打点时重建时间轴用）。
   ScoreIr? _lastIr;
 
-  /// 全曲打点口径（音乐拍）：小节级拍号差异的谱，count-in 统一按首小节
-  /// 口径（绝大多数谱全曲同拍号）。
+  /// 全曲打点口径（音乐拍）：小节级拍号有差异的谱，统一按全曲**最常见**
+  /// 的小节拍号（并列取先出现的那种）。
   double _tickPerBar = 4;
   double _tickMusicBeatSeconds = 0;
 
@@ -958,12 +1001,33 @@ class SampleScorePlayer implements ScorePlayback {
         beatsOfMeasures: _beatsOfMeasures,
         beatSeconds: _beatSeconds);
     if (_tickTimeline.isEmpty) return;
-    final first = playbackOrderMeasures.first;
-    final perBar = metronomeBeatsPerBar(
-        ir.tracks.first.measures[first].timeSignature ?? '4/4');
+    // 口径取全曲占时最长的小节拍号，不能取第一小节：弱起的谱（第一小节
+    // 1/4、其余 4/4）按第一小节算，全曲只剩一拍——灯排只有一盏红点、
+    // 预备拍只打一声（2026-12-11 用户反馈）。占时按四分拍数累计（不是
+    // 数小节个数）：只有一小节完整的弱起练习曲也取完整小节的拍号。按
+    // 拍号统计而不是按拍数：12/8 和 4/4 都是 4 拍，但音乐拍长不同。
+    final measures = ir.tracks.first.measures;
+    String sigOf(int k) =>
+        measures[k].timeSignature ?? ir.timeSignature;
+    final weight = <String, double>{};
+    for (var k = 0; k < measures.length; k++) {
+      weight[sigOf(k)] = (weight[sigOf(k)] ?? 0) + _beatsOfMeasures[k];
+    }
+    final signature = weight.entries
+        .reduce((a, b) => b.value > a.value ? b : a)
+        .key;
+    final perBar = metronomeBeatsPerBar(signature);
+    // 音乐拍长用这种拍号的小节来换算（四分拍数 ÷ 每小节音乐拍数）。
+    var model = 0;
+    for (var k = 0; k < measures.length; k++) {
+      if (sigOf(k) == signature) {
+        model = k;
+        break;
+      }
+    }
     _tickPerBar = perBar.toDouble();
     _tickMusicBeatSeconds =
-        _beatsOfMeasures[first] / perBar * _beatSeconds;
+        _beatsOfMeasures[model] / perBar * _beatSeconds;
     tickPerBar.value = perBar;
   }
 
@@ -1437,15 +1501,7 @@ class SampleScorePlayer implements ScorePlayback {
     } else {
       _reanchor(_pausedAt, keepPause: false);
     }
-    _timer = Timer.periodic(const Duration(milliseconds: 50), (_) => onTick());
-    _posTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
-      if (_playing && !_paused) {
-        _publishPosition();
-        _updateTickBeat();
-        _advanceSlides();
-        _advanceVolumeRamps();
-      }
-    });
+    _startTimers();
   }
 
   @override

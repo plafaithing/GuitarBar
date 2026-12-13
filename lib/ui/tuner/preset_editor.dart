@@ -234,10 +234,10 @@ class _PresetEditorState extends State<PresetEditor> {
                     contentPadding: const EdgeInsets.symmetric(
                         horizontal: 12, vertical: 12),
                     border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: BorderRadius.circular(10),
                         borderSide: BorderSide(color: p.controlBorder)),
                     enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: BorderRadius.circular(10),
                         borderSide: BorderSide(color: p.controlBorder)),
                   ),
                   style: TextStyle(fontSize: 15, color: p.ink),
@@ -322,7 +322,7 @@ class _PresetEditorState extends State<PresetEditor> {
         padding: const EdgeInsets.symmetric(horizontal: 12),
         decoration: BoxDecoration(
           color: p.ground,
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(10),
           border: Border.all(color: p.controlBorder),
         ),
         child: Text(_picked[i].name,
@@ -347,10 +347,10 @@ class _PresetEditorState extends State<PresetEditor> {
               contentPadding:
                   const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: BorderRadius.circular(10),
                   borderSide: BorderSide(color: p.controlBorder)),
               enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: BorderRadius.circular(10),
                   borderSide: BorderSide(color: p.controlBorder)),
             ),
             style: TextStyle(
@@ -399,7 +399,7 @@ class _PresetEditorState extends State<PresetEditor> {
             foregroundColor: p.ground,
             minimumSize: const Size(88, 40),
             shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(8)),
+                borderRadius: BorderRadius.circular(10)),
           ),
           child: const Text('保存'),
         ),

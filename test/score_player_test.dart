@@ -340,6 +340,21 @@ void main() {
     await player.stop();
   });
 
+  test('KS restartFrom（没设 AB 段时的整曲重播）：播放中直接定位；暂停中先恢复再定位',
+      () async {
+    final engine = FakeEngine();
+    final player = ScorePlayer(engine);
+    await player.load(_score(20));
+    await player.start();
+    player.restartFrom(3);
+    expect(engine.lastSeek, const Duration(seconds: 3), reason: '播放中：回到指定位置');
+    player.pause();
+    player.restartFrom(0);
+    expect(player.paused, isFalse, reason: '暂停中：先恢复播放');
+    expect(engine.lastSeek, Duration.zero, reason: '再回到曲首');
+    await player.stop();
+  });
+
   test('pause/resume 空操作守卫：未播放/重复调用不触引擎', () async {
     final engine = FakeEngine();
     final player = ScorePlayer(engine);

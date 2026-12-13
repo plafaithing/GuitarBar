@@ -16,6 +16,7 @@ import '../state/tuning_state.dart';
 import 'gbar_background.dart';
 import 'profile/profile_page.dart';
 import 'theme.dart';
+import 'tip_bar.dart';
 import 'toolbox/toolbox_page.dart';
 import 'tuner/tuner_page.dart';
 
@@ -112,7 +113,7 @@ class _RootPageState extends State<RootPage> with WindowListener {
       hardExit(); // exit(0) 会挂在 native 终止序列（见 hard_exit.dart），必须强杀
     }, null));
     try {
-      await PracticeTimer.I.stop(note: '应用关闭时自动保存')
+      await PracticeTimer.I.stop(note: PracticeTimer.autoSaveNote)
           .timeout(const Duration(milliseconds: 800));
       _closeLog('close: practice-timer saved');
     } catch (_) {
@@ -173,86 +174,142 @@ class _RootPageState extends State<RootPage> with WindowListener {
             ),
           ),
       ]);
-      return Scaffold(
-        backgroundColor: Colors.transparent,
-        appBar: wide
-            ? null
-            : AppBar(
-                title: Text(_titles[_tab]),
-                // 顶栏练习计时 chip：仅窄屏（有 AppBar）且计时中显示；
-                // 宽屏无 AppBar，计时在个人中心页内可见。
-                actions: [
-                  Consumer<PracticeTimer>(builder: (_, t, _) {
-                    if (!t.running) return const SizedBox.shrink();
-                    return Padding(
-                      padding: const EdgeInsets.only(right: 16),
-                      child: Center(
-                        child: Text(
-                          '${t.elapsedSeconds ~/ 60}:${(t.elapsedSeconds % 60).toString().padLeft(2, '0')}',
-                          style: TextStyle(
-                              fontSize: 16,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                              color: context.palette.ink),
-                        ),
-                      ),
-                    );
-                  }),
-                ],
+      if (wide) {
+        // 宽屏：侧栏放在页面框架外面，底部的提示条只出现在右侧内容区，
+        // 不会横过来盖住侧栏底部的练习计时卡。光晕背景在最外层，侧栏和
+        // 内容区共用同一张背景。
+        return GbarBackground(
+          child: Row(children: [
+            // 侧栏不在 Scaffold 里，自己包一层 Material：主题的默认文字样式
+            // 由 Material 提供，少了它侧栏里的文字会退回系统默认字体。
+            Material(
+              type: MaterialType.transparency,
+              child: _SideNav(
+                titles: _titles,
+                icons: _icons,
+                activeIcons: _activeIcons,
+                activeIndex: _tab,
+                collapsed: _collapsed,
+                onSelect: _selectTab,
+                onToggleCollapse: _toggleCollapsed,
               ),
-        body: GbarBackground(
-          // v2 统一背景（光晕）只在此画一次；子页 Scaffold 全透明。
-          child: wide
-              ? Row(children: [
-                  _SideNav(
-                    titles: _titles,
-                    icons: _icons,
-                    activeIcons: _activeIcons,
-                    activeIndex: _tab,
-                    collapsed: _collapsed,
-                    onSelect: _selectTab,
-                    onToggleCollapse: _toggleCollapsed,
+            ),
+            Expanded(
+              // 三个页签常驻保活，宽窄两种模式共用这一份 body。
+              child: Scaffold(
+                backgroundColor: Colors.transparent,
+                body: body,
+              ),
+            ),
+          ]),
+        );
+      }
+      return GbarBackground(
+        // 光晕包在 Scaffold 外层：窄屏的顶栏、底栏与内容区贯通，不再被
+        // 截断成实色带。
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          appBar: AppBar(
+            title: Text(_titles[_tab]),
+            // 顶栏的练习计时按钮：窄屏（有顶栏）下任何页签都能一键开始 /
+            // 停止；宽屏没有顶栏，计时在侧栏底部的计时卡上。
+            actions: const [_AppBarTimerButton()],
+          ),
+          body: body,
+          bottomNavigationBar: Container(
+            // 与宽屏侧栏同款分隔语言：顶部 1px 发丝线。
+            decoration: BoxDecoration(
+              border: Border(top: BorderSide(color: context.palette.border)),
+            ),
+            child: NavigationBar(
+              selectedIndex: _tab,
+              onDestinationSelected: _selectTab,
+              destinations: [
+                for (var i = 0; i < _titles.length; i++)
+                  NavigationDestination(
+                    icon: Icon(_icons[i]),
+                    // 选中态与侧栏同款的琥珀药丸描边（主题的指示器只画
+                    // 底色，画不了边框）；轮廓字形换成填充字形。
+                    selectedIcon: _PillBorder(child: Icon(_activeIcons[i])),
+                    label: _titles[i],
                   ),
-                  Expanded(child: body),
-                ])
-              : body,
+              ],
+            ),
+          ),
         ),
-        bottomNavigationBar: wide
-            ? null
-            : Container(
-                // 与宽屏侧栏同款分隔语言：地色底栏 + 顶部 1px 发丝线。
-                decoration: BoxDecoration(
-                  border: Border(
-                      top: BorderSide(color: context.palette.border)),
-                ),
-                child: NavigationBar(
-                  selectedIndex: _tab,
-                  onDestinationSelected: _selectTab,
-                  destinations: const [
-                    NavigationDestination(
-                      icon: Icon(Icons.music_note_outlined),
-                      selectedIcon: Icon(Icons.music_note),
-                      label: '调音器',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.home_repair_service_outlined),
-                      selectedIcon: Icon(Icons.home_repair_service),
-                      label: '工具箱',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.person_outline),
-                      selectedIcon: Icon(Icons.person),
-                      label: '个人中心',
-                    ),
-                  ],
-                ),
-              ),
+      );
+    });
+  }
+}
+
+/// 底栏选中项的药丸描边：与主题画的琥珀底（64×32、圆角 10）重合，补上
+/// 1px 边线，和宽屏侧栏的选中药丸同款。
+class _PillBorder extends StatelessWidget {
+  const _PillBorder({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final dataHue = context.palette.dataHue;
+    return Container(
+      width: 64,
+      height: 32,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: dataHue.withValues(alpha: 0.28)),
+      ),
+      child: Center(child: child),
+    );
+  }
+}
+
+/// 窄屏顶栏的练习计时按钮（宽屏侧栏底部有同款的计时卡）：没计时的时候
+/// 是"开始练习"，计时中是"停止 + 已练时长"，任何页签都能一键启停。
+class _AppBarTimerButton extends StatelessWidget {
+  const _AppBarTimerButton();
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    // 窗口很窄时缩短文字，不把左边的页签标题挤出去。
+    final compact = MediaQuery.sizeOf(context).width < 400;
+    return Consumer<PracticeTimer>(builder: (_, t, _) {
+      final mmss =
+          '${t.elapsedSeconds ~/ 60}:${(t.elapsedSeconds % 60).toString().padLeft(2, '0')}';
+      return Padding(
+        padding: const EdgeInsets.only(right: 8),
+        child: TextButton.icon(
+          key: const Key('appbar-timer'),
+          onPressed: () => unawaited(
+              t.running ? stopPracticeWithTip(context, t) : t.start()),
+          style: TextButton.styleFrom(
+            minimumSize: const Size(0, 34),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            // 计时中：琥珀微光底，和选中态的导航药丸同一种语言。
+            backgroundColor:
+                t.running ? p.dataHue.withValues(alpha: 0.12) : null,
+            side: t.running
+                ? BorderSide(color: p.dataHue.withValues(alpha: 0.36))
+                : BorderSide.none,
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10)),
+          ),
+          icon: Icon(t.running ? Icons.stop : Icons.play_arrow,
+              size: 18, color: t.running ? p.dataHue : p.ink),
+          label: Text(t.running ? mmss : (compact ? '练习' : '开始练习'),
+              style: TextStyle(
+                  fontSize: 14,
+                  color: p.ink,
+                  fontFeatures: const [FontFeature.tabularFigures()])),
+        ),
       );
     });
   }
 }
 
 /// 宽屏左侧导航（Open 平面）：展开 205px / 收起 56px 图标栏，右缘 1px 发丝线；
-/// 导航块在剩余空间垂直居中，底部预留练习计时器位。
+/// 导航块在剩余空间垂直居中，底部是练习计时卡。
 class _SideNav extends StatelessWidget {
   const _SideNav({
     required this.titles,
@@ -298,7 +355,11 @@ class _SideNav extends StatelessWidget {
               ]),
             ),
           ),
-          // 底部为练习计时器预留位（Task 17 填充）。
+          // 底部练习计时卡：任意页面都能一键开始 / 停止练习计时。
+          Padding(
+            padding: EdgeInsets.fromLTRB(collapsed ? 8 : 12, 0, collapsed ? 8 : 12, 16),
+            child: _TimerCard(collapsed: collapsed),
+          ),
         ],
       ),
     );
@@ -310,14 +371,18 @@ class _SideNav extends StatelessWidget {
       child: Row(children: [
         const _PickMark(),
         const SizedBox(width: 8),
-        Text(
-          'GuitarBar',
-          style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: context.palette.ink),
+        // 标题占满图标钮之外的空间：窗口很窄或字体偏宽时省略，不溢出。
+        Expanded(
+          child: Text(
+            'GuitarBar',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+                color: context.palette.ink),
+          ),
         ),
-        const Spacer(),
         IconButton(
           tooltip: '收起侧栏',
           onPressed: onToggleCollapse,
@@ -346,10 +411,47 @@ class _SideNav extends StatelessWidget {
   }
 }
 
-/// 导航行：36px 高、38px 节距；选中项灰药丸（activePill），未选中项无底色坐在
-/// 地色上。展开态图标 20 + 标签 18/400，收起态 36×36 药丸仅 20px 图标（Tooltip
-/// 供悬停提示、Semantics 保留名称）；选中另加填充字形与标签提亮，图标色恒为
-/// muted（形状变化不加色彩信号）。
+/// 侧栏底部的练习计时卡：展开态是一行按钮（没计时 = 开始练习，计时中 =
+/// 停止 + 已练时长）；收起态只剩图标按钮，时长放在悬停提示里。
+class _TimerCard extends StatelessWidget {
+  const _TimerCard({required this.collapsed});
+
+  final bool collapsed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Consumer<PracticeTimer>(builder: (_, t, _) {
+      final mmss = '${t.elapsedSeconds ~/ 60}:${(t.elapsedSeconds % 60).toString().padLeft(2, '0')}';
+      final label = t.running ? '停止 $mmss' : '开始练习';
+      // 停止时不足 30 秒的提示与顶栏按钮、个人中心共用同一个函数：只在
+      // 这里提示一次。
+      void onPressed() => unawaited(
+          t.running ? stopPracticeWithTip(context, t) : t.start());
+      if (collapsed) {
+        return IconButton(
+          tooltip: label,
+          onPressed: onPressed,
+          icon: Icon(t.running ? Icons.stop_circle_outlined : Icons.play_circle_outline),
+        );
+      }
+      return SizedBox(
+        width: double.infinity,
+        child: OutlinedButton.icon(
+          key: const Key('side-nav-timer'),
+          onPressed: onPressed,
+          icon: Icon(t.running ? Icons.stop : Icons.play_arrow, size: 18),
+          label: Text(label,
+              style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
+        ),
+      );
+    });
+  }
+}
+
+/// 导航行：36px 高、38px 节距；选中项琥珀微光药丸（圆角 10，与底栏选中
+/// 指示器同款），未选中项无底色坐在地色上。展开态图标 20 + 标签 18/400，
+/// 收起态 36×36 药丸仅 20px 图标（Tooltip 供悬停提示、Semantics 保留名称）；
+/// 选中另加填充字形与标签提亮，图标色恒为 muted（形状变化不加色彩信号）。
 class _NavItem extends StatelessWidget {
   const _NavItem({
     required this.title,
@@ -375,21 +477,21 @@ class _NavItem extends StatelessWidget {
     Widget child = Container(
       // v2 选中态：dataHue 微光药丸（透明底 + 光晕装饰语言），替代原灰药丸。
       decoration: BoxDecoration(
-        color: selected ? p.dataHue.withValues(alpha: 0.10) : Colors.transparent,
-        borderRadius: BorderRadius.circular(8),
+        color: selected ? p.dataHue.withValues(alpha: 0.12) : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
         border: selected
             ? Border.all(color: p.dataHue.withValues(alpha: 0.28))
             : null,
       ),
       child: Material(
         color: Colors.transparent,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(10),
         child: Semantics(
           label: collapsed ? title : null,
           selected: selected,
           button: true,
           child: InkWell(
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(10),
             onTap: onTap,
             child: SizedBox(
               height: 36,
