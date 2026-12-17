@@ -8,6 +8,7 @@ import '../../core/stats.dart';
 import '../../data/backup.dart';
 import '../../data/database.dart';
 import '../../state/practice_timer.dart';
+import '../../state/shortcut_settings.dart';
 import '../../state/theme_settings.dart';
 import '../../ui/theme.dart';
 import '../../ui/tip_bar.dart';
@@ -164,6 +165,8 @@ class _ProfilePageState extends State<ProfilePage> {
                 // 时随时要调的，放在曲谱页的播放条上（同一份设置）。
               ],
             )),
+            const SizedBox(height: 24),
+            _shortcutsPanel(p),
             const SizedBox(height: 24),
             _dataPanel(p),
           ],
@@ -749,5 +752,146 @@ class _ProfilePageState extends State<ProfilePage> {
         child: child,
       );
 
+  /// 曲谱详情页快捷键（2026-12-16 用户需求：可改键 + 多设备各自绑定）。
+  /// 键帽点按进入"按下新按键"捕获；Esc 固定不可改；撞键拒绝并提示。
+  Widget _shortcutsPanel(GuitarBarPalette p) {
+    final sc = context.watch<ShortcutSettings?>();
+    final bindings = sc?.bindings ?? kDefaultScoreShortcuts;
+    return _panel(
+        p,
+        Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Expanded(
+                child: Text('曲谱详情页快捷键',
+                    style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w500,
+                        color: p.ink))),
+            if (sc != null)
+              TextButton(
+                onPressed: sc.reset,
+                child: const Text('恢复默认'),
+              ),
+          ]),
+          const SizedBox(height: 2),
+          Text('点键帽改键；在曲谱页直接按键生效，输入框 / 对话框里不抢按键。'
+              '绑定按设备各自保存。',
+              style: TextStyle(fontSize: 12, color: p.muted)),
+          const SizedBox(height: 12),
+          for (final a in ScoreShortcut.values)
+            _shortcutRow(p, a, bindings[a]!, sc),
+        ]));
+  }
+
+  Widget _shortcutRow(GuitarBarPalette p, ScoreShortcut a,
+      LogicalKeyboardKey key, ShortcutSettings? sc) {
+    final editable = sc != null && a != ScoreShortcut.escape;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Material(
+          color: p.surface,
+          borderRadius: BorderRadius.circular(6),
+          child: InkWell(
+            key: Key('shortcut-key-${a.name}'),
+            borderRadius: BorderRadius.circular(6),
+            onTap: editable ? () => _rebind(a) : null,
+            child: Container(
+              constraints: const BoxConstraints(minWidth: 64),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: p.controlBorder),
+              ),
+              child: Text(scoreKeyLabel(key),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                      fontSize: 12,
+                      color: editable ? p.ink : p.muted,
+                      fontFeatures: const [FontFeature.tabularFigures()])),
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+            child: Padding(
+          padding: const EdgeInsets.only(top: 3),
+          child: Text(kScoreShortcutDesc[a]!,
+              style: TextStyle(fontSize: 13, color: p.muted)),
+        )),
+      ]),
+    );
+  }
+
+  Future<void> _rebind(ScoreShortcut a) async {
+    final sc = context.read<ShortcutSettings?>();
+    if (sc == null) return;
+    final key = await showDialog<LogicalKeyboardKey>(
+      context: context,
+      builder: (_) => _CaptureKeyDialog(action: a),
+    );
+    if (key == null || !mounted) return;
+    final conflict = await sc.rebind(a, key);
+    if (!mounted) return;
+    if (conflict != null) {
+      ScaffoldMessenger.of(context).showSnackBar(tipBar(Text(
+          '「${scoreKeyLabel(key)}」已用于「${kScoreShortcutDesc[conflict]}」，未更改')));
+    }
+  }
+
   String _mmss(int s) => '${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
+}
+
+/// "按下新按键"捕获对话框：焦点自持，下一个非修饰键即结果；Esc 取消。
+class _CaptureKeyDialog extends StatefulWidget {
+  const _CaptureKeyDialog({required this.action});
+  final ScoreShortcut action;
+
+  @override
+  State<_CaptureKeyDialog> createState() => _CaptureKeyDialogState();
+}
+
+class _CaptureKeyDialogState extends State<_CaptureKeyDialog> {
+  static final _modifiers = <LogicalKeyboardKey>{
+    LogicalKeyboardKey.shiftLeft,
+    LogicalKeyboardKey.shiftRight,
+    LogicalKeyboardKey.controlLeft,
+    LogicalKeyboardKey.controlRight,
+    LogicalKeyboardKey.altLeft,
+    LogicalKeyboardKey.altRight,
+    LogicalKeyboardKey.metaLeft,
+    LogicalKeyboardKey.metaRight,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return AlertDialog(
+      title: Text('改键：${kScoreShortcutDesc[widget.action]}'),
+      content: Focus(
+        autofocus: true,
+        onKeyEvent: (node, e) {
+          if (e is! KeyDownEvent) return KeyEventResult.handled;
+          final k = e.logicalKey;
+          if (k == LogicalKeyboardKey.escape) {
+            Navigator.pop(context);
+            return KeyEventResult.handled;
+          }
+          // 纯修饰键不算绑定，继续等下一个键。
+          if (_modifiers.contains(k)) return KeyEventResult.handled;
+          Navigator.pop(context, k);
+          return KeyEventResult.handled;
+        },
+        child: SizedBox(
+          width: 280,
+          child: Text('按下新按键（Esc 取消）',
+              style: TextStyle(fontSize: 14, color: p.muted)),
+        ),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context), child: const Text('取消')),
+      ],
+    );
+  }
 }

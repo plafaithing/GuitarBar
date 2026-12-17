@@ -6,23 +6,34 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../data/database.dart';
+import '../music/builtin_tunings.dart';
+import '../music/note.dart';
 import 'gp34_parser.dart';
+import 'practice_state.dart';
 import 'score_ir.dart';
 import 'gp5_parser.dart';
 import 'gtp12_parser.dart';
 import 'gtp_parser.dart';
 import 'image_normalize.dart';
+import 'ocr_text.dart';
+import 'pdf_meta_parser.dart';
 import 'pdf_raster.dart';
 import 'score_files.dart';
 
 /// 曲谱库门面：DB 行 + 文件层的组合操作。UI 只经此访问曲谱。
 class ScoreRepository {
-  ScoreRepository(this._db, this.files, {PdfRasterizer? rasterizer})
-      : rasterizer = rasterizer ?? const PdfRasterizer();
+  ScoreRepository(this._db, this.files,
+      {PdfRasterizer? rasterizer, OcrBackend? ocr})
+      : rasterizer = rasterizer ?? const PdfRasterizer(),
+        ocr = ocr ?? createOcrBackend();
 
   final AppDatabase _db;
   final ScoreFiles files;
   final PdfRasterizer rasterizer;
+
+  /// 页面文字识别后端（分平台：Windows 系统 OCR；其他平台暂不可用，
+  /// 见 lib/core/score/ocr_text.dart）。测试注入假实现。
+  final OcrBackend ocr;
 
   /// 默认路径工厂：曲谱根 = `<数据根>/scores`（2026-11-03 迁移，与
   /// SQLite 共用 resolveDataRoot 的候选链与兜底——Defender 对无签名
@@ -167,9 +178,16 @@ class ScoreRepository {
           .write(ScoresCompanion(sourcePath: Value(rel)));
       if (isPdf) {
         await files.savePagePngs(id, await rasterizer.renderPages(source));
+        // PDF 首页文字离线预填（V1.4 规格 3.3 第 2 条）：先读文字层，
+        // 文字层为空 / 认不出（转曲、扫描件）再用系统 OCR 兜底。
+        // 识别不到、读取失败都静默留空，不影响导入本身。
+        await _prefillSheetMeta(id, pdfSource: source);
       } else {
         await files.savePagePngs(
             id, [await normalizeImage(await source.readAsBytes())]);
+        // 图片谱同样自动预填（2026-12-15 用户定：图片谱与 PDF 一致，
+        // 只走 OCR；识别不到不填）。
+        await _prefillSheetMeta(id);
       }
       return await (_db.select(_db.scores)..where((s) => s.id.equals(id)))
           .getSingle();
@@ -179,6 +197,159 @@ class ScoreRepository {
       await files.delete(id);
       rethrow;
     }
+  }
+
+  /// 解析 PDF 首页文字用的已知调弦表（预设名 → 音名序列，低音弦到高音
+  /// 弦）：内置 + 用户自定义（TuningPresets 表）。音名统一走 Note.name
+  ///（升号写法）——与 findPreset 的匹配口径一致，预填后曲谱库才能直接
+  /// 显示预设名。单个脏行跳过，不打断（TuningState.load 同款容错）。
+  Future<Map<String, String>> _knownTunings() async {
+    final rows = await _db.select(_db.tuningPresets).get();
+    final map = <String, String>{
+      for (final t in builtinTunings)
+        t.name: t.strings.map((n) => n.name).join(','),
+    };
+    for (final r in rows) {
+      try {
+        map[r.name] = r.notes.split(',').map(Note.parse).map((n) => n.name).join(',');
+      } on ArgumentError {
+        // 非法音名行：跳过。
+      }
+    }
+    return map;
+  }
+
+  /// 识别 [id] 曲谱首页的调弦 / 变调夹 / 速度并写回那一行（没识别到的项
+  /// 不动）。两条通道依次尝试（2026-12-15 用户定）：
+  /// 1. PDF 文字层（[pdfSource] 非空时）：电子排版 PDF 直接读文字；
+  /// 2. 系统 OCR：文字层缺项（为空 / 只认到一部分）或图片谱时，把首页
+  ///    页图放大后交给平台 OCR（Windows 系统 OCR；其他平台暂不可用），
+  ///    **逐字段补缺**（2026-12-15 走查 D6：文字层只命中一个预设名时
+  ///    不能再整体跳过 OCR，否则缺失项永远补不上）。
+  /// 写入前重读该行、只写仍为空的字段（走查 D9：OCR 要跑几秒，期间
+  /// 用户可能在参数卡里手改，不能被识别结果覆盖）。任何失败返回 false，
+  /// 不抛错。
+  Future<bool> _prefillSheetMeta(int id, {File? pdfSource}) async {
+    try {
+      final known = await _knownTunings();
+      PdfMeta? meta;
+      if (pdfSource != null) {
+        final text = await rasterizer.firstPageText(pdfSource);
+        if (text != null) meta = parsePdfMeta(text, knownTunings: known);
+      }
+      if (meta == null ||
+          meta.tuning == null ||
+          meta.capo == null ||
+          meta.bpm == null) {
+        // 能力不可用就直接跳过 OCR——不读页图、不起识别（也避免纯 Dart
+        // 测试环境里异步文件 IO 与清理竞争）。
+        if (await ocr.isAvailable()) {
+          final page = await _firstPagePng(id);
+          if (page != null) {
+            final ocrText = await recognizePageText(ocr, page);
+            if (ocrText != null) {
+              final ocrMeta = parsePdfMeta(ocrText, knownTunings: known);
+              if (ocrMeta != null) {
+                meta = PdfMeta(
+                  tuning: meta?.tuning ?? ocrMeta.tuning,
+                  capo: meta?.capo ?? ocrMeta.capo,
+                  bpm: meta?.bpm ?? ocrMeta.bpm,
+                );
+              }
+            }
+          }
+        }
+      }
+      if (meta == null) return false;
+      // 重读：只补仍为空的字段（不覆盖用户在识别期间的手动设置）。
+      final row = await getScore(id);
+      if (row == null) return false;
+      final tuning = (row.tuning == null || row.tuning!.isEmpty)
+          ? meta.tuning
+          : null;
+      final capo = row.capo == null ? meta.capo : null;
+      final bpm = row.bpm == null ? meta.bpm : null;
+      if (tuning == null && capo == null && bpm == null) return false;
+      await (_db.update(_db.scores)..where((s) => s.id.equals(id))).write(
+          ScoresCompanion(
+              tuning: tuning == null ? const Value.absent() : Value(tuning),
+              capo: capo == null ? const Value.absent() : Value(capo),
+              bpm: bpm == null ? const Value.absent() : Value(bpm)));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 首页页图字节（页图不存在 / 读取失败返回 null）。异步读：页图有
+  /// 几 MB，同步读会在界面线程上卡一下（2026-12-15 走查 D12）。
+  Future<Uint8List?> _firstPagePng(int id) async {
+    final pages = files.pagePngs(id);
+    if (pages.isEmpty) return null;
+    try {
+      return await pages.first.readAsBytes();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 曲谱当前的自动识别结果提示（导入后给用户看的核对文案）：
+  /// - 识别到至少一项 → "已自动识别：调弦 X · Capo N · 120 BPM（请核对）"；
+  /// - PDF / 图片谱一项都没识别到 → 未识别到（区分"本机没有 OCR 能力"
+  ///   与"识别了但没认出来"，2026-12-15 走查 Q8）；
+  /// - GTP 谱（无需识别）返回 null；曲谱不存在/读失败也返回 null。
+  Future<String?> prefillHint(int id) async {
+    try {
+      final s = await getScore(id);
+      if (s == null) return null;
+      if (s.sourceType != 'pdf' && s.sourceType != 'image') return null;
+      final parts = <String>[];
+      final tuning = s.tuning;
+      if (tuning != null && tuning.isNotEmpty) {
+        var label = tuning.split(',').join('-');
+        final known = await _knownTunings();
+        for (final e in known.entries) {
+          if (e.value == tuning) {
+            label = e.key;
+            break;
+          }
+        }
+        parts.add('调弦 $label');
+      }
+      if (s.capo != null && s.capo! > 0) parts.add('Capo ${s.capo}');
+      if (s.bpm != null) parts.add('${s.bpm} BPM');
+      if (parts.isEmpty) {
+        final available = await ocr.isAvailable();
+        return available
+            ? '未识别到调弦 / 速度，可打开曲谱在参数卡里补充'
+            : '本机未启用文字识别，调弦 / 速度可在曲谱参数卡里补充';
+      }
+      return '已自动识别：${parts.join(' · ')}（请核对）';
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 对尚未设置调弦和速度的 PDF / 图片曲谱尝试一次首页识别与预填
+  /// （V1.4 规格 3.3 第 2 条：详情页打开"首次打开且无调弦记录"的谱时
+  /// 兜底调用；2026-12-15 扩展到图片谱——图片谱导入识别失败后也要有
+  /// 补漏入口，与 PDF 对等，见走查 D8）。返回是否写入了至少一项；
+  /// 曲谱不存在 / 非 PDF 与图片 / 已设置过（tuning 或 bpm 任一非空，
+  /// 不覆盖既有设置）/ 源文件缺失 / 识别失败都返回 false，不抛错。
+  Future<bool> tryPrefillSheetMeta(int id) async {
+    final row = await (_db.select(_db.scores)..where((s) => s.id.equals(id)))
+        .getSingleOrNull();
+    if (row == null) return false;
+    if (row.sourceType != 'pdf' && row.sourceType != 'image') return false;
+    if ((row.tuning != null && row.tuning!.isNotEmpty) || row.bpm != null) {
+      return false;
+    }
+    File? source;
+    if (row.sourceType == 'pdf') {
+      source = files.sourceFile(id, row.sourcePath);
+      if (!source.existsSync()) return false;
+    }
+    return _prefillSheetMeta(id, pdfSource: source);
   }
 
   /// 解析器版本升级后的重解析（2026-11-25）：GTP 系谱 ir.version 落后
@@ -311,6 +482,9 @@ class ScoreRepository {
         pages.add(await normalizeImage(await f.readAsBytes()));
       }
       await files.savePagePngs(id, pages);
+      // 图片合成谱同样自动预填（2026-12-15 走查 D7：这是图片谱最常见的
+      // 创建方式，此前只有单文件图片导入会识别）。
+      await _prefillSheetMeta(id);
       return await (_db.select(_db.scores)..where((s) => s.id.equals(id)))
           .getSingle();
     } catch (_) {
@@ -347,9 +521,14 @@ class ScoreRepository {
     await files.restoreFromRecycle(id);
   }
 
-  /// 彻底删除（回收站内真删：行 + 文件）。
+  /// 彻底删除（回收站内真删：行 + 文件 + 合集关联）。
   Future<void> purgeScore(int id) async {
-    await (_db.delete(_db.scores)..where((s) => s.id.equals(id))).go();
+    await _db.transaction(() async {
+      await (_db.delete(_db.scoreCollectionItems)
+            ..where((t) => t.scoreId.equals(id)))
+          .go();
+      await (_db.delete(_db.scores)..where((s) => s.id.equals(id))).go();
+    });
     await files.delete(id);
   }
 
@@ -372,6 +551,134 @@ class ScoreRepository {
       } catch (_) {}
     }
     return n;
+  }
+
+  // ---- 合集（2026-12-16 规格 1.1 / 2.x）：多对多分组 ----
+
+  /// 全部合集，按 sortOrder、name 排序（下拉菜单与曲单树顺序同源）。
+  Future<List<ScoreCollection>> listCollections() =>
+      (_db.select(_db.scoreCollections)
+            ..orderBy([
+              (c) => OrderingTerm.asc(c.sortOrder),
+              (c) => OrderingTerm.asc(c.name),
+            ]))
+          .get();
+
+  /// 新建合集（去首尾空白、非空、重名报错由 UI 提示）。sortOrder 接在末尾。
+  Future<ScoreCollection> createCollection(String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) throw ArgumentError('合集名称不能为空');
+    final dup = await (_db.select(_db.scoreCollections)
+          ..where((c) => c.name.equals(trimmed)))
+        .getSingleOrNull();
+    if (dup != null) throw ArgumentError('已有同名合集「$trimmed」');
+    final maxOrder = await (_db.selectOnly(_db.scoreCollections)
+          ..addColumns([_db.scoreCollections.sortOrder.max()]))
+        .map((r) => r.read(_db.scoreCollections.sortOrder.max()))
+        .getSingleOrNull();
+    final id = await _db.into(_db.scoreCollections).insert(
+        ScoreCollectionsCompanion.insert(
+            name: trimmed, sortOrder: Value((maxOrder ?? 0) + 1)));
+    return (_db.select(_db.scoreCollections)
+          ..where((c) => c.id.equals(id)))
+        .getSingle();
+  }
+
+  Future<void> renameCollection(int id, String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) throw ArgumentError('合集名称不能为空');
+    final dup = await (_db.select(_db.scoreCollections)
+          ..where((c) => c.name.equals(trimmed) & c.id.equals(id).not()))
+        .getSingleOrNull();
+    if (dup != null) throw ArgumentError('已有同名合集「$trimmed」');
+    await (_db.update(_db.scoreCollections)..where((c) => c.id.equals(id)))
+        .write(ScoreCollectionsCompanion(name: Value(trimmed)));
+  }
+
+  /// 删除合集：只删分组与关联，曲谱本身保留。
+  Future<void> deleteCollection(int id) async {
+    await _db.transaction(() async {
+      await (_db.delete(_db.scoreCollectionItems)
+            ..where((t) => t.collectionId.equals(id)))
+          .go();
+      await (_db.delete(_db.scoreCollections)..where((c) => c.id.equals(id)))
+          .go();
+    });
+  }
+
+  /// 按给定顺序重排合集 sortOrder（管理弹窗 ↑/↓ 后整体落库）。
+  Future<void> setCollectionOrder(List<int> idsInOrder) async {
+    await _db.transaction(() async {
+      for (var i = 0; i < idsInOrder.length; i++) {
+        await (_db.update(_db.scoreCollections)
+              ..where((c) => c.id.equals(idsInOrder[i])))
+            .write(ScoreCollectionsCompanion(sortOrder: Value(i)));
+      }
+    });
+  }
+
+  /// 在库曲谱 → 所属合集 id 列表（回收站曲谱不计）。
+  Future<Map<int, List<int>>> collectionIdsByScore() async {
+    final rows = await (_db.select(_db.scoreCollectionItems).join([
+      innerJoin(_db.scores, _db.scores.id.equalsExp(_db.scoreCollectionItems.scoreId)),
+    ])
+          ..where(_db.scores.deletedAt.isNull()))
+        .get();
+    final map = <int, List<int>>{};
+    for (final r in rows) {
+      final item = r.readTable(_db.scoreCollectionItems);
+      (map[item.scoreId] ??= []).add(item.collectionId);
+    }
+    return map;
+  }
+
+  /// 某合集内的在库曲谱 id（按关联 sortOrder、曲谱 id）。
+  Future<List<int>> scoreIdsInCollection(int collectionId) async {
+    final rows = await (_db.select(_db.scoreCollectionItems).join([
+      innerJoin(_db.scores, _db.scores.id.equalsExp(_db.scoreCollectionItems.scoreId)),
+    ])
+          ..where(_db.scoreCollectionItems.collectionId.equals(collectionId) &
+              _db.scores.deletedAt.isNull())
+          ..orderBy([OrderingTerm.asc(_db.scoreCollectionItems.sortOrder)]))
+        .get();
+    return [for (final r in rows) r.readTable(_db.scoreCollectionItems).scoreId];
+  }
+
+  /// 合集内在库曲数（菜单/管理弹窗计数）。
+  Future<int> collectionCount(int collectionId) async =>
+      (await scoreIdsInCollection(collectionId)).length;
+
+  /// 单曲归属整体替换（勾选弹窗保存）。
+  Future<void> setScoreCollections(int scoreId, Set<int> collectionIds) async {
+    await _db.transaction(() async {
+      await (_db.delete(_db.scoreCollectionItems)
+            ..where((t) => t.scoreId.equals(scoreId)))
+          .go();
+      for (final cid in collectionIds) {
+        await _db.into(_db.scoreCollectionItems).insert(
+            ScoreCollectionItemsCompanion.insert(
+                collectionId: cid, scoreId: scoreId));
+      }
+    });
+  }
+
+  Future<void> addScoresToCollection(
+      int collectionId, Iterable<int> scoreIds) async {
+    await _db.transaction(() async {
+      for (final sid in scoreIds) {
+        await _db.into(_db.scoreCollectionItems).insertOnConflictUpdate(
+            ScoreCollectionItemsCompanion.insert(
+                collectionId: collectionId, scoreId: sid));
+      }
+    });
+  }
+
+  Future<void> removeScoresFromCollection(
+      int collectionId, Iterable<int> scoreIds) async {
+    await (_db.delete(_db.scoreCollectionItems)
+          ..where((t) =>
+              t.collectionId.equals(collectionId) & t.scoreId.isIn(scoreIds.toList())))
+        .go();
   }
 
   /// 识谱结果回写（Task 11 用）。
@@ -409,6 +716,35 @@ class ScoreRepository {
   Future<void> setPinned(int id, bool pinned) async {
     await (_db.update(_db.scores)..where((s) => s.id.equals(id)))
         .write(ScoresCompanion(pinned: Value(pinned)));
+  }
+
+  /// 仅更新调弦列（V1.4 PDF/图片谱顶栏参数卡用；GTP 调弦由解析回写）：
+  /// 音名序列低音弦在前，逗号分隔；null = 清除（未设置调弦）。
+  Future<void> updateTuning(int id, String? tuning) async {
+    await (_db.update(_db.scores)..where((s) => s.id.equals(id))).write(
+        ScoresCompanion(
+            tuning: Value(tuning), updatedAt: Value(DateTime.now())));
+  }
+
+  /// 变调夹品位回写（V1.4）：null 或 0 = 无变调夹；1..12 由 UI 层限制。
+  Future<void> updateCapo(int id, int? capo) async {
+    await (_db.update(_db.scores)..where((s) => s.id.equals(id))).write(
+        ScoresCompanion(capo: Value(capo), updatedAt: Value(DateTime.now())));
+  }
+
+  /// 节拍器速度回写（非 GTP 曲谱用；30..240 由 UI 层限制）：null = 清除。
+  Future<void> updateBpm(int id, int? bpm) async {
+    await (_db.update(_db.scores)..where((s) => s.id.equals(id))).write(
+        ScoresCompanion(bpm: Value(bpm), updatedAt: Value(DateTime.now())));
+  }
+
+  /// 单曲练琴状态回写（V1.4 规格 2.2：倍速/AB 段/插针变更后防抖调用）。
+  /// 读取走 [getScore] 行上的 practiceStateJson + PracticeState.fromJson。
+  Future<void> savePracticeState(int id, PracticeState state) async {
+    await (_db.update(_db.scores)..where((s) => s.id.equals(id))).write(
+        ScoresCompanion(
+            practiceStateJson: Value(jsonEncode(state.toJson())),
+            updatedAt: Value(DateTime.now())));
   }
 
   /// 记一次打开（进入详情页并加载成功后调用）：曲谱库的"最近打开"区

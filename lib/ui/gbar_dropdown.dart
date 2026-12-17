@@ -12,6 +12,9 @@ class GbarDropdown<T> extends StatelessWidget {
     required this.items,
     required this.onChanged,
     this.hint,
+    // 按钮在定宽容器里（如紧凑参数卡）时打开：按钮内容随容器宽收拢，
+    // 否则 DropdownButton 按最宽菜单项取宽会横向溢出。
+    this.isExpanded = false,
   });
 
   final T? value;
@@ -20,6 +23,9 @@ class GbarDropdown<T> extends StatelessWidget {
 
   /// 没有选中值时显示的内容。
   final Widget? hint;
+
+  /// 按钮内容是否撑满容器宽（窄容器里防溢出）。
+  final bool isExpanded;
 
   @override
   Widget build(BuildContext context) {
@@ -37,6 +43,7 @@ class GbarDropdown<T> extends StatelessWidget {
           items: items,
           onChanged: onChanged,
           isDense: true,
+          isExpanded: isExpanded,
           // 沿用页面的默认字体：下拉会整体替换这里给的文字样式，不带上
           // 字体就会落到系统默认字体上。
           style: DefaultTextStyle.of(context).style

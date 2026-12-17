@@ -11,7 +11,11 @@ const _dadgad = 'D2,A2,D3,G3,A3,D4';
 const _rare = 'C#2,G#2,E3,G#3,B3,E4';
 
 Score _score(int id, String title,
-    {String type = 'gtp', String? tuning = _standard, bool playable = true}) {
+    {String type = 'gtp',
+    String? tuning = _standard,
+    bool playable = true,
+    int? capo,
+    int? bpm}) {
   final now = DateTime(2026, 12, 11);
   return Score(
       id: id,
@@ -25,7 +29,9 @@ Score _score(int id, String title,
       createdAt: now,
       updatedAt: now,
       pinned: false,
-      lastOpenedAt: null);
+      lastOpenedAt: null,
+      capo: capo,
+      bpm: bpm);
 }
 
 TuningState _tuning(AppDatabase db) => TuningState(db);
@@ -184,5 +190,35 @@ void main() {
     expect(scoreTypeLabel('gtp'), 'GTP');
     expect(scoreTypeLabel('pdf'), 'PDF');
     expect(scoreTypeLabel('image'), '图片');
+  });
+
+  group('PDF/图片谱的变调夹与速度展示（V1.4 3.3）', () {
+    test('GTP 保持原样不显示；Capo 0 = 无变调夹也不显示', () {
+      expect(capoBpmLabel(_score(1, 'g', type: 'gtp', capo: 2, bpm: 96)), '');
+      expect(capoBpmLabel(_score(2, 'p', type: 'pdf')), '');
+      expect(capoBpmLabel(_score(3, 'p', type: 'pdf', capo: 0)), '');
+      expect(capoBpmLabel(_score(4, 'p', type: 'pdf', capo: 2)), 'Capo 2');
+      expect(capoBpmLabel(_score(5, 'i', type: 'image', bpm: 96)), '96 BPM');
+      expect(capoBpmLabel(_score(6, 'p', type: 'pdf', capo: 2, bpm: 96)),
+          'Capo 2 · 96 BPM');
+    });
+
+    test('设置了调弦的 PDF 谱：调弦归属、下拉、搜索与 GTP 同通道', () {
+      final t = _tuning(db);
+      final pdf = _score(1, '预填 PDF', type: 'pdf', tuning: _dadgad, playable: false);
+      final ref = resolveTuning(pdf.tuning, t);
+      // 命中预设显示预设名。
+      expect(ref.label, 'DADGAD');
+      // 下拉：与 GTP 曲谱合在一起按曲数计数。
+      final gtp = _score(2, 'Twilight', tuning: _dadgad);
+      final scores = [pdf, gtp];
+      final refs = {for (final s in scores) s.id: resolveTuning(s.tuning, t)};
+      final menu = tuningMenuData(scores, refs);
+      expect([for (final o in menu.presets) (o.label, o.count)], [('DADGAD', 2)]);
+      // 搜索：调弦名（含音名片段）能搜到 PDF 谱。
+      final hay = searchHaystack(pdf, ref, pinyinKeys(pdf.title));
+      expect(matchesTokens(hay, splitTokens('dadgad')), isTrue);
+      expect(matchesTokens(hay, splitTokens('D2')), isTrue);
+    });
   });
 }

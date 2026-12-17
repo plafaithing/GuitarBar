@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/audio/score_player.dart';
 import 'package:guitarbar/audio/score_renderer.dart';
 import 'package:guitarbar/audio/sound_engine.dart';
+import 'package:guitarbar/core/score/score_ir.dart';
 
 /// SoundEngine 假体：统计调用并可控状态，不触 soloud。
 /// implements 门面需覆写全部 13 个成员。
@@ -390,5 +391,107 @@ void main() {
     expect(player.playing, isTrue);
     expect(player.paused, isFalse); // 旧暂停态不得泄漏到新一轮播放
     await player.stop();
+  });
+
+  // —— 变速不变调（2026-12-14 规格 2.1，全路径一致）——
+
+  test('KS 变速不变调：声部速率缩放时长、PitchShift 按 1/rate 反向补偿；未播放变速起播即生效',
+      () async {
+    final engine = FakeEngine();
+    final player = ScorePlayer(engine);
+    await player.load(_score(12.5));
+    await player.start();
+    for (final r in [0.5, 0.75, 1.5]) {
+      player.rate = r;
+      expect(engine.lastVoiceSpeed.values.last, closeTo(r, 1e-9),
+          reason: 'rate=$r 声部播放速率缩放发声时刻/时长');
+      expect(engine.lastPitchShift.values.last, closeTo(1.0 / r, 1e-9),
+          reason: 'rate=$r 音高按 1/rate 反向补偿——净音高与 1.0x 相同');
+    }
+    await player.stop();
+    // 未播放时变速：起播即生效（旧实现起播前的变速被丢弃）。
+    final engine2 = FakeEngine();
+    final player2 = ScorePlayer(engine2);
+    player2.rate = 0.5;
+    await player2.load(_score(10));
+    await player2.start();
+    expect(engine2.lastVoiceSpeed.values.last, closeTo(0.5, 1e-9));
+    expect(engine2.lastPitchShift.values.last, closeTo(2.0, 1e-9));
+    await player2.stop();
+  });
+
+  test('倍速调回 1.0：正在发声的声部恢复原速与中性补偿（2026-12-14 走查缺陷 1）',
+      () async {
+    final engine = FakeEngine();
+    final player = ScorePlayer(engine);
+    await player.load(_score(12.5));
+    await player.start();
+    player.rate = 0.75;
+    expect(engine.lastVoiceSpeed.values.last, closeTo(0.75, 1e-9));
+    // 0.75 → 1.0：旧实现在 1.0 早退不下发，声部停留在旧速度、补偿残留。
+    player.rate = 1.0;
+    expect(engine.lastVoiceSpeed.values.last, closeTo(1.0, 1e-9),
+        reason: '调回 1.0 也必须下发中性速率，否则声音仍按旧速度放');
+    expect(engine.lastPitchShift.values.last, closeTo(1.0, 1e-9),
+        reason: '1.0 的音高补偿是中性值');
+    await player.stop();
+  });
+
+  test('KS 渲染变速不变调：renderScore(rate) 波形逐样本一致、起音时刻按倍率缩放',
+      () {
+    // 单音谱：6 弦空弦 E2 在第 1 拍（KS 拨弦固定种子 → 波形可复现；
+    // 拨弦频率与 rate 无关，rate 只缩放拍距）。合成音的频率不变 =
+    // 波形逐样本一致（比频率估计更强的不变量）。
+    ScoreIr oneNote() => ScoreIr(
+          version: 1,
+          title: 't',
+          tempo: 60,
+          timeSignature: '4/4',
+          tuning: const ['E2', 'A2', 'D3', 'G3', 'B3', 'E4'],
+          capo: 0,
+          tracks: [
+            TrackIr(name: 'b', measures: [
+              MeasureIr(
+                  index: 0,
+                  confidence: 1,
+                  failed: false,
+                  notes: [
+                    NoteIr(
+                        beat: 1,
+                        duration: 1,
+                        string: 6,
+                        fret: 0,
+                        technique: null)
+                  ]),
+            ]),
+          ],
+        );
+    int onsetOf(RenderedScore r) {
+      for (var i = 0; i < r.pcm.length; i++) {
+        if (r.pcm[i].abs() > 100) return i; // 3ms 淡入越过静音段
+      }
+      return -1;
+    }
+
+    List<int> seg(RenderedScore r, int onset) =>
+        [for (var i = 0; i < 4000; i++) r.pcm[onset + i]];
+    final base = renderScore(oneNote());
+    final baseSeg = seg(base, onsetOf(base));
+    for (final rate in [0.5, 0.75, 1.5]) {
+      final r = renderScore(oneNote(), rate: rate);
+      final on = onsetOf(r);
+      // 起音时刻 = 拍长/rate：beatSamples = 60/(tempo×rate)×44100
+      //（容差给 3ms 淡入与取整）。
+      expect((on - (44100 / rate).round()).abs(), lessThanOrEqualTo(8),
+          reason: 'rate=$rate 起音应缩放到真实拍距');
+      final s = seg(r, on);
+      var maxDiff = 0;
+      for (var i = 0; i < s.length; i++) {
+        final d = (s[i] - baseSeg[i]).abs();
+        if (d > maxDiff) maxDiff = d;
+      }
+      expect(maxDiff, lessThanOrEqualTo(1),
+          reason: 'rate=$rate 的波形须与 1.0x 逐样本一致（音高/音色不变）');
+    }
   });
 }

@@ -18,13 +18,16 @@ import 'score_player_test.dart' show FakeEngine;
 /// 实时采样播放器：FakeEngine + 假 assetLoader（不触 soloud/assets），
 /// onTick 直测（Timer 周期在测试里难控，先例见 score_player_test）。
 void main() {
-  NoteIr n(double beat, int string, int fret, {String? technique}) =>
+  NoteIr n(double beat, int string, int fret,
+          {String? technique, bool palmMute = false, bool tap = false}) =>
       NoteIr(
           beat: beat,
           duration: 1,
           string: string,
           fret: fret,
-          technique: technique);
+          technique: technique,
+          palmMute: palmMute,
+          tap: tap);
 
   ScoreIr buildIr(List<NoteIr> notes, {bool failedMeasure = false}) => ScoreIr(
         version: 1,
@@ -47,9 +50,9 @@ void main() {
   /// 四分音符四枚（beat 0/1/2/3，全 6 弦空弦），时长 = 4 拍 + 1.2s 尾音。
   ScoreIr fourNotes() => buildIr([n(0, 6, 0), n(1, 6, 0), n(2, 6, 0), n(3, 6, 0)]);
 
-  (SampleScorePlayer, FakeEngine, SteelSampleBank) make(
+  (SampleScorePlayer, _KeyEngine, SteelSampleBank) make(
       {Future<ByteData> Function(String)? loader, void Function()? onEnded}) {
-    final engine = FakeEngine();
+    final engine = _KeyEngine();
     final bank = SteelSampleBank(engine,
         assetLoader: loader ?? ((_) async => ByteData(4)));
     final player = SampleScorePlayer(engine, bank, onEnded: onEnded)
@@ -152,9 +155,71 @@ void main() {
     expect(await player.play(ir), isFalse);
   });
 
-  test('闷音 x：scheduleAt 带 0.3s 截短（与 KS 路径同款）', () async {
+  // —— 死音 x 打板采样（2026-12-14 V1.4 规格 3.2）：technique == 'x' 改播
+  // 真实拇指拍弦闷音采样（perc_dead_slap）；有音高的音/闷音/点弦不受影响。
+
+  test('死音 x：装载打板采样一次，1.0 原速自然播完，力度沿用 0.7', () async {
     final (player, engine, _) = make();
     await player.play(buildIr([n(0, 6, 0, technique: 'x')]));
+    // 只装载拍弦采样一枚（拨弦采样不再装载）。
+    expect(engine.oggCount, 1);
+    expect(engine.oggKeys, ['perc_dead_slap']);
+    // 发声时刻照常按事件轴（beat 0 = 起播即响）。
+    expect(engine.lastAt, Duration.zero);
+    // 播放速率 1.0 不移调；自然播完不截短（0.3s 截短只留给兜底路径）。
+    expect(engine.lastScale, 1.0);
+    expect(engine.lastDuration, Duration.zero);
+    // 音量沿用死音力度比例 0.7。
+    expect(engine.scheduleVolumes.single, closeTo(0.7, 1e-9));
+    await player.stop();
+  });
+
+  test('死音 x 同曲多枚：打板采样只装载一次，发声时刻照常排布', () async {
+    final (player, engine, _) = make();
+    await player.play(buildIr([
+      n(0, 6, 0, technique: 'x'),
+      n(1, 5, 0, technique: 'x'),
+      n(2, 6, 0, technique: 'x'),
+    ]));
+    expect(engine.oggCount, 1, reason: '同一曲谱只装载一次（缓存命中）');
+    expect(engine.scheduleLog.length, 3);
+    expect(
+        [for (final (at, _) in engine.scheduleLog) at.inMicroseconds / 1e6],
+        [0, 1, 2].map((t) => closeTo(t.toDouble(), 1e-6)).toList(),
+        reason: '发声时刻照常按事件轴（tempo 60：1 拍 = 1s）');
+    await player.stop();
+  });
+
+  test('有音高的音 / 闷音 / 点弦仍走拨弦采样，不走打板采样', () async {
+    final (player, engine, _) = make();
+    await player.play(buildIr([
+      n(0, 6, 0),
+      n(1, 6, 0, palmMute: true),
+      n(2, 6, 0, tap: true),
+    ]));
+    // 全部是拨弦采样（同弦交替 Up/Down 两文件），无打板采样键。
+    expect(engine.oggKeys, everyElement(startsWith('Mrg12-Pck-Sus')));
+    expect(engine.oggCount, 2);
+    await player.stop();
+  });
+
+  test('打板采样装载失败：退回闷音拨弦 0.3s 截短，播放不中断', () async {
+    var percAttempts = 0;
+    final (player, engine, _) = make(loader: (path) async {
+      if (path.contains('sounds/perc')) {
+        percAttempts++;
+        throw Exception('perc missing');
+      }
+      return ByteData(4);
+    });
+    await player.play(buildIr([
+      n(0, 6, 0, technique: 'x'),
+      n(1, 6, 0, technique: 'x'),
+    ]));
+    expect(percAttempts, 1, reason: '失败负缓存：同一失败采样不重复尝试');
+    // 两枚死音退回闷音拨弦（同弦交替 Up/Down 两文件），播放照常。
+    expect(engine.oggCount, 2);
+    expect(player.playing, isTrue);
     expect(engine.lastDuration, const Duration(milliseconds: 300));
     await player.stop();
   });
@@ -262,7 +327,7 @@ void main() {
     expect(engine.scheduleCount, 0);
   });
 
-  test('变速轴一致（2026-11-11；12-02 位置轴改谱面秒）：scale × rate + 音乐位置连续 + 不误判曲终',
+  test('变速轴一致（2026-11-11；12-02 位置轴改谱面秒；12-14 变速不变调）：scale 与倍速无关 + 音乐位置连续 + 不误判曲终',
       () async {
     final (player, engine, _) = make();
     await player.play(fourNotes());
@@ -286,7 +351,9 @@ void main() {
     // 1.2)/2 → 1.6 / 2.1，全在未来（旧轴 2x 时 at 落在过去 → 挤响）。
     expect(engine.scheduleCount, 6, reason: '首排 4 + 重排 2');
     expect(engine.lastAt, const Duration(milliseconds: 2100));
-    expect(engine.lastScale, closeTo(2.0, 1e-9));
+    // 变速不变调（2026-12-14 规格 2.1）：scale 只随品位/跨采样移调，
+    // 与倍速无关——空弦移调比恒 1.0。
+    expect(engine.lastScale, closeTo(1.0, 1e-9));
     await player.stop();
   });
 test('count-in：预备拍先响、音符全部排在预备时长之后（首小节不被跳过）',
@@ -368,6 +435,34 @@ test('count-in：预备拍先响、音符全部排在预备时长之后（首小
         for (final (at, _) in e.scheduleLog.sublist(from))
           at.inMicroseconds / 1e6
       ]..sort();
+
+  test('预备拍收尾：inCountIn 状态 + 临近结束一次回调（干录静音对时用）',
+      () async {
+    final (p, e, _) = metMake();
+    var fired = 0;
+    p.onCountInEnding = () => fired++;
+    expect(await p.play(twoBars()), isTrue);
+    expect(p.inCountIn, isTrue, reason: '起播即在预备拍中');
+    expect(fired, 0, reason: '预备拍开始时不触发');
+    // count-in 4s：还差 100ms 时不触发。
+    e.engineTimeValue = const Duration(milliseconds: 3900);
+    p.onTick();
+    expect(fired, 0);
+    // 临近结束（50ms 提前量内）触发一次；音乐尚未起播、播放头停在起播点。
+    e.engineTimeValue = const Duration(milliseconds: 3960);
+    p.onTick();
+    expect(fired, 1, reason: '临近结束触发一次');
+    expect(p.inCountIn, isTrue, reason: '音乐尚未起播');
+    expect(p.positionSeconds.value, 0.0, reason: '预备中播放头停在起播点');
+    // 越过边界：状态归假，回调不再重复。
+    e.engineTimeValue = const Duration(milliseconds: 4100);
+    p.onTick();
+    expect(fired, 1, reason: '只触发一次');
+    expect(p.inCountIn, isFalse, reason: '音乐已起播');
+    expect(p.positionSeconds.value, closeTo(0.1, 1e-9));
+    await p.stop();
+    expect(p.inCountIn, isFalse, reason: '停止后预备状态不残留');
+  });
 
   test('R≠1 起播 count-in：0.75x 预备拍全未来、首拍立即、间隔 = 拍长/rate',
       () async {
@@ -593,6 +688,55 @@ test('count-in：预备拍先响、音符全部排在预备时长之后（首小
     // 续播：谱面 5s 的音此刻发声，谱面 6s 的在 1/0.5 = 2s 后。
     expect(e.lastAt, const Duration(seconds: 67));
     await p.stop();
+  });
+
+  // —— 变速不变调（2026-12-14 规格 2.1，全路径一致）——
+
+  test('变速不变调：0.5/0.75/1.5x 下 scale 与 1.0x 相同，发声时刻严格按倍速缩放',
+      () async {
+    // 6 弦空弦的移调 speed 恒 1.0：任何倍速传给引擎的 scale 都必须是
+    // 1.0（音高不随变速漂移），发声时刻 = 谱面秒 / rate。
+    for (final r in [0.5, 0.75, 1.5]) {
+      final (p, e, _) = metMake();
+      p.tickMode = TickMode.off; // 隔离预备拍，只看音符调度
+      p.setRate(r);
+      expect(await p.play(twoBars()), isTrue);
+      expect(e.lastScale, closeTo(1.0, 1e-9),
+          reason: 'rate=$r 的采样 scale 必须与 1.0x 相同');
+      final ats = sortedAts(e);
+      expect(ats, isNotEmpty);
+      for (var k = 0; k < ats.length; k++) {
+        expect(ats[k], closeTo(k / r, 1e-6),
+            reason: 'rate=$r 谱面 ${k}s 的音应排在真实 ${k / r}s');
+      }
+      await p.stop();
+    }
+  });
+
+  test('快放柔和淡出：>1.1x 普通音挂音量 ramp（尾长按倍率缩放）；1.0x / 0.5x 不挂',
+      () async {
+    // 同弦 1s 间隔的普通音：余振窗口 noteSeconds = 1.0（谱面秒）。
+    final (p1, _, _) = metMake();
+    p1.tickMode = TickMode.off;
+    expect(await p1.play(twoBars()), isTrue);
+    expect(p1.volumeRampCount, 0, reason: '1.0x 无淡出：完整自然衰减');
+    await p1.stop();
+    final (p2, _, _) = metMake();
+    p2.tickMode = TickMode.off;
+    p2.setRate(1.5);
+    expect(await p2.play(twoBars()), isTrue);
+    // 入窗音符（谱面 ≤ 2×1.5 = 3s）各挂一条 ramp；步数 = 窗口/1.5 折
+    // 16ms 步进（前半段满音量、后半段线性淡到 0，不硬截停）。
+    expect(p2.volumeRampCount, 4, reason: '谱面 0/1/2/3s 四音各一条');
+    expect(p2.lastVolumeRampSteps,
+        (1.0 / 1.5 * 500 / 16).round(), reason: '尾长 = 1s 谱面 / 1.5x');
+    await p2.stop();
+    final (p3, _, _) = metMake();
+    p3.tickMode = TickMode.off;
+    p3.setRate(0.5);
+    expect(await p3.play(twoBars()), isTrue);
+    expect(p3.volumeRampCount, 0, reason: '慢速不截尾：普通音完整自然衰减');
+    await p3.stop();
   });
 
   // —— 循环间预备拍开关（设置页，12-02 用户需求）——用户口径："只有第一次
@@ -966,6 +1110,18 @@ test('count-in：预备拍先响、音符全部排在预备时长之后（首小
 
 // —— 播放打点 / count-in（2026-12-01 跟练；用户实测"第一小节被跳过"
 // 的守卫测试）——
+
+/// 记录 loadOgg 键名的假引擎（死音打板采样接线断言用：键标识采样——
+/// 拨弦采样 = bank 文件名 Mrg12-…，打板采样 = perc_dead_slap）。
+class _KeyEngine extends FakeEngine {
+  final oggKeys = <String>[];
+
+  @override
+  Future<AudioSource> loadOgg(String key, Uint8List bytes) {
+    oggKeys.add(key);
+    return super.loadOgg(key, bytes);
+  }
+}
 
 /// 按弦号区分采样、并记录每次调度（时刻 + 弦号）的假引擎：扫弦/琶音
 /// 测试据此还原"实际发声的弦序"（按时刻排序）。采样文件名含弦号（如

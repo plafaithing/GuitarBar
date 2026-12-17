@@ -101,7 +101,7 @@ void main() {
     await pumpPage(tester, const Size(900, 1400));
     await tester.tap(find.byKey(const Key('chord-root')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('F').last);
+    await tester.tap(find.text('根音 F').last);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.byType(Card), findsWidgets);
@@ -115,7 +115,7 @@ void main() {
     await pumpPage(tester, const Size(360, 740));
     await tester.tap(find.byKey(const Key('chord-root')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('F').last);
+    await tester.tap(find.text('根音 F').last);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     // 312 可用宽 < 420 上限 → 单列：卡宽即整幅。
@@ -263,5 +263,43 @@ void main() {
     await tester.tapAt(const Offset(10, 10));
     await tester.pumpAndSettle();
     expect(find.textContaining('指法 1'), findsNothing);
+  });
+
+  testWidgets('反查空态：示例胶囊一键填入按法并识别（开放 C / 高把位 G9）', (tester) async {
+    await pumpPage(tester, const Size(800, 600));
+    await tester.tap(find.text('反查'));
+    await tester.pumpAndSettle();
+    expect(find.text('试试：开放 C 和弦'), findsOneWidget);
+    expect(find.text('试试：10 品高把位 G9'), findsOneWidget);
+
+    // 点第一枚示例：指板按法 x32010，识别出 C（精确匹配）。
+    await tester.tap(find.text('试试：开放 C 和弦'));
+    await tester.pumpAndSettle();
+    expect(find.text('当前按法：x32010'), findsOneWidget);
+    expect(find.text('C'), findsWidgets);
+    expect(find.textContaining('精确匹配'), findsWidgets);
+
+    // 清空回空态后点第二枚示例：x 10 9 10 10 10，识别出 G9（精确匹配）。
+    await tester.tap(find.byKey(const Key('rev-clear')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('试试：10 品高把位 G9'));
+    await tester.pumpAndSettle();
+    expect(find.text('当前按法：x109101010'), findsOneWidget);
+    expect(find.text('G9'), findsWidgets);
+    expect(find.textContaining('精确匹配'), findsWidgets);
+  });
+
+  testWidgets('反查结果行显示组成音（如 C · E · G）', (tester) async {
+    await pumpPage(tester, const Size(800, 600));
+    await tester.tap(find.text('反查'));
+    await tester.pumpAndSettle();
+    // x32010 → C 大三：结果行"类型 · 组成音"。
+    await tester.tap(find.byKey(const Key('rev-f1-3')));
+    await tester.tap(find.byKey(const Key('rev-f2-2')));
+    await tester.tap(find.byKey(const Key('rev-open-3')));
+    await tester.tap(find.byKey(const Key('rev-f4-1')));
+    await tester.tap(find.byKey(const Key('rev-open-5')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('C · E · G'), findsWidgets);
   });
 }

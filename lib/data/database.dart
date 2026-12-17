@@ -56,14 +56,47 @@ class Scores extends Table {
   BoolColumn get pinned => boolean().withDefault(const Constant(false))();
   // 最近一次打开的时间（进入详情页并加载成功后更新）；null = 从未打开。
   DateTimeColumn get lastOpenedAt => dateTime().nullable()();
+  // 变调夹品位（V1.4）：null 或 0 = 无变调夹，1..12。
+  IntColumn get capo => integer().nullable()();
+  // 非 GTP 曲谱（图片/PDF）绑定的节拍器速度（V1.4）；null = 未设，30..240。
+  IntColumn get bpm => integer().nullable()();
+  // 单曲练琴状态 JSON（V1.4 规格 2.2）：倍速/AB 段/插针位置/书签/录音
+  // 记录；null = 无记录。结构见 lib/core/score/practice_state.dart。
+  TextColumn get practiceStateJson => text().nullable()();
 }
 
-@DriftDatabase(tables: [PracticeSessions, TuningPresets, Settings, Scores])
+/// 曲谱合集（2026-12-16 规格 1.1）：多对多分组，一首曲可属多个合集。
+/// 删除合集只删分组关系，不删曲谱。
+class ScoreCollections extends Table {
+  IntColumn get id => integer().autoIncrement()();
+  TextColumn get name => text()();
+  IntColumn get sortOrder => integer().withDefault(const Constant(0))();
+  DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
+}
+
+/// 合集 ↔ 曲谱关联（复合主键）。曲谱进回收站保留关联（恢复回原合集），
+/// 彻底清除曲谱时同步清理。
+class ScoreCollectionItems extends Table {
+  IntColumn get collectionId => integer()();
+  IntColumn get scoreId => integer()();
+  IntColumn get sortOrder => integer().withDefault(const Constant(0))();
+  @override
+  Set<Column> get primaryKey => {collectionId, scoreId};
+}
+
+@DriftDatabase(tables: [
+  PracticeSessions,
+  TuningPresets,
+  Settings,
+  Scores,
+  ScoreCollections,
+  ScoreCollectionItems,
+])
 class AppDatabase extends _$AppDatabase {
   AppDatabase(super.e);
 
   @override
-  int get schemaVersion => 5;
+  int get schemaVersion => 7;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -95,6 +128,32 @@ class AppDatabase extends _$AppDatabase {
               if (!existing.contains('last_opened_at')) {
                 await m.addColumn(scores, scores.lastOpenedAt);
               }
+            }
+            if (from < 6) {
+              if (!existing.contains('capo')) {
+                await m.addColumn(scores, scores.capo);
+              }
+              if (!existing.contains('bpm')) {
+                await m.addColumn(scores, scores.bpm);
+              }
+              if (!existing.contains('practice_state_json')) {
+                await m.addColumn(scores, scores.practiceStateJson);
+              }
+            }
+          }
+          // v7 合集两表：幂等建表（先查 sqlite_master，中断重跑不报错）。
+          if (from < 7) {
+            final tables = {
+              for (final row in await customSelect(
+                      "SELECT name FROM sqlite_master WHERE type='table'")
+                  .get())
+                row.read<String>('name'),
+            };
+            if (!tables.contains('score_collections')) {
+              await m.createTable(scoreCollections);
+            }
+            if (!tables.contains('score_collection_items')) {
+              await m.createTable(scoreCollectionItems);
             }
           }
         },

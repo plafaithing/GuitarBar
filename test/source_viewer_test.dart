@@ -389,6 +389,44 @@ void main() {
       expect(find.text('1 / 4'), findsOneWidget);
     });
 
+    testWidgets('单页：滚轮不翻页/不滚动（2026-12-15 用户定），缩放照常',
+        (tester) async {
+      // 单页没有底栏（竖看切换钮只在多页显示），默认页模式。
+      await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 1)));
+      await settleImages(tester);
+      final before = _matrix(tester);
+      for (var i = 0; i < 4; i++) {
+        await _wheel(tester, const Offset(0, 120));
+      }
+      await tester.pumpAndSettle();
+      final after = _matrix(tester);
+      expect(after.getMaxScaleOnAxis(), closeTo(before.getMaxScaleOnAxis(), 0.001),
+          reason: '单页滚轮不改比例');
+      expect(after.getTranslation().y, closeTo(before.getTranslation().y, 0.5),
+          reason: '单页滚轮不平移（不是竖看，没有纵向内容可滚）');
+      // 缩放保留：Ctrl+滚轮放大。
+      await _wheel(tester, const Offset(0, -120), ctrl: true);
+      await tester.pumpAndSettle();
+      expect(_matrix(tester).getMaxScaleOnAxis(), closeTo(1.1, 0.001));
+    });
+
+    testWidgets('多页竖看：到底继续滚仍回顶（原有循环不受单页改动影响）',
+        (tester) async {
+      await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 3)));
+      await settleImages(tester);
+      await toScrollMode(tester);
+      final state = tester.state<ScrollableState>(find.byType(Scrollable));
+      state.position.jumpTo(state.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      // 三格累积 360px 越过回顶阈值（260px）；回顶后同一滚轮事件还会
+      // 让列表从顶部继续往下滚一格左右。
+      for (var i = 0; i < 3; i++) {
+        await _wheel(tester, const Offset(0, 120));
+      }
+      await tester.pumpAndSettle();
+      expect(state.position.pixels, lessThan(600), reason: '多页到底回顶');
+    });
+
     testWidgets('Ctrl+滚轮：真的放大画面，且不带动纵向滚动', (tester) async {
       await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 6)));
       await settleImages(tester);

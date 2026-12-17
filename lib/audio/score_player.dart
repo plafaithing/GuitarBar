@@ -121,28 +121,40 @@ class ScorePlayer implements ScorePlayback {
   @override
   double? get pendingSeek => _pendingSeek;
 
-  // —— 跟练：变速 + AB（KS 路径的变速在下次 start 生效——重渲染需
-  // Isolate 级重算，降级路径少用不做在线重锚；AB 走 position 轮询截断）。
+  // —— 跟练：变速 + AB（KS 路径的变速为声部级实时生效，播放/暂停/未播
+  // 三态都即时；AB 走 position 轮询截断）。
   double _rate = 1.0;
   @override
   double get rate => _rate;
   @override
   set rate(double r) {
-    // KS 实时变速（2026-11-11 用户"变速停止从头播放"根因修复）：旧实现
-    // 依赖上层 stop → renderScore(rate) → start → seek（0.3-1s 阻塞 +
-    // seek 轴错位 → 听感"停了从头播"）。改为声部级 setRelativePlaySpeed
-    // ——soloud 句柄实时变速（自然变调），position 由引擎按新速率推进，
-    // onTick 直接读取自洽。播放/暂停/未播三态都即时生效。
+    // KS 实时变速（2026-11-11 用户"变速停止从头播放"根因修复）：声部级
+    // setRelativePlaySpeed 实时缩放播放速率，position 由引擎按新速率推
+    // 进，onTick 直接读取自洽，播放/暂停/未播三态都即时生效。音高补偿
+    // 见 _applyRate（2026-12-14 规格 2.1 变速不变调——旧实现自然变调）。
     _rate = r.clamp(0.25, 3.0);
     // 手动调整到 ≥1.0：渐进停止增加（用户语义 2026-11-23；渐进自身
     // 提到 1.0 也走此 setter 同样停）。
     if (_rate >= 1.0 - 1e-9) _progOn = false;
-    final h = _handle;
-    if (h != null) {
-      _sound.setVoiceSpeed(h, _rate);
-    }
+    _applyRate();
     // duration 是 PCM 固定长度（渲染时定），不随 rate 变——进度条
     // 比例自然变化（同轴：媒体秒）。
+  }
+
+  /// 变速不变调（2026-12-14 规格 2.1）：PCM 按谱面原速渲染，声部级
+  /// setVoiceSpeed 只把播放速率缩到 _rate（发声时刻/时长随之缩放），
+  /// 其带来的音高偏移由 PitchShift 滤镜按 1/rate 反向补偿——净音高与
+  /// 1.0x 相同（旧实现只 setVoiceSpeed，音高随倍速漂移）。1.0 也一律
+  /// 下发（两个中性值）：从 0.75 等档位调回原速时必须恢复声部速率并
+  /// 撤销音高补偿，否则声音仍按旧速度放、界面显示 1.0（2026-12-14
+  /// 走查缺陷 1）。已知边界：rate < 1/3 时补偿值超过滤镜上限 3.0 被
+  /// 钳制，音高略低（规格验收档 0.5/0.75/1.5 均在范围内）。
+  void _applyRate() {
+    final h = _handle;
+    final s = _src;
+    if (h == null || s == null) return;
+    _sound.setVoiceSpeed(h, _rate);
+    _sound.setPitchShift(s, h, 1.0 / _rate);
   }
 
   double? _loopA;
@@ -282,6 +294,9 @@ class ScorePlayer implements ScorePlayback {
   Future<void> load(RenderedScore r) async {
     await stop();
     _src = await _sound.loadPcm(r.pcm);
+    // PitchShift 滤镜激活（source 级一次性；句柄未设 shift 时默认 1.0 =
+    // 不移调。变速不变调的音高补偿按句柄设置，见 _applyRate）。
+    _sound.activatePitchShift(_src!);
     // 加载成功才定长：loadPcm 失败时不留脏时长。
     durationSeconds = r.seconds;
     // 反复展开元数据（播放头反查；renderScore 无结构谱为 null）。
@@ -297,6 +312,9 @@ class ScorePlayer implements ScorePlayback {
     if (src == null || _handle != null) return;
     _handle = _sound.play(src);
     _sound.setVoiceVolume(_handle!, _volume);
+    // 变速起播即生效（页面上次变速时可能还没起播；1.0 也下发中性值，
+    // 撤销上一轮变速留下的速率与补偿）。
+    _applyRate();
     // 未播放时的 seek 记忆（点音起播）：起播后立即定位。
     final seek = _pendingSeek;
     if (seek != null) {

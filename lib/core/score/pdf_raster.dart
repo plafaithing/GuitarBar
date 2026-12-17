@@ -61,4 +61,21 @@ class PdfRasterizer {
       }
     });
   }
+
+  /// 读取 PDF 第 1 页的文字层（V1.4 规格 3.3：导入时离线识别调弦/变调夹/
+  /// 速度）。与 renderPages 同款的后台 isolate 约束（pdfium FFI 同步调用
+  /// 不进主 isolate）；任何一步失败（打不开、没有文字层的扫描件、无页）
+  /// 都返回 null，不抛错。
+  Future<String?> firstPageText(File pdf) {
+    final path = pdf.path;
+    return Isolate.run(() async {
+      final doc = await PdfDocument.openFile(path);
+      try {
+        final text = await doc.pages.first.loadText();
+        return text?.fullText;
+      } finally {
+        await doc.dispose();
+      }
+    }).catchError((_) => null);
+  }
 }

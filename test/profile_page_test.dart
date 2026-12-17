@@ -1,9 +1,11 @@
 import 'package:drift/drift.dart' hide isNull, Column;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/data/database.dart';
 import 'package:guitarbar/state/practice_timer.dart';
+import 'package:guitarbar/state/shortcut_settings.dart';
 import 'package:guitarbar/state/theme_settings.dart';
 import 'package:guitarbar/ui/profile/profile_page.dart';
 import 'package:guitarbar/ui/theme.dart';
@@ -34,6 +36,70 @@ void main() {
     // 先卸载再推时钟：drift watch 取消订阅后会用 Timer.run 短暂保留查询
     // 缓存（drift stream_queries.dart 注释明示），不清会让 timersPending
     // 不变量在测试收尾炸掉。
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 10));
+  });
+
+  testWidgets('设置页列出曲谱详情页快捷键（2026-12-16 用户需求）', (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    await tester.pumpWidget(MultiProvider(providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+    ], child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: const Scaffold(body: ProfilePage()))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    // 面板在列表下方：滚到可见再断言。
+    await tester.scrollUntilVisible(find.text('曲谱详情页快捷键'), 200,
+        scrollable: find.byType(Scrollable).first);
+    expect(find.text('曲谱详情页快捷键'), findsOneWidget);
+    expect(find.text('播放 / 暂停'), findsOneWidget);
+    expect(find.text('沉浸全屏（播放条收成小圆球，点球展开）'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 10));
+  });
+
+  testWidgets('快捷键面板可改键：捕获新键落库；撞键拒绝（2026-12-16）',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    final sc = ShortcutSettings(db);
+    await sc.load();
+    await tester.pumpWidget(MultiProvider(providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+      ChangeNotifierProvider<ShortcutSettings>.value(value: sc),
+    ], child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: const Scaffold(body: ProfilePage()))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.scrollUntilVisible(find.byKey(const Key('shortcut-key-play')),
+        200, scrollable: find.byType(Scrollable).first);
+    // 点 play 键帽 → 捕获对话框 → 按 P 改键。
+    await tester.tap(find.byKey(const Key('shortcut-key-play')));
+    await tester.pumpAndSettle();
+    expect(find.text('按下新按键（Esc 取消）'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyP);
+    await tester.pumpAndSettle();
+    expect(sc.keyFor(ScoreShortcut.play), LogicalKeyboardKey.keyP);
+    // 撞键：再改 play 按 R（replay 占用）→ 提示且保持 P。
+    await tester.tap(find.byKey(const Key('shortcut-key-play')));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+    await tester.pumpAndSettle();
+    expect(sc.keyFor(ScoreShortcut.play), LogicalKeyboardKey.keyP);
+    expect(find.textContaining('已用于'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 10));
   });

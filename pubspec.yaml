@@ -90,6 +90,8 @@ flutter:
     # GP8 12-Steel 真实钢弦采样（114 个完整 ogg，3.9MB）：拨弦 96 + 自然泛音 18
     # 2026-11-24 从 GP8 官方 bank 完整提取重编码（此前碎片不可解码，实为 KS 兜底）
     - assets/sounds/steel/
+    # 打板打击采样（V1.4 规格 3.2，CC0 来源见目录内 ATTRIBUTION.md）：死音 x 用
+    - assets/sounds/perc/
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images

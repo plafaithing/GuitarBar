@@ -14,6 +14,7 @@ import '../../core/music/fingering.dart';
 import '../../core/music/note.dart';
 import '../../state/tuning_state.dart';
 import '../../ui/gbar_background.dart';
+import '../../ui/gbar_dropdown.dart';
 import '../../ui/theme.dart';
 import '../../ui/tuner/preset_editor.dart';
 import '../../ui/tuner/preset_sheet.dart';
@@ -205,6 +206,11 @@ class _ChordPageState extends State<ChordPage> {
     setState(() => _picks = List<int?>.filled(6, null));
   }
 
+  /// 示例胶囊一键填入按法（V1.4 精修 2）：填完结果区实时出识别结果。
+  void _applySample(List<int?> picks) {
+    setState(() => _picks = List<int?>.of(picks));
+  }
+
   /// 反查试听（清单 1.1）：按当前点选发声——不弹不响、空弦发空弦音、
   /// 按品发对应品位；与指法卡共用同一发声函数（voicingPcm）。
   Future<void> _playPicks() async {
@@ -378,14 +384,34 @@ class _ChordPageState extends State<ChordPage> {
         ready: _ready);
   }
 
+  /// 反查结果行的组成音提示（V1.4 精修 2）：按和弦内音顺序（音程表
+  /// 序）列音名，如 C · E · G。只读展示。
+  String _toneNames(ChordMatch m) {
+    final c = browseChord(m.rootPc, m.suffix);
+    return [for (final i in c.intervals) _pcNames[(m.rootPc + i) % 12]]
+        .join(' · ');
+  }
+
   /// 反查结果：最接近的和弦（0 分 = 精确匹配），按当前调弦实时计算。
   Widget _reverseResults(TuningState state, GuitarBarPalette p) {
     if (_picks.every((f) => f == null)) {
+      // 空态（V1.4 精修 2）：提示文案下方给两枚一键示例胶囊。
       return Center(
-        child: Text(
-            '在指板上点选弦品，按当前调弦（${state.current.name}）实时反查和弦名',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 12, color: p.muted)),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Text(
+              '在指板上点选弦品，按当前调弦（${state.current.name}）实时反查和弦名',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: p.muted)),
+          const SizedBox(height: 12),
+          Wrap(spacing: 8, children: [
+            _SampleChip(
+                label: '试试：开放 C 和弦',
+                onTap: () => _applySample(const [null, 3, 2, 0, 1, 0])),
+            _SampleChip(
+                label: '试试：10 品高把位 G9',
+                onTap: () => _applySample(const [null, 10, 9, 10, 10, 10])),
+          ]),
+        ]),
       );
     }
     final matches = lookupChords(_picks, state.current.strings);
@@ -413,7 +439,9 @@ class _ChordPageState extends State<ChordPage> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                        '${m.qualityName}${m.score == 0 ? ' · 精确匹配' : ''}',
+                        '${m.qualityName} · ${_toneNames(m)}${m.score == 0 ? ' · 精确匹配' : ''}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 12, color: p.muted)),
                   ),
                   Icon(Icons.chevron_right, color: p.muted),
@@ -435,52 +463,39 @@ class _ChordPageState extends State<ChordPage> {
     String subLabel(ChordSubtype s) =>
         s.suffix.isEmpty ? s.name : '${s.name}（${s.suffix}）';
     return [
-      // 2026-11-05 用户反馈：下拉选项框太宽——Expanded 平分改 IntrinsicWidth
-      // 内容自适应宽（菜单宽度跟随组件，随之变窄），右余空白自然留白。
-      // 2026-12-11 规格书 2.4：Row 改 Wrap，窄屏折行防溢出。
+      // 紧凑下拉（V1.4 精修 2，GbarDropdown 见规格书 1.3）：去掉浮动
+      // 标签与高边框，直接显示当前选项，内容自适应宽，窄屏折行防溢出。
       Wrap(
         spacing: 12,
         runSpacing: 10,
         children: [
-          IntrinsicWidth(
-            child: DropdownButtonFormField<String>(
-              key: const Key('chord-cat'),
-              initialValue: _categoryName,
-              decoration: const InputDecoration(labelText: '和弦分类'),
-              dropdownColor: Theme.of(context).colorScheme.surfaceContainer,
-              items: [
-                for (final cat in chordCategories)
-                  DropdownMenuItem(value: cat.name, child: Text(cat.name)),
-              ],
-              onChanged: (v) => _selectCategory(v!),
-            ),
+          GbarDropdown<String>(
+            key: const Key('chord-cat'),
+            value: _categoryName,
+            items: [
+              for (final cat in chordCategories)
+                DropdownMenuItem(value: cat.name, child: Text(cat.name)),
+            ],
+            onChanged: (v) => _selectCategory(v!),
           ),
-          IntrinsicWidth(
-            child: DropdownButtonFormField<String>(
-              key: const Key('chord-type'),
-              initialValue: _suffix,
-              decoration: const InputDecoration(labelText: '和弦类型'),
-              dropdownColor: Theme.of(context).colorScheme.surfaceContainer,
-              items: [
-                for (final sub in category.subtypes)
-                  DropdownMenuItem(
-                      value: sub.suffix, child: Text(subLabel(sub))),
-              ],
-              onChanged: (v) => _selectSubtype(v!),
-            ),
+          GbarDropdown<String>(
+            key: const Key('chord-type'),
+            value: _suffix,
+            items: [
+              for (final sub in category.subtypes)
+                DropdownMenuItem(value: sub.suffix, child: Text(subLabel(sub))),
+            ],
+            onChanged: (v) => _selectSubtype(v!),
           ),
-          IntrinsicWidth(
-            child: DropdownButtonFormField<int>(
-              key: const Key('chord-root'),
-              initialValue: _rootPc,
-              decoration: const InputDecoration(labelText: '根音'),
-              dropdownColor: Theme.of(context).colorScheme.surfaceContainer,
-              items: [
-                for (final e in rootNames.entries)
-                  DropdownMenuItem(value: e.value, child: Text(e.key)),
-              ],
-              onChanged: (v) => _browseSelect(v!),
-            ),
+          GbarDropdown<int>(
+            key: const Key('chord-root'),
+            value: _rootPc,
+            hint: const Text('根音'),
+            items: [
+              for (final e in rootNames.entries)
+                DropdownMenuItem(value: e.value, child: Text('根音 ${e.key}')),
+            ],
+            onChanged: (v) => _browseSelect(v!),
           ),
         ],
       ),
@@ -581,6 +596,45 @@ class _ChordPageState extends State<ChordPage> {
           rootPc: _queryRootPc,
           player: SoundEngine.I,
           ready: _ready),
+    );
+  }
+}
+
+/// 反查空态示例胶囊（V1.4 精修 2）：点一下把示例按法填进指板；悬停
+/// 描边与文字转 dataHue（对齐视觉稿 sample-chip），过渡 150ms。
+class _SampleChip extends StatefulWidget {
+  const _SampleChip({required this.label, required this.onTap});
+  final String label;
+  final VoidCallback onTap;
+  @override
+  State<_SampleChip> createState() => _SampleChipState();
+}
+
+class _SampleChipState extends State<_SampleChip> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Material(
+      // 透明 Material 只做水波纹载体；胶囊底色描边由 AnimatedContainer 画。
+      type: MaterialType.transparency,
+      child: InkWell(
+        onTap: widget.onTap,
+        onHover: (h) => setState(() => _hover = h),
+        mouseCursor: SystemMouseCursors.click,
+        customBorder: const StadiumBorder(), // 水波纹按胶囊圆角裁剪
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 150),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+          decoration: BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: _hover ? p.dataHue : p.controlBorder)),
+          child: Text(widget.label,
+              style: TextStyle(fontSize: 12, color: _hover ? p.dataHue : p.ink)),
+        ),
+      ),
     );
   }
 }

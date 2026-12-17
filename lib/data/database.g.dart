@@ -994,6 +994,36 @@ class $ScoresTable extends Scores with TableInfo<$ScoresTable, Score> {
     type: DriftSqlType.dateTime,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _capoMeta = const VerificationMeta('capo');
+  @override
+  late final GeneratedColumn<int> capo = GeneratedColumn<int>(
+    'capo',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _bpmMeta = const VerificationMeta('bpm');
+  @override
+  late final GeneratedColumn<int> bpm = GeneratedColumn<int>(
+    'bpm',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _practiceStateJsonMeta = const VerificationMeta(
+    'practiceStateJson',
+  );
+  @override
+  late final GeneratedColumn<String> practiceStateJson =
+      GeneratedColumn<String>(
+        'practice_state_json',
+        aliasedName,
+        true,
+        type: DriftSqlType.string,
+        requiredDuringInsert: false,
+      );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -1008,6 +1038,9 @@ class $ScoresTable extends Scores with TableInfo<$ScoresTable, Score> {
     updatedAt,
     pinned,
     lastOpenedAt,
+    capo,
+    bpm,
+    practiceStateJson,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -1099,6 +1132,27 @@ class $ScoresTable extends Scores with TableInfo<$ScoresTable, Score> {
         ),
       );
     }
+    if (data.containsKey('capo')) {
+      context.handle(
+        _capoMeta,
+        capo.isAcceptableOrUnknown(data['capo']!, _capoMeta),
+      );
+    }
+    if (data.containsKey('bpm')) {
+      context.handle(
+        _bpmMeta,
+        bpm.isAcceptableOrUnknown(data['bpm']!, _bpmMeta),
+      );
+    }
+    if (data.containsKey('practice_state_json')) {
+      context.handle(
+        _practiceStateJsonMeta,
+        practiceStateJson.isAcceptableOrUnknown(
+          data['practice_state_json']!,
+          _practiceStateJsonMeta,
+        ),
+      );
+    }
     return context;
   }
 
@@ -1156,6 +1210,18 @@ class $ScoresTable extends Scores with TableInfo<$ScoresTable, Score> {
         DriftSqlType.dateTime,
         data['${effectivePrefix}last_opened_at'],
       ),
+      capo: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}capo'],
+      ),
+      bpm: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}bpm'],
+      ),
+      practiceStateJson: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}practice_state_json'],
+      ),
     );
   }
 
@@ -1178,6 +1244,9 @@ class Score extends DataClass implements Insertable<Score> {
   final DateTime updatedAt;
   final bool pinned;
   final DateTime? lastOpenedAt;
+  final int? capo;
+  final int? bpm;
+  final String? practiceStateJson;
   const Score({
     required this.id,
     required this.title,
@@ -1191,6 +1260,9 @@ class Score extends DataClass implements Insertable<Score> {
     required this.updatedAt,
     required this.pinned,
     this.lastOpenedAt,
+    this.capo,
+    this.bpm,
+    this.practiceStateJson,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -1216,6 +1288,15 @@ class Score extends DataClass implements Insertable<Score> {
     map['pinned'] = Variable<bool>(pinned);
     if (!nullToAbsent || lastOpenedAt != null) {
       map['last_opened_at'] = Variable<DateTime>(lastOpenedAt);
+    }
+    if (!nullToAbsent || capo != null) {
+      map['capo'] = Variable<int>(capo);
+    }
+    if (!nullToAbsent || bpm != null) {
+      map['bpm'] = Variable<int>(bpm);
+    }
+    if (!nullToAbsent || practiceStateJson != null) {
+      map['practice_state_json'] = Variable<String>(practiceStateJson);
     }
     return map;
   }
@@ -1244,6 +1325,11 @@ class Score extends DataClass implements Insertable<Score> {
       lastOpenedAt: lastOpenedAt == null && nullToAbsent
           ? const Value.absent()
           : Value(lastOpenedAt),
+      capo: capo == null && nullToAbsent ? const Value.absent() : Value(capo),
+      bpm: bpm == null && nullToAbsent ? const Value.absent() : Value(bpm),
+      practiceStateJson: practiceStateJson == null && nullToAbsent
+          ? const Value.absent()
+          : Value(practiceStateJson),
     );
   }
 
@@ -1265,6 +1351,11 @@ class Score extends DataClass implements Insertable<Score> {
       updatedAt: serializer.fromJson<DateTime>(json['updatedAt']),
       pinned: serializer.fromJson<bool>(json['pinned']),
       lastOpenedAt: serializer.fromJson<DateTime?>(json['lastOpenedAt']),
+      capo: serializer.fromJson<int?>(json['capo']),
+      bpm: serializer.fromJson<int?>(json['bpm']),
+      practiceStateJson: serializer.fromJson<String?>(
+        json['practiceStateJson'],
+      ),
     );
   }
   @override
@@ -1283,6 +1374,9 @@ class Score extends DataClass implements Insertable<Score> {
       'updatedAt': serializer.toJson<DateTime>(updatedAt),
       'pinned': serializer.toJson<bool>(pinned),
       'lastOpenedAt': serializer.toJson<DateTime?>(lastOpenedAt),
+      'capo': serializer.toJson<int?>(capo),
+      'bpm': serializer.toJson<int?>(bpm),
+      'practiceStateJson': serializer.toJson<String?>(practiceStateJson),
     };
   }
 
@@ -1299,6 +1393,9 @@ class Score extends DataClass implements Insertable<Score> {
     DateTime? updatedAt,
     bool? pinned,
     Value<DateTime?> lastOpenedAt = const Value.absent(),
+    Value<int?> capo = const Value.absent(),
+    Value<int?> bpm = const Value.absent(),
+    Value<String?> practiceStateJson = const Value.absent(),
   }) => Score(
     id: id ?? this.id,
     title: title ?? this.title,
@@ -1312,6 +1409,11 @@ class Score extends DataClass implements Insertable<Score> {
     updatedAt: updatedAt ?? this.updatedAt,
     pinned: pinned ?? this.pinned,
     lastOpenedAt: lastOpenedAt.present ? lastOpenedAt.value : this.lastOpenedAt,
+    capo: capo.present ? capo.value : this.capo,
+    bpm: bpm.present ? bpm.value : this.bpm,
+    practiceStateJson: practiceStateJson.present
+        ? practiceStateJson.value
+        : this.practiceStateJson,
   );
   Score copyWithCompanion(ScoresCompanion data) {
     return Score(
@@ -1333,6 +1435,11 @@ class Score extends DataClass implements Insertable<Score> {
       lastOpenedAt: data.lastOpenedAt.present
           ? data.lastOpenedAt.value
           : this.lastOpenedAt,
+      capo: data.capo.present ? data.capo.value : this.capo,
+      bpm: data.bpm.present ? data.bpm.value : this.bpm,
+      practiceStateJson: data.practiceStateJson.present
+          ? data.practiceStateJson.value
+          : this.practiceStateJson,
     );
   }
 
@@ -1350,7 +1457,10 @@ class Score extends DataClass implements Insertable<Score> {
           ..write('createdAt: $createdAt, ')
           ..write('updatedAt: $updatedAt, ')
           ..write('pinned: $pinned, ')
-          ..write('lastOpenedAt: $lastOpenedAt')
+          ..write('lastOpenedAt: $lastOpenedAt, ')
+          ..write('capo: $capo, ')
+          ..write('bpm: $bpm, ')
+          ..write('practiceStateJson: $practiceStateJson')
           ..write(')'))
         .toString();
   }
@@ -1369,6 +1479,9 @@ class Score extends DataClass implements Insertable<Score> {
     updatedAt,
     pinned,
     lastOpenedAt,
+    capo,
+    bpm,
+    practiceStateJson,
   );
   @override
   bool operator ==(Object other) =>
@@ -1385,7 +1498,10 @@ class Score extends DataClass implements Insertable<Score> {
           other.createdAt == this.createdAt &&
           other.updatedAt == this.updatedAt &&
           other.pinned == this.pinned &&
-          other.lastOpenedAt == this.lastOpenedAt);
+          other.lastOpenedAt == this.lastOpenedAt &&
+          other.capo == this.capo &&
+          other.bpm == this.bpm &&
+          other.practiceStateJson == this.practiceStateJson);
 }
 
 class ScoresCompanion extends UpdateCompanion<Score> {
@@ -1401,6 +1517,9 @@ class ScoresCompanion extends UpdateCompanion<Score> {
   final Value<DateTime> updatedAt;
   final Value<bool> pinned;
   final Value<DateTime?> lastOpenedAt;
+  final Value<int?> capo;
+  final Value<int?> bpm;
+  final Value<String?> practiceStateJson;
   const ScoresCompanion({
     this.id = const Value.absent(),
     this.title = const Value.absent(),
@@ -1414,6 +1533,9 @@ class ScoresCompanion extends UpdateCompanion<Score> {
     this.updatedAt = const Value.absent(),
     this.pinned = const Value.absent(),
     this.lastOpenedAt = const Value.absent(),
+    this.capo = const Value.absent(),
+    this.bpm = const Value.absent(),
+    this.practiceStateJson = const Value.absent(),
   });
   ScoresCompanion.insert({
     this.id = const Value.absent(),
@@ -1428,6 +1550,9 @@ class ScoresCompanion extends UpdateCompanion<Score> {
     this.updatedAt = const Value.absent(),
     this.pinned = const Value.absent(),
     this.lastOpenedAt = const Value.absent(),
+    this.capo = const Value.absent(),
+    this.bpm = const Value.absent(),
+    this.practiceStateJson = const Value.absent(),
   }) : title = Value(title),
        sourceType = Value(sourceType),
        sourcePath = Value(sourcePath);
@@ -1444,6 +1569,9 @@ class ScoresCompanion extends UpdateCompanion<Score> {
     Expression<DateTime>? updatedAt,
     Expression<bool>? pinned,
     Expression<DateTime>? lastOpenedAt,
+    Expression<int>? capo,
+    Expression<int>? bpm,
+    Expression<String>? practiceStateJson,
   }) {
     return RawValuesInsertable({
       if (id != null) 'id': id,
@@ -1458,6 +1586,9 @@ class ScoresCompanion extends UpdateCompanion<Score> {
       if (updatedAt != null) 'updated_at': updatedAt,
       if (pinned != null) 'pinned': pinned,
       if (lastOpenedAt != null) 'last_opened_at': lastOpenedAt,
+      if (capo != null) 'capo': capo,
+      if (bpm != null) 'bpm': bpm,
+      if (practiceStateJson != null) 'practice_state_json': practiceStateJson,
     });
   }
 
@@ -1474,6 +1605,9 @@ class ScoresCompanion extends UpdateCompanion<Score> {
     Value<DateTime>? updatedAt,
     Value<bool>? pinned,
     Value<DateTime?>? lastOpenedAt,
+    Value<int?>? capo,
+    Value<int?>? bpm,
+    Value<String?>? practiceStateJson,
   }) {
     return ScoresCompanion(
       id: id ?? this.id,
@@ -1488,6 +1622,9 @@ class ScoresCompanion extends UpdateCompanion<Score> {
       updatedAt: updatedAt ?? this.updatedAt,
       pinned: pinned ?? this.pinned,
       lastOpenedAt: lastOpenedAt ?? this.lastOpenedAt,
+      capo: capo ?? this.capo,
+      bpm: bpm ?? this.bpm,
+      practiceStateJson: practiceStateJson ?? this.practiceStateJson,
     );
   }
 
@@ -1530,6 +1667,15 @@ class ScoresCompanion extends UpdateCompanion<Score> {
     if (lastOpenedAt.present) {
       map['last_opened_at'] = Variable<DateTime>(lastOpenedAt.value);
     }
+    if (capo.present) {
+      map['capo'] = Variable<int>(capo.value);
+    }
+    if (bpm.present) {
+      map['bpm'] = Variable<int>(bpm.value);
+    }
+    if (practiceStateJson.present) {
+      map['practice_state_json'] = Variable<String>(practiceStateJson.value);
+    }
     return map;
   }
 
@@ -1547,7 +1693,578 @@ class ScoresCompanion extends UpdateCompanion<Score> {
           ..write('createdAt: $createdAt, ')
           ..write('updatedAt: $updatedAt, ')
           ..write('pinned: $pinned, ')
-          ..write('lastOpenedAt: $lastOpenedAt')
+          ..write('lastOpenedAt: $lastOpenedAt, ')
+          ..write('capo: $capo, ')
+          ..write('bpm: $bpm, ')
+          ..write('practiceStateJson: $practiceStateJson')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class $ScoreCollectionsTable extends ScoreCollections
+    with TableInfo<$ScoreCollectionsTable, ScoreCollection> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $ScoreCollectionsTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _idMeta = const VerificationMeta('id');
+  @override
+  late final GeneratedColumn<int> id = GeneratedColumn<int>(
+    'id',
+    aliasedName,
+    false,
+    hasAutoIncrement: true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'PRIMARY KEY AUTOINCREMENT',
+    ),
+  );
+  static const VerificationMeta _nameMeta = const VerificationMeta('name');
+  @override
+  late final GeneratedColumn<String> name = GeneratedColumn<String>(
+    'name',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _sortOrderMeta = const VerificationMeta(
+    'sortOrder',
+  );
+  @override
+  late final GeneratedColumn<int> sortOrder = GeneratedColumn<int>(
+    'sort_order',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(0),
+  );
+  static const VerificationMeta _createdAtMeta = const VerificationMeta(
+    'createdAt',
+  );
+  @override
+  late final GeneratedColumn<DateTime> createdAt = GeneratedColumn<DateTime>(
+    'created_at',
+    aliasedName,
+    false,
+    type: DriftSqlType.dateTime,
+    requiredDuringInsert: false,
+    defaultValue: currentDateAndTime,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [id, name, sortOrder, createdAt];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'score_collections';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<ScoreCollection> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('id')) {
+      context.handle(_idMeta, id.isAcceptableOrUnknown(data['id']!, _idMeta));
+    }
+    if (data.containsKey('name')) {
+      context.handle(
+        _nameMeta,
+        name.isAcceptableOrUnknown(data['name']!, _nameMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_nameMeta);
+    }
+    if (data.containsKey('sort_order')) {
+      context.handle(
+        _sortOrderMeta,
+        sortOrder.isAcceptableOrUnknown(data['sort_order']!, _sortOrderMeta),
+      );
+    }
+    if (data.containsKey('created_at')) {
+      context.handle(
+        _createdAtMeta,
+        createdAt.isAcceptableOrUnknown(data['created_at']!, _createdAtMeta),
+      );
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {id};
+  @override
+  ScoreCollection map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return ScoreCollection(
+      id: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}id'],
+      )!,
+      name: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}name'],
+      )!,
+      sortOrder: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}sort_order'],
+      )!,
+      createdAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.dateTime,
+        data['${effectivePrefix}created_at'],
+      )!,
+    );
+  }
+
+  @override
+  $ScoreCollectionsTable createAlias(String alias) {
+    return $ScoreCollectionsTable(attachedDatabase, alias);
+  }
+}
+
+class ScoreCollection extends DataClass implements Insertable<ScoreCollection> {
+  final int id;
+  final String name;
+  final int sortOrder;
+  final DateTime createdAt;
+  const ScoreCollection({
+    required this.id,
+    required this.name,
+    required this.sortOrder,
+    required this.createdAt,
+  });
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['id'] = Variable<int>(id);
+    map['name'] = Variable<String>(name);
+    map['sort_order'] = Variable<int>(sortOrder);
+    map['created_at'] = Variable<DateTime>(createdAt);
+    return map;
+  }
+
+  ScoreCollectionsCompanion toCompanion(bool nullToAbsent) {
+    return ScoreCollectionsCompanion(
+      id: Value(id),
+      name: Value(name),
+      sortOrder: Value(sortOrder),
+      createdAt: Value(createdAt),
+    );
+  }
+
+  factory ScoreCollection.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return ScoreCollection(
+      id: serializer.fromJson<int>(json['id']),
+      name: serializer.fromJson<String>(json['name']),
+      sortOrder: serializer.fromJson<int>(json['sortOrder']),
+      createdAt: serializer.fromJson<DateTime>(json['createdAt']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'id': serializer.toJson<int>(id),
+      'name': serializer.toJson<String>(name),
+      'sortOrder': serializer.toJson<int>(sortOrder),
+      'createdAt': serializer.toJson<DateTime>(createdAt),
+    };
+  }
+
+  ScoreCollection copyWith({
+    int? id,
+    String? name,
+    int? sortOrder,
+    DateTime? createdAt,
+  }) => ScoreCollection(
+    id: id ?? this.id,
+    name: name ?? this.name,
+    sortOrder: sortOrder ?? this.sortOrder,
+    createdAt: createdAt ?? this.createdAt,
+  );
+  ScoreCollection copyWithCompanion(ScoreCollectionsCompanion data) {
+    return ScoreCollection(
+      id: data.id.present ? data.id.value : this.id,
+      name: data.name.present ? data.name.value : this.name,
+      sortOrder: data.sortOrder.present ? data.sortOrder.value : this.sortOrder,
+      createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ScoreCollection(')
+          ..write('id: $id, ')
+          ..write('name: $name, ')
+          ..write('sortOrder: $sortOrder, ')
+          ..write('createdAt: $createdAt')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(id, name, sortOrder, createdAt);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ScoreCollection &&
+          other.id == this.id &&
+          other.name == this.name &&
+          other.sortOrder == this.sortOrder &&
+          other.createdAt == this.createdAt);
+}
+
+class ScoreCollectionsCompanion extends UpdateCompanion<ScoreCollection> {
+  final Value<int> id;
+  final Value<String> name;
+  final Value<int> sortOrder;
+  final Value<DateTime> createdAt;
+  const ScoreCollectionsCompanion({
+    this.id = const Value.absent(),
+    this.name = const Value.absent(),
+    this.sortOrder = const Value.absent(),
+    this.createdAt = const Value.absent(),
+  });
+  ScoreCollectionsCompanion.insert({
+    this.id = const Value.absent(),
+    required String name,
+    this.sortOrder = const Value.absent(),
+    this.createdAt = const Value.absent(),
+  }) : name = Value(name);
+  static Insertable<ScoreCollection> custom({
+    Expression<int>? id,
+    Expression<String>? name,
+    Expression<int>? sortOrder,
+    Expression<DateTime>? createdAt,
+  }) {
+    return RawValuesInsertable({
+      if (id != null) 'id': id,
+      if (name != null) 'name': name,
+      if (sortOrder != null) 'sort_order': sortOrder,
+      if (createdAt != null) 'created_at': createdAt,
+    });
+  }
+
+  ScoreCollectionsCompanion copyWith({
+    Value<int>? id,
+    Value<String>? name,
+    Value<int>? sortOrder,
+    Value<DateTime>? createdAt,
+  }) {
+    return ScoreCollectionsCompanion(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      sortOrder: sortOrder ?? this.sortOrder,
+      createdAt: createdAt ?? this.createdAt,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (id.present) {
+      map['id'] = Variable<int>(id.value);
+    }
+    if (name.present) {
+      map['name'] = Variable<String>(name.value);
+    }
+    if (sortOrder.present) {
+      map['sort_order'] = Variable<int>(sortOrder.value);
+    }
+    if (createdAt.present) {
+      map['created_at'] = Variable<DateTime>(createdAt.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ScoreCollectionsCompanion(')
+          ..write('id: $id, ')
+          ..write('name: $name, ')
+          ..write('sortOrder: $sortOrder, ')
+          ..write('createdAt: $createdAt')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class $ScoreCollectionItemsTable extends ScoreCollectionItems
+    with TableInfo<$ScoreCollectionItemsTable, ScoreCollectionItem> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $ScoreCollectionItemsTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _collectionIdMeta = const VerificationMeta(
+    'collectionId',
+  );
+  @override
+  late final GeneratedColumn<int> collectionId = GeneratedColumn<int>(
+    'collection_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _scoreIdMeta = const VerificationMeta(
+    'scoreId',
+  );
+  @override
+  late final GeneratedColumn<int> scoreId = GeneratedColumn<int>(
+    'score_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _sortOrderMeta = const VerificationMeta(
+    'sortOrder',
+  );
+  @override
+  late final GeneratedColumn<int> sortOrder = GeneratedColumn<int>(
+    'sort_order',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(0),
+  );
+  @override
+  List<GeneratedColumn> get $columns => [collectionId, scoreId, sortOrder];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'score_collection_items';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<ScoreCollectionItem> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('collection_id')) {
+      context.handle(
+        _collectionIdMeta,
+        collectionId.isAcceptableOrUnknown(
+          data['collection_id']!,
+          _collectionIdMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_collectionIdMeta);
+    }
+    if (data.containsKey('score_id')) {
+      context.handle(
+        _scoreIdMeta,
+        scoreId.isAcceptableOrUnknown(data['score_id']!, _scoreIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_scoreIdMeta);
+    }
+    if (data.containsKey('sort_order')) {
+      context.handle(
+        _sortOrderMeta,
+        sortOrder.isAcceptableOrUnknown(data['sort_order']!, _sortOrderMeta),
+      );
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {collectionId, scoreId};
+  @override
+  ScoreCollectionItem map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return ScoreCollectionItem(
+      collectionId: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}collection_id'],
+      )!,
+      scoreId: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}score_id'],
+      )!,
+      sortOrder: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}sort_order'],
+      )!,
+    );
+  }
+
+  @override
+  $ScoreCollectionItemsTable createAlias(String alias) {
+    return $ScoreCollectionItemsTable(attachedDatabase, alias);
+  }
+}
+
+class ScoreCollectionItem extends DataClass
+    implements Insertable<ScoreCollectionItem> {
+  final int collectionId;
+  final int scoreId;
+  final int sortOrder;
+  const ScoreCollectionItem({
+    required this.collectionId,
+    required this.scoreId,
+    required this.sortOrder,
+  });
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['collection_id'] = Variable<int>(collectionId);
+    map['score_id'] = Variable<int>(scoreId);
+    map['sort_order'] = Variable<int>(sortOrder);
+    return map;
+  }
+
+  ScoreCollectionItemsCompanion toCompanion(bool nullToAbsent) {
+    return ScoreCollectionItemsCompanion(
+      collectionId: Value(collectionId),
+      scoreId: Value(scoreId),
+      sortOrder: Value(sortOrder),
+    );
+  }
+
+  factory ScoreCollectionItem.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return ScoreCollectionItem(
+      collectionId: serializer.fromJson<int>(json['collectionId']),
+      scoreId: serializer.fromJson<int>(json['scoreId']),
+      sortOrder: serializer.fromJson<int>(json['sortOrder']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'collectionId': serializer.toJson<int>(collectionId),
+      'scoreId': serializer.toJson<int>(scoreId),
+      'sortOrder': serializer.toJson<int>(sortOrder),
+    };
+  }
+
+  ScoreCollectionItem copyWith({
+    int? collectionId,
+    int? scoreId,
+    int? sortOrder,
+  }) => ScoreCollectionItem(
+    collectionId: collectionId ?? this.collectionId,
+    scoreId: scoreId ?? this.scoreId,
+    sortOrder: sortOrder ?? this.sortOrder,
+  );
+  ScoreCollectionItem copyWithCompanion(ScoreCollectionItemsCompanion data) {
+    return ScoreCollectionItem(
+      collectionId: data.collectionId.present
+          ? data.collectionId.value
+          : this.collectionId,
+      scoreId: data.scoreId.present ? data.scoreId.value : this.scoreId,
+      sortOrder: data.sortOrder.present ? data.sortOrder.value : this.sortOrder,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ScoreCollectionItem(')
+          ..write('collectionId: $collectionId, ')
+          ..write('scoreId: $scoreId, ')
+          ..write('sortOrder: $sortOrder')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(collectionId, scoreId, sortOrder);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ScoreCollectionItem &&
+          other.collectionId == this.collectionId &&
+          other.scoreId == this.scoreId &&
+          other.sortOrder == this.sortOrder);
+}
+
+class ScoreCollectionItemsCompanion
+    extends UpdateCompanion<ScoreCollectionItem> {
+  final Value<int> collectionId;
+  final Value<int> scoreId;
+  final Value<int> sortOrder;
+  final Value<int> rowid;
+  const ScoreCollectionItemsCompanion({
+    this.collectionId = const Value.absent(),
+    this.scoreId = const Value.absent(),
+    this.sortOrder = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  ScoreCollectionItemsCompanion.insert({
+    required int collectionId,
+    required int scoreId,
+    this.sortOrder = const Value.absent(),
+    this.rowid = const Value.absent(),
+  }) : collectionId = Value(collectionId),
+       scoreId = Value(scoreId);
+  static Insertable<ScoreCollectionItem> custom({
+    Expression<int>? collectionId,
+    Expression<int>? scoreId,
+    Expression<int>? sortOrder,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (collectionId != null) 'collection_id': collectionId,
+      if (scoreId != null) 'score_id': scoreId,
+      if (sortOrder != null) 'sort_order': sortOrder,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  ScoreCollectionItemsCompanion copyWith({
+    Value<int>? collectionId,
+    Value<int>? scoreId,
+    Value<int>? sortOrder,
+    Value<int>? rowid,
+  }) {
+    return ScoreCollectionItemsCompanion(
+      collectionId: collectionId ?? this.collectionId,
+      scoreId: scoreId ?? this.scoreId,
+      sortOrder: sortOrder ?? this.sortOrder,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (collectionId.present) {
+      map['collection_id'] = Variable<int>(collectionId.value);
+    }
+    if (scoreId.present) {
+      map['score_id'] = Variable<int>(scoreId.value);
+    }
+    if (sortOrder.present) {
+      map['sort_order'] = Variable<int>(sortOrder.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ScoreCollectionItemsCompanion(')
+          ..write('collectionId: $collectionId, ')
+          ..write('scoreId: $scoreId, ')
+          ..write('sortOrder: $sortOrder, ')
+          ..write('rowid: $rowid')
           ..write(')'))
         .toString();
   }
@@ -1562,6 +2279,11 @@ abstract class _$AppDatabase extends GeneratedDatabase {
   late final $TuningPresetsTable tuningPresets = $TuningPresetsTable(this);
   late final $SettingsTable settings = $SettingsTable(this);
   late final $ScoresTable scores = $ScoresTable(this);
+  late final $ScoreCollectionsTable scoreCollections = $ScoreCollectionsTable(
+    this,
+  );
+  late final $ScoreCollectionItemsTable scoreCollectionItems =
+      $ScoreCollectionItemsTable(this);
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -1571,6 +2293,8 @@ abstract class _$AppDatabase extends GeneratedDatabase {
     tuningPresets,
     settings,
     scores,
+    scoreCollections,
+    scoreCollectionItems,
   ];
   @override
   DriftDatabaseOptions get options =>
@@ -2119,6 +2843,9 @@ typedef $$ScoresTableCreateCompanionBuilder = ScoresCompanion Function({
   Value<DateTime> updatedAt,
   Value<bool> pinned,
   Value<DateTime?> lastOpenedAt,
+  Value<int?> capo,
+  Value<int?> bpm,
+  Value<String?> practiceStateJson,
 });
 typedef $$ScoresTableUpdateCompanionBuilder = ScoresCompanion Function({
   Value<int> id,
@@ -2133,6 +2860,9 @@ typedef $$ScoresTableUpdateCompanionBuilder = ScoresCompanion Function({
   Value<DateTime> updatedAt,
   Value<bool> pinned,
   Value<DateTime?> lastOpenedAt,
+  Value<int?> capo,
+  Value<int?> bpm,
+  Value<String?> practiceStateJson,
 });
 
 class $$ScoresTableFilterComposer
@@ -2201,6 +2931,21 @@ class $$ScoresTableFilterComposer
 
   ColumnFilters<DateTime> get lastOpenedAt => $composableBuilder(
     column: $table.lastOpenedAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get capo => $composableBuilder(
+    column: $table.capo,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get bpm => $composableBuilder(
+    column: $table.bpm,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get practiceStateJson => $composableBuilder(
+    column: $table.practiceStateJson,
     builder: (column) => ColumnFilters(column),
   );
 }
@@ -2273,6 +3018,21 @@ class $$ScoresTableOrderingComposer
     column: $table.lastOpenedAt,
     builder: (column) => ColumnOrderings(column),
   );
+
+  ColumnOrderings<int> get capo => $composableBuilder(
+    column: $table.capo,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get bpm => $composableBuilder(
+    column: $table.bpm,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get practiceStateJson => $composableBuilder(
+    column: $table.practiceStateJson,
+    builder: (column) => ColumnOrderings(column),
+  );
 }
 
 class $$ScoresTableAnnotationComposer
@@ -2325,6 +3085,17 @@ class $$ScoresTableAnnotationComposer
     column: $table.lastOpenedAt,
     builder: (column) => column,
   );
+
+  GeneratedColumn<int> get capo =>
+      $composableBuilder(column: $table.capo, builder: (column) => column);
+
+  GeneratedColumn<int> get bpm =>
+      $composableBuilder(column: $table.bpm, builder: (column) => column);
+
+  GeneratedColumn<String> get practiceStateJson => $composableBuilder(
+    column: $table.practiceStateJson,
+    builder: (column) => column,
+  );
 }
 
 class $$ScoresTableTableManager
@@ -2367,6 +3138,9 @@ class $$ScoresTableTableManager
                 Value<DateTime> updatedAt = const Value.absent(),
                 Value<bool> pinned = const Value.absent(),
                 Value<DateTime?> lastOpenedAt = const Value.absent(),
+                Value<int?> capo = const Value.absent(),
+                Value<int?> bpm = const Value.absent(),
+                Value<String?> practiceStateJson = const Value.absent(),
               }) => ScoresCompanion(
                 id: id,
                 title: title,
@@ -2380,6 +3154,9 @@ class $$ScoresTableTableManager
                 updatedAt: updatedAt,
                 pinned: pinned,
                 lastOpenedAt: lastOpenedAt,
+                capo: capo,
+                bpm: bpm,
+                practiceStateJson: practiceStateJson,
               ),
           createCompanionCallback:
               ({
@@ -2395,6 +3172,9 @@ class $$ScoresTableTableManager
                 Value<DateTime> updatedAt = const Value.absent(),
                 Value<bool> pinned = const Value.absent(),
                 Value<DateTime?> lastOpenedAt = const Value.absent(),
+                Value<int?> capo = const Value.absent(),
+                Value<int?> bpm = const Value.absent(),
+                Value<String?> practiceStateJson = const Value.absent(),
               }) => ScoresCompanion.insert(
                 id: id,
                 title: title,
@@ -2408,6 +3188,9 @@ class $$ScoresTableTableManager
                 updatedAt: updatedAt,
                 pinned: pinned,
                 lastOpenedAt: lastOpenedAt,
+                capo: capo,
+                bpm: bpm,
+                practiceStateJson: practiceStateJson,
               ),
           withReferenceMapper: (p0) => p0
               .map(
@@ -2440,6 +3223,387 @@ typedef $$ScoresTableProcessedTableManager =
       Score,
       PrefetchHooks Function()
     >;
+typedef $$ScoreCollectionsTableCreateCompanionBuilder =
+    ScoreCollectionsCompanion Function({
+      Value<int> id,
+      required String name,
+      Value<int> sortOrder,
+      Value<DateTime> createdAt,
+    });
+typedef $$ScoreCollectionsTableUpdateCompanionBuilder =
+    ScoreCollectionsCompanion Function({
+      Value<int> id,
+      Value<String> name,
+      Value<int> sortOrder,
+      Value<DateTime> createdAt,
+    });
+
+class $$ScoreCollectionsTableFilterComposer
+    extends Composer<_$AppDatabase, $ScoreCollectionsTable> {
+  $$ScoreCollectionsTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<int> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get name => $composableBuilder(
+    column: $table.name,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get sortOrder => $composableBuilder(
+    column: $table.sortOrder,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<DateTime> get createdAt => $composableBuilder(
+    column: $table.createdAt,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$ScoreCollectionsTableOrderingComposer
+    extends Composer<_$AppDatabase, $ScoreCollectionsTable> {
+  $$ScoreCollectionsTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<int> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get name => $composableBuilder(
+    column: $table.name,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get sortOrder => $composableBuilder(
+    column: $table.sortOrder,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<DateTime> get createdAt => $composableBuilder(
+    column: $table.createdAt,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$ScoreCollectionsTableAnnotationComposer
+    extends Composer<_$AppDatabase, $ScoreCollectionsTable> {
+  $$ScoreCollectionsTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<int> get id =>
+      $composableBuilder(column: $table.id, builder: (column) => column);
+
+  GeneratedColumn<String> get name =>
+      $composableBuilder(column: $table.name, builder: (column) => column);
+
+  GeneratedColumn<int> get sortOrder =>
+      $composableBuilder(column: $table.sortOrder, builder: (column) => column);
+
+  GeneratedColumn<DateTime> get createdAt =>
+      $composableBuilder(column: $table.createdAt, builder: (column) => column);
+}
+
+class $$ScoreCollectionsTableTableManager
+    extends
+        RootTableManager<
+          _$AppDatabase,
+          $ScoreCollectionsTable,
+          ScoreCollection,
+          $$ScoreCollectionsTableFilterComposer,
+          $$ScoreCollectionsTableOrderingComposer,
+          $$ScoreCollectionsTableAnnotationComposer,
+          $$ScoreCollectionsTableCreateCompanionBuilder,
+          $$ScoreCollectionsTableUpdateCompanionBuilder,
+          (
+            ScoreCollection,
+            BaseReferences<
+              _$AppDatabase,
+              $ScoreCollectionsTable,
+              ScoreCollection
+            >,
+          ),
+          ScoreCollection,
+          PrefetchHooks Function()
+        > {
+  $$ScoreCollectionsTableTableManager(
+    _$AppDatabase db,
+    $ScoreCollectionsTable table,
+  ) : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$ScoreCollectionsTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$ScoreCollectionsTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$ScoreCollectionsTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback:
+              ({
+                Value<int> id = const Value.absent(),
+                Value<String> name = const Value.absent(),
+                Value<int> sortOrder = const Value.absent(),
+                Value<DateTime> createdAt = const Value.absent(),
+              }) => ScoreCollectionsCompanion(
+                id: id,
+                name: name,
+                sortOrder: sortOrder,
+                createdAt: createdAt,
+              ),
+          createCompanionCallback:
+              ({
+                Value<int> id = const Value.absent(),
+                required String name,
+                Value<int> sortOrder = const Value.absent(),
+                Value<DateTime> createdAt = const Value.absent(),
+              }) => ScoreCollectionsCompanion.insert(
+                id: id,
+                name: name,
+                sortOrder: sortOrder,
+                createdAt: createdAt,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<$ScoreCollectionsTable, ScoreCollection>(table),
+                  BaseReferences<
+                    _$AppDatabase,
+                    $ScoreCollectionsTable,
+                    ScoreCollection
+                  >(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$ScoreCollectionsTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDatabase,
+      $ScoreCollectionsTable,
+      ScoreCollection,
+      $$ScoreCollectionsTableFilterComposer,
+      $$ScoreCollectionsTableOrderingComposer,
+      $$ScoreCollectionsTableAnnotationComposer,
+      $$ScoreCollectionsTableCreateCompanionBuilder,
+      $$ScoreCollectionsTableUpdateCompanionBuilder,
+      (
+        ScoreCollection,
+        BaseReferences<_$AppDatabase, $ScoreCollectionsTable, ScoreCollection>,
+      ),
+      ScoreCollection,
+      PrefetchHooks Function()
+    >;
+typedef $$ScoreCollectionItemsTableCreateCompanionBuilder =
+    ScoreCollectionItemsCompanion Function({
+      required int collectionId,
+      required int scoreId,
+      Value<int> sortOrder,
+      Value<int> rowid,
+    });
+typedef $$ScoreCollectionItemsTableUpdateCompanionBuilder =
+    ScoreCollectionItemsCompanion Function({
+      Value<int> collectionId,
+      Value<int> scoreId,
+      Value<int> sortOrder,
+      Value<int> rowid,
+    });
+
+class $$ScoreCollectionItemsTableFilterComposer
+    extends Composer<_$AppDatabase, $ScoreCollectionItemsTable> {
+  $$ScoreCollectionItemsTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<int> get collectionId => $composableBuilder(
+    column: $table.collectionId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get scoreId => $composableBuilder(
+    column: $table.scoreId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get sortOrder => $composableBuilder(
+    column: $table.sortOrder,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$ScoreCollectionItemsTableOrderingComposer
+    extends Composer<_$AppDatabase, $ScoreCollectionItemsTable> {
+  $$ScoreCollectionItemsTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<int> get collectionId => $composableBuilder(
+    column: $table.collectionId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get scoreId => $composableBuilder(
+    column: $table.scoreId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get sortOrder => $composableBuilder(
+    column: $table.sortOrder,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$ScoreCollectionItemsTableAnnotationComposer
+    extends Composer<_$AppDatabase, $ScoreCollectionItemsTable> {
+  $$ScoreCollectionItemsTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<int> get collectionId => $composableBuilder(
+    column: $table.collectionId,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get scoreId =>
+      $composableBuilder(column: $table.scoreId, builder: (column) => column);
+
+  GeneratedColumn<int> get sortOrder =>
+      $composableBuilder(column: $table.sortOrder, builder: (column) => column);
+}
+
+class $$ScoreCollectionItemsTableTableManager
+    extends
+        RootTableManager<
+          _$AppDatabase,
+          $ScoreCollectionItemsTable,
+          ScoreCollectionItem,
+          $$ScoreCollectionItemsTableFilterComposer,
+          $$ScoreCollectionItemsTableOrderingComposer,
+          $$ScoreCollectionItemsTableAnnotationComposer,
+          $$ScoreCollectionItemsTableCreateCompanionBuilder,
+          $$ScoreCollectionItemsTableUpdateCompanionBuilder,
+          (
+            ScoreCollectionItem,
+            BaseReferences<
+              _$AppDatabase,
+              $ScoreCollectionItemsTable,
+              ScoreCollectionItem
+            >,
+          ),
+          ScoreCollectionItem,
+          PrefetchHooks Function()
+        > {
+  $$ScoreCollectionItemsTableTableManager(
+    _$AppDatabase db,
+    $ScoreCollectionItemsTable table,
+  ) : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$ScoreCollectionItemsTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$ScoreCollectionItemsTableOrderingComposer(
+                $db: db,
+                $table: table,
+              ),
+          createComputedFieldComposer: () =>
+              $$ScoreCollectionItemsTableAnnotationComposer(
+                $db: db,
+                $table: table,
+              ),
+          updateCompanionCallback:
+              ({
+                Value<int> collectionId = const Value.absent(),
+                Value<int> scoreId = const Value.absent(),
+                Value<int> sortOrder = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => ScoreCollectionItemsCompanion(
+                collectionId: collectionId,
+                scoreId: scoreId,
+                sortOrder: sortOrder,
+                rowid: rowid,
+              ),
+          createCompanionCallback:
+              ({
+                required int collectionId,
+                required int scoreId,
+                Value<int> sortOrder = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => ScoreCollectionItemsCompanion.insert(
+                collectionId: collectionId,
+                scoreId: scoreId,
+                sortOrder: sortOrder,
+                rowid: rowid,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<$ScoreCollectionItemsTable, ScoreCollectionItem>(
+                    table,
+                  ),
+                  BaseReferences<
+                    _$AppDatabase,
+                    $ScoreCollectionItemsTable,
+                    ScoreCollectionItem
+                  >(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$ScoreCollectionItemsTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDatabase,
+      $ScoreCollectionItemsTable,
+      ScoreCollectionItem,
+      $$ScoreCollectionItemsTableFilterComposer,
+      $$ScoreCollectionItemsTableOrderingComposer,
+      $$ScoreCollectionItemsTableAnnotationComposer,
+      $$ScoreCollectionItemsTableCreateCompanionBuilder,
+      $$ScoreCollectionItemsTableUpdateCompanionBuilder,
+      (
+        ScoreCollectionItem,
+        BaseReferences<
+          _$AppDatabase,
+          $ScoreCollectionItemsTable,
+          ScoreCollectionItem
+        >,
+      ),
+      ScoreCollectionItem,
+      PrefetchHooks Function()
+    >;
 
 class $AppDatabaseManager {
   final _$AppDatabase _db;
@@ -2452,4 +3616,8 @@ class $AppDatabaseManager {
       $$SettingsTableTableManager(_db, _db.settings);
   $$ScoresTableTableManager get scores =>
       $$ScoresTableTableManager(_db, _db.scores);
+  $$ScoreCollectionsTableTableManager get scoreCollections =>
+      $$ScoreCollectionsTableTableManager(_db, _db.scoreCollections);
+  $$ScoreCollectionItemsTableTableManager get scoreCollectionItems =>
+      $$ScoreCollectionItemsTableTableManager(_db, _db.scoreCollectionItems);
 }

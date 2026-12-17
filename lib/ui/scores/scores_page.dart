@@ -1,6 +1,7 @@
 import 'dart:async' show unawaited;
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show ImageFilter;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
@@ -15,6 +16,7 @@ import '../../state/tuning_state.dart';
 import '../gbar_background.dart';
 import '../theme.dart';
 import '../tip_bar.dart';
+import 'collection_dialogs.dart';
 import 'recycle_bin_page.dart';
 import 'score_detail_page.dart';
 import 'score_filter.dart';
@@ -45,16 +47,20 @@ class _ScoresPageState extends State<ScoresPage> {
   // 搜索与筛选（2026-11-03 走查三件套；2026-12-11 规格书 2.2 重做）。
   final _searchCtrl = TextEditingController();
   final _searchFocus = FocusNode();
-  String? _typeFilter;
-  // 调弦筛选：null = 全部；其余取值见 score_filter.dart（未设置 / 预设 /
-  // 原始音名 / 其他特殊调弦）。
-  String? _tuningFilter;
+  // 类型 / 调弦 / 合集：三个维度均为多选（2026-12-16 合集规格 2.1），
+  // 维内 OR、跨维度 AND。合集键为真实合集 id 或 unclassifiedKey。
+  final Set<String> _typeFilters = {};
+  final Set<String> _tuningFilters = {};
+  final Set<int> _collectionFilters = {};
+  List<ScoreCollection> _collections = const [];
+  Map<int, List<int>> _scoreCollections = const {};
   // 调弦下拉：冷门调弦默认折叠，点过"展开全部"后全部列出。
   bool _expandSpecial = false;
   // 调弦下拉里的过滤词（条目多时才显示过滤框）。
   final _tuningSearchCtrl = TextEditingController();
   final _tuningMenuCtl = MenuController();
   final _typeMenuCtl = MenuController();
+  final _collectionMenuCtl = MenuController();
   // 曲名的拼音检索文本缓存（按曲名）。
   final _pinyin = <String, List<String>>{};
   // 多选模式（2026-11-05 用户定案：双端统一 iOS 信息 app 交互）。
@@ -133,10 +139,18 @@ class _ScoresPageState extends State<ScoresPage> {
     final counts = <int, int>{
       for (final s in list) s.id: repo.files.pagePngs(s.id).length,
     };
+    final collections = await repo.listCollections();
+    final scoreCollections = await repo.collectionIdsByScore();
+    final valid = {for (final c in collections) c.id};
     if (mounted) {
       setState(() {
         _scores = list;
         _pageCounts = counts;
+        _collections = collections;
+        _scoreCollections = scoreCollections;
+        // 合集已被删除（别处或管理弹窗）时剔除筛选项，避免停在空条件。
+        _collectionFilters
+            .removeWhere((id) => id != unclassifiedKey && !valid.contains(id));
       });
     }
   }
@@ -177,17 +191,30 @@ class _ScoresPageState extends State<ScoresPage> {
     final name = file.name.replaceFirst(RegExp(r'\.[^.]+$'), '');
     final title = await _askTitle(name);
     if (title == null || title.trim().isEmpty || !mounted) return;
-    setState(() => _busy = true);
+    // 等待提示与批量导入同一样式（列表顶部的转圈 + 文案行）：导入含 OCR
+    // 识别要几秒，按钮上的小转圈不够看（2026-12-15 用户反馈）。
+    setState(() {
+      _busy = true;
+      _batchProgress = '正在导入「${title.trim()}」…';
+    });
     try {
-      await repo.importScore(title: title.trim(), source: File(file.path));
+      final score = await repo.importScore(title: title.trim(), source: File(file.path));
       await _reload();
+      // 自动识别结果提示（2026-12-15 用户定）：识别到的列出来请用户核对，
+      // 一项都没识别到的提示去参数卡补充；GTP 谱无需识别不提示。
+      await _showPrefillHint(repo, score.id);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(tipBar(Text('导入失败：$e')));
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _batchProgress = null;
+        });
+      }
     }
   }
 
@@ -254,17 +281,35 @@ class _ScoresPageState extends State<ScoresPage> {
     if (confirmed == null || confirmed.isEmpty || !mounted) return;
     final title = await _askTitle(p.basename(dirPath));
     if (title == null || title.trim().isEmpty || !mounted) return;
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _batchProgress = '正在导入「${title.trim()}」…';
+    });
     try {
-      await repo.importImages(title: title.trim(), images: confirmed);
+      final score = await repo.importImages(title: title.trim(), images: confirmed);
       await _reload();
+      await _showPrefillHint(repo, score.id);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(tipBar(Text('导入失败：$e')));
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _batchProgress = null;
+        });
+      }
+    }
+  }
+
+  /// 导入完成后的自动识别结果提示（2026-12-15；单文件导入与图片合成
+  /// 共用）：识别到的列出来请核对，未识别到提示去参数卡补充。
+  Future<void> _showPrefillHint(ScoreRepository repo, int id) async {
+    final hint = await repo.prefillHint(id);
+    if (mounted && hint != null) {
+      ScaffoldMessenger.of(context).showSnackBar(tipBar(Text(hint)));
     }
   }
 
@@ -299,17 +344,26 @@ class _ScoresPageState extends State<ScoresPage> {
     final title = await _askTitle(
         p.basenameWithoutExtension(confirmed.first.path));
     if (title == null || title.trim().isEmpty || !mounted) return;
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _batchProgress = '正在导入「${title.trim()}」（${confirmed.length} 张图片）…';
+    });
     try {
-      await repo.importImages(title: title.trim(), images: confirmed);
+      final score = await repo.importImages(title: title.trim(), images: confirmed);
       await _reload();
+      await _showPrefillHint(repo, score.id);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(tipBar(Text('导入失败：$e')));
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _batchProgress = null;
+        });
+      }
     }
   }
 
@@ -340,11 +394,63 @@ class _ScoresPageState extends State<ScoresPage> {
   /// 当前搜索词（按空格拆开，大小写不敏感）。
   List<String> get _tokens => splitTokens(_searchCtrl.text);
 
-  /// 有没有筛选条件（搜索词、类型、调弦任一项）。
+  /// 有没有筛选条件（搜索词、合集、类型、调弦任一项）。
   bool get _filtering =>
       _searchCtrl.text.trim().isNotEmpty ||
-      _typeFilter != null ||
-      _tuningFilter != null;
+      _collectionFilters.isNotEmpty ||
+      _typeFilters.isNotEmpty ||
+      _tuningFilters.isNotEmpty;
+
+  /// 合集胶囊/摘要文案：按合集排序列出已勾选名称，"未归类曲谱"在末尾。
+  List<String> get _collectionFilterLabels => [
+        for (final c in _collections)
+          if (_collectionFilters.contains(c.id)) c.name,
+        if (_collectionFilters.contains(unclassifiedKey)) '未归类曲谱',
+      ];
+
+  /// 类型胶囊/摘要文案。
+  List<String> get _typeFilterLabels => [
+        for (final t in const ['gtp', 'pdf', 'image'])
+          if (_typeFilters.contains(t)) scoreTypeLabel(t),
+      ];
+
+  /// 调弦胶囊/摘要文案：按下拉菜单顺序给出已勾选名称。
+  List<String> _tuningFilterLabels(
+      ({int unsetCount, List<TuningOption> presets, List<TuningOption> raws})
+          menu) {
+    final out = <String>[];
+    void add(String key, String label) {
+      if (_tuningFilters.contains(key)) out.add(label);
+    }
+
+    add(unsetTuningKey, '未设置调弦');
+    for (final o in menu.presets) {
+      add(o.key, o.label);
+    }
+    for (final o in menu.raws) {
+      add(o.key, o.label);
+    }
+    add(otherSpecialTuningKey, '其他特殊调弦');
+    if (out.length < _tuningFilters.length) {
+      for (final k in _tuningFilters) {
+        final known = k == unsetTuningKey ||
+            k == otherSpecialTuningKey ||
+            menu.presets.any((o) => o.key == k) ||
+            menu.raws.any((o) => o.key == k);
+        if (!known) out.add('已选');
+      }
+    }
+    return out;
+  }
+
+  /// 合集筛选恰为单一真实合集（非未归类）时返回该 id，否则 null。
+  int? get _singleRealCollectionFilter {
+    if (_collectionFilters.length != 1) return null;
+    final id = _collectionFilters.first;
+    if (id == unclassifiedKey) return null;
+    if (!_collections.any((c) => c.id == id)) return null;
+    return id;
+  }
 
   void _scrollTop() {
     if (_scrollCtrl.hasClients) _scrollCtrl.jumpTo(0);
@@ -354,24 +460,26 @@ class _ScoresPageState extends State<ScoresPage> {
   void _resetAllFilters() {
     _searchCtrl.clear();
     setState(() {
-      _typeFilter = null;
-      _tuningFilter = null;
+      _collectionFilters.clear();
+      _typeFilters.clear();
+      _tuningFilters.clear();
     });
     _scrollTop();
   }
 
-  /// 一份曲谱是否通过当前的类型、调弦和搜索词（三者取交集）。
-  bool _matches(
-      Score s, TuningRef ref, List<String> tokens, Set<String> collapsed) {
-    if (_typeFilter != null && s.sourceType != _typeFilter) return false;
-    if (!matchesTuningFilter(ref, _tuningFilter, collapsed)) return false;
+  /// 一份曲谱是否通过当前合集、类型、调弦和搜索词（跨维度取交集，维度内 OR）。
+  bool _matches(Score s, TuningRef ref, List<String> tokens,
+      Set<String> collapsed, List<int> scoreCols) {
+    if (!matchesCollectionFilter(_collectionFilters, scoreCols)) return false;
+    if (!matchesAny(_typeFilters, s.sourceType)) return false;
+    if (!matchesTuningFilterMulti(ref, _tuningFilters, collapsed)) return false;
     if (tokens.isEmpty) return true;
     return matchesTokens(
         searchHaystack(s, ref, _pinyin[s.title] ??= pinyinKeys(s.title)), tokens);
   }
 
-  /// 当前筛选结果（类型、调弦、搜索词取交集）。删除时按它再筛一遍：被筛
-  /// 掉的曲谱即使之前勾过，也不进批量删除队列。
+  /// 当前筛选结果（搜索词、合集、类型、调弦取交集）。删除时按它再筛一遍：
+  /// 被筛掉的曲谱即使之前勾过，也不进批量删除队列。
   List<Score> _filteredList(TuningState tuning) {
     final list = _scores ?? const <Score>[];
     final refs = {for (final s in list) s.id: resolveTuning(s.tuning, tuning)};
@@ -379,7 +487,9 @@ class _ScoresPageState extends State<ScoresPage> {
     final tokens = _tokens;
     return [
       for (final s in list)
-        if (_matches(s, refs[s.id]!, tokens, collapsed)) s
+        if (_matches(s, refs[s.id]!, tokens, collapsed,
+            _scoreCollections[s.id] ?? const []))
+          s
     ];
   }
 
@@ -402,24 +512,170 @@ class _ScoresPageState extends State<ScoresPage> {
     }
   }
 
-  /// 打开曲谱（列表行、工作台卡片、长按卡片共用）。
+  /// 打开曲谱（列表行、工作台卡片、长按卡片共用）。单一合集筛选时把来源
+  /// 合集告知详情页（左侧曲单树优先展开它）。
   Future<void> _openScore(Score s) async {
     _swipedId = null;
+    final sourceCollection = _singleRealCollectionFilter;
     await Navigator.push(
-        context, MaterialPageRoute(builder: (_) => ScoreDetailPage(scoreId: s.id)));
+        context,
+        MaterialPageRoute(
+            builder: (_) => ScoreDetailPage(
+                scoreId: s.id, initialCollectionId: sourceCollection)));
     if (mounted) _reload();
   }
 
-  void _setTypeFilter(String? value) {
-    _typeMenuCtl.close();
-    setState(() => _typeFilter = value);
+  void _toggleCollection(int key) {
+    setState(() {
+      if (!_collectionFilters.remove(key)) _collectionFilters.add(key);
+    });
     _scrollTop();
   }
 
-  void _setTuningFilter(String? value) {
-    _tuningMenuCtl.close();
-    setState(() => _tuningFilter = value);
+  void _toggleType(String value) {
+    setState(() {
+      if (!_typeFilters.remove(value)) _typeFilters.add(value);
+    });
     _scrollTop();
+  }
+
+  void _toggleTuning(String key) {
+    setState(() {
+      if (!_tuningFilters.remove(key)) _tuningFilters.add(key);
+    });
+    _scrollTop();
+  }
+
+  void _clearCollectionFilters() {
+    setState(_collectionFilters.clear);
+    _scrollTop();
+  }
+
+  void _clearTypeFilters() {
+    setState(_typeFilters.clear);
+    _scrollTop();
+  }
+
+  void _clearTuningFilters() {
+    setState(_tuningFilters.clear);
+    _scrollTop();
+  }
+
+  /// 合集所属（按合集排序列出该曲所属合集）。
+  List<ScoreCollection> _scoreCols(int scoreId) {
+    final ids = (_scoreCollections[scoreId] ?? const <int>[]).toSet();
+    return [
+      for (final c in _collections)
+        if (ids.contains(c.id)) c
+    ];
+  }
+
+  Future<void> _openCreateCollection() async {
+    final repo = _repo;
+    if (repo == null || !mounted) return;
+    _collectionMenuCtl.close();
+    final r = await showCreateCollectionDialog(context, repo);
+    if (!mounted) return;
+    if (r.changed) await _reload();
+    // 「创建并加曲」：刷新后直接对新建合集打开选曲弹窗（polish 二.3）。
+    final target = r.openAddFor;
+    if (target != null && mounted) {
+      await _addScoresTo(repo, target);
+    }
+  }
+
+  /// 打开选曲弹窗并按实际首数提示（polish 二.4）。
+  Future<void> _addScoresTo(ScoreRepository repo, ScoreCollection col) async {
+    final n = await showAddScoresToCollectionDialog(context, repo, col,
+        tuning: context.read<TuningState>());
+    if (!mounted) return;
+    await _reload();
+    if (mounted && n > 0) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(tipBar(Text('已添加 $n 首曲谱进「${col.name}」')));
+    }
+  }
+
+  Future<void> _openManageCollections() async {
+    final repo = _repo;
+    if (repo == null || !mounted) return;
+    _collectionMenuCtl.close();
+    await showManageCollectionsDialog(context, repo: repo);
+    if (mounted) await _reload();
+  }
+
+  Future<void> _openSingleCollections(Score s) async {
+    final repo = _repo;
+    if (repo == null || !mounted) return;
+    await showSingleScoreCollectionsDialog(context, repo: repo, score: s);
+    if (mounted) await _reload();
+  }
+
+  /// 当前筛选结果内已勾选的曲谱：批量操作只作用这份"可见选中"，筛选外
+  /// 旧选中不进入队列（与批量删除口径一致）。
+  List<Score> _visibleSelected(List<Score> filtered) => [
+        for (final s in filtered)
+          if (_selected.contains(s.id)) s
+      ];
+
+  Future<void> _openBatchCollections() async {
+    final repo = _repo;
+    if (repo == null || _scores == null || _selected.isEmpty || !mounted) {
+      return;
+    }
+    final picked = _visibleSelected(_filteredList(context.read<TuningState>()));
+    if (picked.isEmpty) return;
+    final saved =
+        await showBatchCollectionsDialog(context, repo: repo, scores: picked);
+    if (!mounted) return;
+    if (saved) {
+      _exitSelecting();
+      await _reload();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            tipBar(Text('已更新 ${picked.length} 首曲谱的合集归属')));
+      }
+    } else {
+      // 弹窗里新建的合集已落库，取消后也要刷新菜单/行微标。
+      await _reload();
+    }
+  }
+
+  /// 导入按钮下方「添加」：向当前单一合集筛选添加曲谱（2026-12-17 用户
+  /// 需求）。弹窗列出尚未加入该合集的在库曲谱，全选/取消全选后提交。
+  Future<void> _openAddToCollection() async {
+    final repo = _repo;
+    final cid = _singleRealCollectionFilter;
+    if (repo == null || cid == null || !mounted) return;
+    final collection = _collections.firstWhere((c) => c.id == cid);
+    await _addScoresTo(repo, collection);
+  }
+
+  /// 单一合集筛选下的快捷「移出当前合集」：对所有选中曲谱批量移出并退出多选。
+  Future<void> _removeSelectedFromCurrentCollection() async {
+    final repo = _repo;
+    final cid = _singleRealCollectionFilter;
+    if (repo == null || cid == null || _selected.isEmpty || !mounted) return;
+    final ids = [
+      for (final s in _visibleSelected(_filteredList(context.read<TuningState>())))
+        s.id
+    ];
+    if (ids.isEmpty) return;
+    final name = _collections.firstWhere((c) => c.id == cid).name;
+    try {
+      await repo.removeScoresFromCollection(cid, ids);
+      if (!mounted) return;
+      _exitSelecting();
+      await _reload();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            tipBar(Text('已从「$name」移出 ${ids.length} 首曲谱')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(tipBar(Text('移出失败：$e')));
+      }
+    }
   }
 
   @override
@@ -436,22 +692,17 @@ class _ScoresPageState extends State<ScoresPage> {
     final collapsed = collapsedKeys(menu.raws);
     final filtered = [
       for (final s in list)
-        if (_matches(s, refs[s.id]!, tokens, collapsed)) s
+        if (_matches(s, refs[s.id]!, tokens, collapsed,
+            _scoreCollections[s.id] ?? const []))
+          s
     ];
     return GbarBackground(
       // 光晕包在页面最外层：顶栏和内容区贯通，不再被顶栏截断。
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        // 多选模式垃圾桶（2026-11-05 iOS 交互）：右下角，带已选数量。
-        floatingActionButton: _selecting && _selected.isNotEmpty
-            ? FloatingActionButton.extended(
-                heroTag: 'batchDelete',
-                backgroundColor: p.negative,
-                foregroundColor: Colors.white,
-                onPressed: _deleteSelected,
-                icon: const Icon(Icons.delete_outline),
-                label: Text('删除 ${_selected.length}'))
-            : null,
+        // 多选模式：右下角毛玻璃悬浮操作条（全选 / 批量合集 / 快捷移出 / 删除）。
+        floatingActionButton:
+            _selecting ? _batchActionBar(p, filtered) : null,
         appBar: AppBar(
           title: Text(_selecting
               ? (_selected.isEmpty ? '选择曲谱' : '已选 ${_selected.length} 项')
@@ -570,8 +821,8 @@ class _ScoresPageState extends State<ScoresPage> {
                         ),
                       ),
                       const SizedBox(width: 10),
-                      // child 参数放忙碌/空闲图标（builder 重建时复用），按钮
-                      // 本体在 builder 内构建（onPressed 需闭包捕获 controller）。
+                      // 导入进行中置灰禁点（避免"还能继续点"的错觉）；图标
+                      // 保留不换成转圈（2026-12-17 用户反馈图标消失）。
                       MenuAnchor(
                         menuChildren: [
                           MenuItemButton(
@@ -588,20 +839,18 @@ class _ScoresPageState extends State<ScoresPage> {
                               child: const Text('批量导入图片（合并为一个曲谱）')),
                         ],
                         builder: (ctx, controller, child) => FilledButton.icon(
-                          onPressed: () =>
-                              controller.isOpen ? controller.close() : controller.open(),
+                          onPressed: _busy
+                              ? null
+                              : () => controller.isOpen
+                                  ? controller.close()
+                                  : controller.open(),
                           style: FilledButton.styleFrom(
                               padding: EdgeInsets.symmetric(
                                   horizontal: narrow ? 11 : 16)),
                           icon: child,
                           label: const Text('导入'),
                         ),
-                        child: _busy
-                            ? const SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(strokeWidth: 2))
-                            : const Icon(Icons.upload_file, size: 18),
+                        child: const Icon(Icons.upload_file, size: 18),
                       ),
                     ]),
                     const SizedBox(height: 10),
@@ -647,7 +896,14 @@ class _ScoresPageState extends State<ScoresPage> {
                     else if (filtered.isEmpty)
                       Expanded(
                         child: Center(
-                          child: Column(mainAxisSize: MainAxisSize.min, children: [
+                          // 单选空合集（无其他筛选）→ 专属引导态；叠加了
+                          // 搜索/类型/调弦仍走通用无匹配态（round2 1.2）。
+                          child: (_singleRealCollectionFilter != null &&
+                                  _searchCtrl.text.trim().isEmpty &&
+                                  _typeFilters.isEmpty &&
+                                  _tuningFilters.isEmpty)
+                              ? _emptyCollectionGuide(p)
+                              : Column(mainAxisSize: MainAxisSize.min, children: [
                             Icon(Icons.search_off, size: 42, color: p.muted),
                             const SizedBox(height: 10),
                             Text('当前筛选条件下无匹配曲谱',
@@ -661,10 +917,12 @@ class _ScoresPageState extends State<ScoresPage> {
                                 '激活条件：${[
                                       if (_searchCtrl.text.trim().isNotEmpty)
                                         '关键词「${_searchCtrl.text.trim()}」',
-                                      if (_typeFilter != null)
-                                        '类型「${scoreTypeLabel(_typeFilter!)}」',
-                                      if (_tuningFilter != null)
-                                        '调弦「${_tuningFilter == unsetTuningKey ? '未设置调弦' : _tuningFilter == otherSpecialTuningKey ? '其他特殊调弦' : ([...menu.presets, ...menu.raws].where((o) => o.key == _tuningFilter).firstOrNull?.label ?? '已选')}」',
+                                      if (_collectionFilters.isNotEmpty)
+                                        '合集「${_collectionFilterLabels.join('、')}」',
+                                      if (_typeFilters.isNotEmpty)
+                                        '类型「${_typeFilterLabels.join('、')}」',
+                                      if (_tuningFilters.isNotEmpty)
+                                        '调弦「${_tuningFilterLabels(menu).join('、')}」',
                                     ].join(' · ')}',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(fontSize: 12, color: p.muted)),
@@ -695,53 +953,152 @@ class _ScoresPageState extends State<ScoresPage> {
     );
   }
 
-  /// 类型与调弦两个筛选胶囊，后面跟着命中数量和"重置全部"（有筛选时才显示）。
+  /// 统一单行三胶囊筛选（合集 / 类型 / 调弦），多选菜单连勾不关闭，
+  /// 后面跟着命中数量和"重置全部"（有筛选时才显示）。
+  /// 单选空合集的专属引导态（round2 1.2）：引导加曲或显示全部。
+  Widget _emptyCollectionGuide(GuitarBarPalette p) {
+    final cid = _singleRealCollectionFilter!;
+    final name = _collections.firstWhere((c) => c.id == cid).name;
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      Icon(Icons.library_music_outlined, size: 42, color: p.muted),
+      const SizedBox(height: 10),
+      Text('「$name」还没有曲谱',
+          style: TextStyle(
+              fontSize: 15, fontWeight: FontWeight.w500, color: p.ink)),
+      const SizedBox(height: 4),
+      Text('从曲库挑几首加进来，或先通过筛选查看其他曲谱',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 12, color: p.muted)),
+      const SizedBox(height: 14),
+      FilledButton.tonal(
+        onPressed: _openAddToCollection,
+        style: FilledButton.styleFrom(
+            backgroundColor: p.dataHue.withValues(alpha: 0.14),
+            foregroundColor: p.ink,
+            side: BorderSide(color: p.dataHue.withValues(alpha: 0.36))),
+        child: Text('+ 添加曲谱到「$name」'),
+      ),
+      const SizedBox(height: 6),
+      TextButton(
+        onPressed: _clearCollectionFilters,
+        child: Text('显示全部曲谱', style: TextStyle(color: p.dataHue)),
+      ),
+    ]);
+  }
+
   Widget _filterStrip(GuitarBarPalette p, List<Score> scores,
       ({int unsetCount, List<TuningOption> presets, List<TuningOption> raws}) menu,
       int shown) {
-    int typeCount(String? t) => t == null
-        ? scores.length
-        : scores.where((s) => s.sourceType == t).length;
-    return Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
+    int typeCount(String t) => scores.where((s) => s.sourceType == t).length;
+    final colCounts = <int, int>{};
+    var unclassified = 0;
+    for (final s in scores) {
+      final cids = _scoreCollections[s.id] ?? const <int>[];
+      if (cids.isEmpty) unclassified++;
+      for (final cid in cids) {
+        colCounts[cid] = (colCounts[cid] ?? 0) + 1;
+      }
+    }
+    final colLabels = _collectionFilterLabels;
+    final typeLabels = _typeFilterLabels;
+    final tuningLabels = _tuningFilterLabels(menu);
+    // 左：三胶囊（宽度不足时自身换行）；右：固定区［共N首］［重置］［添加］，
+    // 添加钮永远与胶囊同排、最右端与导入钮同列（2026-12-17 用户定）。
+    // 右区顶齐第一行胶囊（round2 1.4），不随左侧换行飘浮居中。
+    return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Expanded(
+          child: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+        MenuAnchor(
+          controller: _collectionMenuCtl,
+          style: const MenuStyle(
+            maximumSize: WidgetStatePropertyAll(Size(320, 420)),
+            minimumSize: WidgetStatePropertyAll(Size(240, 0)),
+          ),
+          menuChildren: [
+            _groupLabel('自定义合集（支持多选）', p),
+            for (final c in _collections)
+              _menuItem(p,
+                  key: ValueKey('col-opt-${c.id}'),
+                  label: c.name,
+                  count: colCounts[c.id] ?? 0,
+                  selected: _collectionFilters.contains(c.id),
+                  onTap: () => _toggleCollection(c.id)),
+            _groupLabel('其他', p),
+            _menuItem(p,
+                key: const ValueKey('col-opt-unclassified'),
+                label: '未归类曲谱',
+                count: unclassified,
+                selected: _collectionFilters.contains(unclassifiedKey),
+                onTap: () => _toggleCollection(unclassifiedKey)),
+            _menuFooter(p,
+                left: [
+                  _footerButton(p, '+ 新建', () => _openCreateCollection(),
+                      hue: true, key: const ValueKey('col-new')),
+                  _footerButton(p, '管理', () => _openManageCollections(),
+                      key: const ValueKey('col-manage'), icon: Icons.settings),
+                ],
+                showAllKey: const ValueKey('col-show-all'),
+                onShowAll: _clearCollectionFilters),
+          ],
+          builder: (ctx, controller, _) => _pill(
+              p,
+              key: const ValueKey('filter-collection'),
+              label: multiCapsuleLabel('合集', colLabels),
+              active: colLabels.isNotEmpty,
+              onTap: () =>
+                  controller.isOpen ? controller.close() : controller.open(),
+              onClear:
+                  colLabels.isNotEmpty ? _clearCollectionFilters : null),
+        ),
         MenuAnchor(
           controller: _typeMenuCtl,
+          style: const MenuStyle(
+            maximumSize: WidgetStatePropertyAll(Size(300, 360)),
+            minimumSize: WidgetStatePropertyAll(Size(240, 0)),
+          ),
           menuChildren: [
+            _groupLabel('文件类型（支持多选）', p),
             for (final (value, label) in const [
-              (null, '全部类型'),
               ('gtp', 'GTP'),
               ('pdf', 'PDF'),
               ('image', '图片'),
             ])
-              _menuItem(
-                  p,
+              _menuItem(p,
+                  key: ValueKey('type-opt-$value'),
                   label: label,
                   count: typeCount(value),
-                  selected: _typeFilter == value,
-                  onTap: () => _setTypeFilter(value)),
+                  selected: _typeFilters.contains(value),
+                  onTap: () => _toggleType(value)),
+            _menuFooter(p,
+                showAllKey: const ValueKey('type-show-all'),
+                onShowAll: _clearTypeFilters),
           ],
           builder: (ctx, controller, _) => _pill(
               p,
-              label: '类型: ${_typeFilter == null ? '全部' : scoreTypeLabel(_typeFilter!)}',
-              active: _typeFilter != null,
-              onTap: () => controller.isOpen ? controller.close() : controller.open(),
-              onClear: _typeFilter != null ? () => _setTypeFilter(null) : null),
+              key: const ValueKey('filter-type'),
+              label: multiCapsuleLabel('类型', typeLabels),
+              active: typeLabels.isNotEmpty,
+              onTap: () =>
+                  controller.isOpen ? controller.close() : controller.open(),
+              onClear: typeLabels.isNotEmpty ? _clearTypeFilters : null),
         ),
         MenuAnchor(
           controller: _tuningMenuCtl,
           style: const MenuStyle(
             // 下拉限高、内部滚动，大曲库不会撑出屏幕。
-            maximumSize: WidgetStatePropertyAll(Size(300, 360)),
-            minimumSize: WidgetStatePropertyAll(Size(220, 0)),
+            maximumSize: WidgetStatePropertyAll(Size(300, 380)),
+            minimumSize: WidgetStatePropertyAll(Size(240, 0)),
           ),
-          menuChildren: _tuningMenuChildren(p, menu, scores.length),
+          menuChildren: _tuningMenuChildren(p, menu),
           builder: (ctx, controller, _) => _pill(
               p,
-              label: '调弦: ${_tuningFilter == null ? '全部' : _tuningName(menu)}',
-              active: _tuningFilter != null,
+              key: const ValueKey('filter-tuning'),
+              label: multiCapsuleLabel('调弦', tuningLabels),
+              active: tuningLabels.isNotEmpty,
               onTap: () {
                 if (controller.isOpen) {
                   controller.close();
@@ -752,47 +1109,246 @@ class _ScoresPageState extends State<ScoresPage> {
                 setState(_tuningSearchCtrl.clear);
                 controller.open();
               },
-              onClear: _tuningFilter != null ? () => _setTuningFilter(null) : null),
+              onClear: tuningLabels.isNotEmpty ? _clearTuningFilters : null),
         ),
-        if (_filtering) ...[
-          Text('共 $shown 首',
-              style: TextStyle(
-                  fontSize: 12,
-                  color: p.muted,
-                  fontFeatures: const [FontFeature.tabularFigures()])),
-          InkWell(
-            onTap: _resetAllFilters,
-            borderRadius: BorderRadius.circular(6),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              child: Text('重置全部',
-                  style: TextStyle(fontSize: 12, color: p.dataHue)),
-            ),
-          ),
-        ],
+      ])),
+      const SizedBox(width: 8),
+      if (_filtering) ...[
+        SizedBox(
+            height: 32,
+            child: Center(
+                child: Text('共 $shown 首',
+                    style: TextStyle(
+                        fontSize: 12,
+                        color: p.muted,
+                        fontFeatures: const [FontFeature.tabularFigures()])))),
+        const SizedBox(width: 6),
+        SizedBox(
+            height: 32,
+            child: Center(
+                child: InkWell(
+              onTap: _resetAllFilters,
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                child: Text(
+                    (_singleRealCollectionFilter != null && !_selecting)
+                        ? '重置'
+                        : '重置全部',
+                    style: TextStyle(fontSize: 12, color: p.dataHue)),
+              ),
+            ))),
       ],
+      // 分隔线 + 添加曲谱钮（polish 规格一/二）：空合集引导态时隐藏小钮，
+      // 避免与中央大按钮同屏重复。
+      if (_showAddScoresButton(shown)) ...[
+        if (_filtering) ...[
+          const SizedBox(width: 8),
+          Container(width: 1, height: 14, color: p.border),
+          const SizedBox(width: 8),
+        ],
+        _addScoresButton(p, scores, colCounts),
+      ],
+    ]);
+  }
+
+  /// 筛选栏右侧「添加曲谱」小钮显示条件（polish 二.2）：单一合集 + 非多选
+  /// + 不处于空合集引导态（引导态中央已有大按钮）。
+  bool _showAddScoresButton(int shown) {
+    if (_singleRealCollectionFilter == null || _selecting) return false;
+    return shown > 0 ||
+        _searchCtrl.text.trim().isNotEmpty ||
+        _typeFilters.isNotEmpty ||
+        _tuningFilters.isNotEmpty;
+  }
+
+  /// 琥珀微光轻实底「添加曲谱」钮（polish 一）；全库已加入时置灰不可点。
+  Widget _addScoresButton(
+      GuitarBarPalette p, List<Score> scores, Map<int, int> colCounts) {
+    final cid = _singleRealCollectionFilter!;
+    final name = _collections.firstWhere((c) => c.id == cid).name;
+    final full = scores.isEmpty || (colCounts[cid] ?? 0) >= scores.length;
+    return Tooltip(
+      message: full ? '全库曲谱均已加入「$name」' : '从曲库挑选曲谱加入「$name」',
+      child: Material(
+        color: full ? p.panel : p.dataHue.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          key: const ValueKey('add-to-collection'),
+          borderRadius: BorderRadius.circular(10),
+          onTap: full ? null : _openAddToCollection,
+          child: Container(
+            height: 32,
+            padding: const EdgeInsets.only(left: 10, right: 12),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                  color: full ? p.border : p.dataHue.withValues(alpha: 0.36)),
+            ),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.playlist_add,
+                  size: 16, color: full ? p.muted : p.dataHue),
+              const SizedBox(width: 5),
+              Text('添加曲谱',
+                  style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: full ? p.muted : p.ink)),
+            ]),
+          ),
+        ),
+      ),
     );
   }
 
-  /// 选中的调弦在胶囊上显示的名字；那个调弦已经不在曲库里时显示"已选"。
-  String _tuningName(
-          ({int unsetCount, List<TuningOption> presets, List<TuningOption> raws})
-              menu) =>
-      switch (_tuningFilter) {
-        unsetTuningKey => '未设置调弦',
-        otherSpecialTuningKey => '其他特殊调弦',
-        final key =>
-          [...menu.presets, ...menu.raws]
-                  .where((o) => o.key == key)
-                  .firstOrNull
-                  ?.label ??
-              '已选',
-      };
+  /// 多选模式右下角毛玻璃悬浮操作条（2026-12-16 规格 2.3）。
+  Widget _batchActionBar(GuitarBarPalette p, List<Score> filtered) {
+    final allSelected =
+        filtered.isNotEmpty && filtered.every((s) => _selected.contains(s.id));
+    final singleCid = _singleRealCollectionFilter;
+    final singleName = singleCid == null
+        ? null
+        : _collections.firstWhere((c) => c.id == singleCid).name;
+    final buttons = <Widget>[
+      _barButton(p,
+          key: const ValueKey('batch-select-all'),
+          label: allSelected ? '取消全选' : '全选',
+          bg: allSelected ? p.dataHue.withValues(alpha: 0.14) : p.surface,
+          fg: allSelected ? p.dataHue : p.ink,
+          border: allSelected
+              ? p.dataHue.withValues(alpha: 0.36)
+              : p.controlBorder,
+          onTap: filtered.isEmpty
+              ? null
+              : () {
+                  setState(() {
+                    if (allSelected) {
+                      _selected.clear();
+                    } else {
+                      // 与 Ctrl+A 同语义：只选当前筛选结果，清掉筛选外旧选中。
+                      _selected
+                        ..clear()
+                        ..addAll(filtered.map((s) => s.id));
+                    }
+                  });
+                }),
+      if (_selected.isNotEmpty) ...[
+        Container(
+            width: 1,
+            height: 20,
+            margin: const EdgeInsets.symmetric(horizontal: 2),
+            color: p.border),
+        if (singleCid != null && singleName != null)
+          _barButton(p,
+              key: const ValueKey('batch-remove-current'),
+              label: '移出「$singleName」',
+              bg: p.panel,
+              fg: p.ink,
+              border: p.controlBorder,
+              maxWidth: 176,
+              onTap: _removeSelectedFromCurrentCollection),
+        // round2 1.1：单合集筛选下「移出当前」与「归入/移出」并存。
+        _barButton(p,
+            key: const ValueKey('batch-collections'),
+            label: '归入 / 移出合集',
+            bg: p.primary,
+            fg: p.surface,
+            onTap: _openBatchCollections),
+        _barButton(p,
+            key: const ValueKey('batch-delete'),
+            label: '删除 ${_selected.length}',
+            bg: p.negative,
+            fg: Colors.white,
+            onTap: _deleteSelected),
+      ],
+    ];
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(14),
+        boxShadow: [
+          BoxShadow(
+              color: Colors.black.withValues(alpha: 0.10),
+              blurRadius: 20,
+              offset: const Offset(0, 6)),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+          child: Container(
+            padding: const EdgeInsets.all(6),
+            decoration: BoxDecoration(
+              color: p.overlay,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: p.controlBorder),
+            ),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                  maxWidth: MediaQuery.sizeOf(context).width - 32),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  for (var i = 0; i < buttons.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 6),
+                    buttons[i],
+                  ],
+                ]),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 悬浮操作条按钮：统一高 34、圆角 9、水平内边距 13，文字单行居中省略。
+  Widget _barButton(GuitarBarPalette p,
+      {required String label,
+      required Color bg,
+      required Color fg,
+      Color? border,
+      double? maxWidth,
+      VoidCallback? onTap,
+      Key? key}) {
+    final shape = RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(9),
+        side: BorderSide(color: border ?? Colors.transparent));
+    Widget w = Opacity(
+      opacity: onTap == null ? 0.4 : 1,
+      child: Material(
+        key: key,
+        color: bg,
+        shape: shape,
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          customBorder: shape,
+          onTap: onTap,
+          child: Container(
+            height: 34,
+            padding: const EdgeInsets.symmetric(horizontal: 13),
+            alignment: Alignment.center,
+            child: Text(label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    fontSize: 12.5, fontWeight: FontWeight.w600, color: fg)),
+          ),
+        ),
+      ),
+    );
+    if (maxWidth != null) {
+      w = ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxWidth), child: w);
+    }
+    return w;
+  }
 
   /// 筛选胶囊：32px 高、10px 圆角。未选 = panel 底 + 控件描边 + 灰字 + 下拉
-  /// 箭头；选中 = 琥珀微光底 + 琥珀描边 + 墨色字，右侧的小 × 只清这一项。
+  /// 箭头；选中 = 琥珀微光底 + 琥珀描边 + 墨色字，右侧的小 × 一键清空该维度。
   Widget _pill(GuitarBarPalette p,
-      {required String label,
+      {Key? key,
+      required String label,
       required bool active,
       required VoidCallback onTap,
       VoidCallback? onClear}) {
@@ -802,6 +1358,7 @@ class _ScoresPageState extends State<ScoresPage> {
         side: BorderSide(
             color: active ? dataHue.withValues(alpha: 0.36) : p.controlBorder));
     return Material(
+      key: key,
       color: active ? dataHue.withValues(alpha: 0.14) : p.panel,
       shape: shape,
       child: InkWell(
@@ -841,14 +1398,18 @@ class _ScoresPageState extends State<ScoresPage> {
     );
   }
 
-  /// 下拉里的一项：名称在左、曲数在右；选中项琥珀底。
+  /// 下拉里的一项：勾选框 + 名称在左、曲数在右；选中项琥珀底。
+  /// closeOnActivate: false —— 连勾多项时菜单不关闭。
   Widget _menuItem(GuitarBarPalette p,
-      {required String label,
+      {Key? key,
+      required String label,
       required int count,
       required bool selected,
       required VoidCallback onTap}) {
     return MenuItemButton(
+      key: key,
       onPressed: onTap,
+      closeOnActivate: false,
       style: MenuItemButton.styleFrom(
         backgroundColor:
             selected ? p.dataHue.withValues(alpha: 0.14) : Colors.transparent,
@@ -856,6 +1417,9 @@ class _ScoresPageState extends State<ScoresPage> {
         padding: const EdgeInsets.symmetric(horizontal: 10),
       ),
       child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+        Icon(selected ? Icons.check_box : Icons.check_box_outline_blank,
+            size: 16, color: selected ? p.dataHue : p.muted),
+        const SizedBox(width: 8),
         Flexible(
             child: Text(label,
                 maxLines: 1,
@@ -871,6 +1435,45 @@ class _ScoresPageState extends State<ScoresPage> {
     );
   }
 
+  /// 菜单底部操作条：左侧可选按钮，右侧恒有"显示全部"（清空该维度筛选）。
+  Widget _menuFooter(GuitarBarPalette p,
+          {List<Widget> left = const [],
+          required Key showAllKey,
+          required VoidCallback onShowAll}) =>
+      Container(
+        width: 240,
+        margin: const EdgeInsets.only(top: 4),
+        padding: const EdgeInsets.only(top: 4),
+        decoration: BoxDecoration(
+            border: Border(top: BorderSide(color: p.border))),
+        child: Row(children: [
+          ...left,
+          const Spacer(),
+          _footerButton(p, '显示全部', onShowAll, key: showAllKey),
+        ]),
+      );
+
+  Widget _footerButton(GuitarBarPalette p, String label, VoidCallback onTap,
+          {bool hue = false, Key? key, IconData? icon}) =>
+      TextButton(
+        key: key,
+        onPressed: onTap,
+        style: TextButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          minimumSize: const Size(0, 28),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          foregroundColor: hue ? p.dataHue : p.muted,
+          textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+        ),
+        child: icon == null
+            ? Text(label)
+            : Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(icon, size: 14),
+                const SizedBox(width: 4),
+                Text(label),
+              ]),
+      );
+
   Widget _groupLabel(String text, GuitarBarPalette p) => Padding(
         padding: const EdgeInsets.fromLTRB(10, 8, 10, 4),
         child: Text(text,
@@ -878,18 +1481,17 @@ class _ScoresPageState extends State<ScoresPage> {
                 fontSize: 11, fontWeight: FontWeight.w500, color: p.muted)),
       );
 
-  /// 调弦下拉的内容，分三层：全部与未设置；命中的预设；未命名的原始音名
+  /// 调弦下拉的内容，分三层：未设置；命中的预设；未命名的原始音名
   ///（超过 5 种时只列曲数最多的 5 种，其余归入"其他特殊调弦"）。条目超过
-  /// 12 项时顶部出现过滤框。
+  /// 12 项时顶部出现过滤框。多选不关菜单，底部"显示全部"清空调弦筛选。
   List<Widget> _tuningMenuChildren(
       GuitarBarPalette p,
       ({int unsetCount, List<TuningOption> presets, List<TuningOption> raws})
-          menu,
-      int total) {
+          menu) {
     final q = _tuningSearchCtrl.text.trim().toLowerCase();
     bool hit(String s) => q.isEmpty || s.toLowerCase().contains(q);
     final optionCount =
-        1 + (menu.unsetCount > 0 ? 1 : 0) + menu.presets.length + menu.raws.length;
+        (menu.unsetCount > 0 ? 1 : 0) + menu.presets.length + menu.raws.length;
     // 没有过滤词时冷门调弦默认折叠；输入了过滤词就按词查全部。
     final needCollapse =
         menu.raws.length > specialKeep && !_expandSpecial && q.isEmpty;
@@ -900,9 +1502,10 @@ class _ScoresPageState extends State<ScoresPage> {
         needCollapse ? menu.raws.skip(specialKeep).toList() : const <TuningOption>[];
     final presets = menu.presets.where((o) => hit(o.label)).toList();
     final showUnset = menu.unsetCount > 0 && hit('未设置调弦');
-    final nothing = !hit('全部调弦') && !showUnset && presets.isEmpty && shownRaws.isEmpty && hidden.isEmpty;
+    final nothing =
+        !showUnset && presets.isEmpty && shownRaws.isEmpty && hidden.isEmpty;
     return [
-      if (optionCount > 12)
+      if (optionCount >= 12)
         Padding(
           padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
           child: TextField(
@@ -918,26 +1521,22 @@ class _ScoresPageState extends State<ScoresPage> {
             onChanged: (_) => setState(() {}),
           ),
         ),
-      if (hit('全部调弦'))
-        _menuItem(p,
-            label: '全部调弦',
-            count: total,
-            selected: _tuningFilter == null,
-            onTap: () => _setTuningFilter(null)),
       if (showUnset)
         _menuItem(p,
+            key: const ValueKey('tuning-opt-unset'),
             label: '未设置调弦 (PDF/图片)',
             count: menu.unsetCount,
-            selected: _tuningFilter == unsetTuningKey,
-            onTap: () => _setTuningFilter(unsetTuningKey)),
+            selected: _tuningFilters.contains(unsetTuningKey),
+            onTap: () => _toggleTuning(unsetTuningKey)),
       if (presets.isNotEmpty) ...[
         _groupLabel('已命中调弦预设（按曲数降序）', p),
         for (final o in presets)
           _menuItem(p,
+              key: ValueKey('tuning-opt-${o.key}'),
               label: o.label,
               count: o.count,
-              selected: _tuningFilter == o.key,
-              onTap: () => _setTuningFilter(o.key)),
+              selected: _tuningFilters.contains(o.key),
+              onTap: () => _toggleTuning(o.key)),
       ],
       if (shownRaws.isNotEmpty || hidden.isNotEmpty) ...[
         _groupLabel(
@@ -947,17 +1546,19 @@ class _ScoresPageState extends State<ScoresPage> {
             p),
         for (final o in shownRaws)
           _menuItem(p,
+              key: ValueKey('tuning-opt-${o.key}'),
               label: o.label,
               count: o.count,
-              selected: _tuningFilter == o.key,
-              onTap: () => _setTuningFilter(o.key)),
+              selected: _tuningFilters.contains(o.key),
+              onTap: () => _toggleTuning(o.key)),
         if (needCollapse) ...[
           _menuItem(p,
+              key: const ValueKey('tuning-opt-other'),
               label: '其他特殊调弦（${hidden.length} 种）',
               count: hidden.fold(0, (sum, o) => sum + o.count),
-              selected: _tuningFilter == otherSpecialTuningKey,
-              onTap: () => _setTuningFilter(otherSpecialTuningKey)),
-          _switchItem('展开全部 ${menu.raws.length} 种特殊调弦 ▾', () {
+              selected: _tuningFilters.contains(otherSpecialTuningKey),
+              onTap: () => _toggleTuning(otherSpecialTuningKey)),
+          _switchItem('展开全部 ${menu.raws.length} 种特殊调弦', () {
             setState(() => _expandSpecial = true);
           }),
         ] else if (menu.raws.length > specialKeep && _expandSpecial && q.isEmpty)
@@ -972,12 +1573,16 @@ class _ScoresPageState extends State<ScoresPage> {
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12, color: p.muted)),
         ),
+      _menuFooter(p,
+          showAllKey: const ValueKey('tuning-show-all'),
+          onShowAll: _clearTuningFilters),
     ];
   }
 
-  /// "展开全部 / 收起"这类居中的次要操作项。
+  /// "展开全部 / 收起"这类居中的次要操作项（不关菜单）。
   Widget _switchItem(String text, VoidCallback onPressed) => MenuItemButton(
         onPressed: onPressed,
+        closeOnActivate: false,
         style: MenuItemButton.styleFrom(
           foregroundColor: context.palette.muted,
           alignment: Alignment.center,
@@ -1173,16 +1778,30 @@ class _ScoresPageState extends State<ScoresPage> {
                     const SizedBox(width: 6),
                     Text('·', style: TextStyle(fontSize: 11, color: p.muted)),
                     const SizedBox(width: 6),
+                    // 变调夹/速度接在调弦后面（PDF/图片谱才显示，GTP 保持
+                    // 原样），muted 淡色与调弦的琥珀色区分；窄屏整行省略。
                     Expanded(
-                        child: Text(ref.isUnset ? '未设调弦' : ref.label,
+                        child: Text.rich(
+                            TextSpan(
+                                style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: ref.isUnset
+                                        ? FontWeight.w400
+                                        : FontWeight.w500,
+                                    color: ref.isUnset ? p.muted : dataHue),
+                                children: [
+                              TextSpan(
+                                  text: ref.isUnset ? '未设调弦' : ref.label),
+                              if (capoBpmLabel(s).isNotEmpty)
+                                TextSpan(
+                                    text: ' · ${capoBpmLabel(s)}',
+                                    style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w400,
+                                        color: p.muted)),
+                            ]),
                             maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: ref.isUnset
-                                    ? FontWeight.w400
-                                    : FontWeight.w500,
-                                color: ref.isUnset ? p.muted : dataHue))),
+                            overflow: TextOverflow.ellipsis)),
                   ]),
                 ]),
           ),
@@ -1271,6 +1890,18 @@ class _ScoresPageState extends State<ScoresPage> {
                     style: TextStyle(fontSize: 10, color: p.dataHue)),
               ),
             ],
+            if (_scoreCols(s.id).isNotEmpty) ...[
+              const SizedBox(width: 6),
+              Flexible(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  physics: const NeverScrollableScrollPhysics(),
+                  child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: _collectionBadges(p, s)),
+                ),
+              ),
+            ],
           ]),
           subtitle: _subtitle(p, s, ref, tokens),
           onTap: () async {
@@ -1336,9 +1967,43 @@ class _ScoresPageState extends State<ScoresPage> {
     );
   }
 
+  /// 标题行末尾的合集微标：最多显示 2 个，超出折为 +N。
+  List<Widget> _collectionBadges(GuitarBarPalette p, Score s) {
+    final cols = _scoreCols(s.id);
+    if (cols.isEmpty) return const [];
+    final widgets = <Widget>[
+      for (final c in cols.take(2))
+        Container(
+          constraints: const BoxConstraints(maxWidth: 88),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+          decoration: BoxDecoration(
+              color: p.dataHue.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(6)),
+          child: Text(c.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 10, color: p.dataHue)),
+        ),
+      if (cols.length > 2)
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+          decoration: BoxDecoration(
+              color: p.dataHue.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(6)),
+          child: Text('+${cols.length - 2}',
+              style: TextStyle(fontSize: 10, color: p.dataHue)),
+        ),
+    ];
+    return [
+      for (var i = 0; i < widgets.length; i++) ...[
+        if (i > 0) const SizedBox(width: 5),
+        widgets[i],
+      ],
+    ];
+  }
+
   /// 曲名：有搜索词时把命中的片段高亮。
-  Widget _titleText(GuitarBarPalette p, Score s, List<String> tokens) {
-    final style = TextStyle(
+  Widget _titleText(GuitarBarPalette p, Score s, List<String> tokens) {    final style = TextStyle(
         fontSize: 16, fontWeight: FontWeight.w500, color: p.ink);
     return Text.rich(
         TextSpan(
@@ -1350,12 +2015,13 @@ class _ScoresPageState extends State<ScoresPage> {
         style: style);
   }
 
-  /// 副标题：类型（页数）· 调弦 · 可播放 / 查看器。没设置调弦的谱不显示
-  /// 调弦，也不误标成标准调弦。
+  /// 副标题：类型（页数）· 调弦 · 变调夹/速度（PDF/图片）· 可播放 /
+  /// 查看器。没设置调弦的谱不显示调弦，也不误标成标准调弦。
   Widget _subtitle(GuitarBarPalette p, Score s, TuningRef ref, List<String> tokens) {
     final base = TextStyle(fontSize: 12, color: p.muted);
     final tuningStyle =
         TextStyle(fontSize: 12, color: p.dataHue, fontWeight: FontWeight.w500);
+    final meta = capoBpmLabel(s);
     return Text.rich(TextSpan(children: [
       ..._highlightedSpans(
           '${scoreTypeLabel(s.sourceType)}'
@@ -1366,6 +2032,10 @@ class _ScoresPageState extends State<ScoresPage> {
       if (!ref.isUnset) ...[
         const TextSpan(text: ' · '),
         ..._highlightedSpans(ref.label, tokens, tuningStyle, p),
+      ],
+      if (meta.isNotEmpty) ...[
+        const TextSpan(text: ' · '),
+        TextSpan(text: meta, style: base),
       ],
       TextSpan(text: ' · ${s.irJson == null ? '查看器' : '可播放'}'),
     ]));
@@ -1428,6 +2098,9 @@ class _ScoresPageState extends State<ScoresPage> {
     final p = context.palette;
     final ref = resolveTuning(s.tuning, context.read<TuningState>());
     final pages = repo.files.pagePngs(s.id);
+    // 宽屏非多选态：卡片内展示完整合集标签（带 × 移出）与「管理合集」。
+    final showCollections =
+        MediaQuery.sizeOf(context).width >= 600 && !_selecting;
     // GTP：同步解码 irJson（几十小节 JSON ms 级）供谱面预览。
     ScoreIr? gtpIr;
     if (s.sourceType == 'gtp' && s.irJson != null) {
@@ -1441,7 +2114,8 @@ class _ScoresPageState extends State<ScoresPage> {
       barrierDismissible: true,
       barrierLabel: '曲谱卡片',
       barrierColor: Colors.black.withValues(alpha: 0.45),
-      pageBuilder: (ctx, _, _) => Center(
+      pageBuilder: (dialogCtx, _, _) => StatefulBuilder(
+        builder: (ctx, setCard) => Center(
         child: Material(
           color: p.panel,
           shape: RoundedRectangleBorder(
@@ -1484,11 +2158,17 @@ class _ScoresPageState extends State<ScoresPage> {
                 padding: const EdgeInsets.all(16),
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                  if (showCollections) ...[
+                    _cardCollections(p, s, ctx, setCard),
+                    const SizedBox(height: 10),
+                  ],
                   Text(
-                      // 调弦与列表副标题同一套判定（命中预设显示预设名）。
+                      // 调弦与列表副标题同一套判定（命中预设显示预设名）；
+                      // 变调夹/速度同样只读展示（capoBpmLabel 对 GTP 返回空）。
                       '${scoreTypeLabel(s.sourceType)}'
                       '${s.sourceType == 'gtp' ? '' : ' · ${_pageCounts?[s.id] ?? 0} 页'}'
                       '${ref.isUnset ? '' : ' · ${ref.label}'}'
+                      '${capoBpmLabel(s).isEmpty ? '' : ' · ${capoBpmLabel(s)}'}'
                       ' · ${s.irJson == null ? '查看器' : '可播放'}'
                       ' · 导入于 ${s.createdAt.year}/${s.createdAt.month}/${s.createdAt.day}',
                       style: TextStyle(fontSize: 12, color: p.muted)),
@@ -1532,7 +2212,61 @@ class _ScoresPageState extends State<ScoresPage> {
             ]),
           ),
         ),
+        ),
       ),
+    );
+  }
+
+  /// 预览卡片内的完整合集标签（带 × 移出）与「管理合集」按钮。
+  Widget _cardCollections(GuitarBarPalette p, Score s, BuildContext dialogCtx,
+      StateSetter setCard) {
+    final cols = _scoreCols(s.id);
+    return Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        if (cols.isEmpty)
+          Text('未归类曲谱', style: TextStyle(fontSize: 12, color: p.muted)),
+        for (final c in cols)
+          Container(
+            padding: const EdgeInsets.only(left: 8, right: 2),
+            decoration: BoxDecoration(
+                color: p.dataHue.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: p.dataHue.withValues(alpha: 0.36))),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Text(c.name, style: TextStyle(fontSize: 11, color: p.dataHue)),
+              InkResponse(
+                key: ValueKey('card-remove-col-${c.id}'),
+                radius: 12,
+                onTap: () async {
+                  final repo = _repo;
+                  if (repo == null) return;
+                  await repo.removeScoresFromCollection(c.id, [s.id]);
+                  if (!mounted) return;
+                  await _reload();
+                  if (dialogCtx.mounted) setCard(() {});
+                },
+                child: Padding(
+                    padding: const EdgeInsets.all(3),
+                    child: Icon(Icons.close, size: 13, color: p.dataHue)),
+              ),
+            ]),
+          ),
+        OutlinedButton(
+          key: const ValueKey('card-manage-collections'),
+          style: OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 28),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+          onPressed: () {
+            Navigator.pop(dialogCtx);
+            _openSingleCollections(s);
+          },
+          child: const Text('管理合集', style: TextStyle(fontSize: 12)),
+        ),
+      ],
     );
   }
 

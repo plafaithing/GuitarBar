@@ -339,14 +339,24 @@ class SampleScorePlayer implements ScorePlayback {
     });
   }
 
+  // 测试观察口（快放柔和淡出 ramp 的存在性与步数断言用；ramp 推进由
+  // 16ms posTimer 驱动，测试里不可控——同 onTick 直测先例）。
+  @visibleForTesting
+  int get volumeRampCount => _volumeRamps.length;
+  @visibleForTesting
+  int get lastVolumeRampSteps =>
+      _volumeRamps.isEmpty ? 0 : _volumeRamps.last.steps;
+
   /// 变速：播放/暂停中重锚时间轴保持当前**谱面位置**；未播放直接生效。
   /// 位置轴 = 谱面秒（2026-12-02 根治，与页面层/KS 路径同口径）：rate 只
   /// 决定谱面秒走多快——AB 点、点音起播、播放头都不随变速漂移，变速瞬间
   /// 音乐位置连续（此前位置 = 流逝秒÷rate、重锚又按 位置×rate 取事件，
   /// 两条公式互相矛盾：0.75x 下回 A 实际落在 A×0.75、每个重锚点后先静音
   /// 位置×(1-rate) 秒——渐进提速"无声音、片段反复"的真根因）。
-  /// 声部速率同步——scale 传 e.speed×_rate（采样变速自然变调，制谱基准
-  /// 同行为）。KS 降级路径由上层重渲染接续。
+  /// 声部播放速率与倍速彻底分开——scale 只传移调值 e.speed（2026-12-14
+  /// 规格 2.1 变速不变调：重锚切掉的声部按原音高重排，不存在"变速改变
+  /// 发声音高"；倍速只缩放 atTime 与时长）。KS 降级路径用 setVoiceSpeed
+  /// 缩放时长 + PitchShift 反向补偿音高（见 ScorePlayer._applyRate）。
   void setRate(double r) {
     _progCount = 0; // 手动变速接管：渐进计数清零（重新练熟起点）
     // 先算再设：位置按旧零点读，必须在 _t0 重排前算。**暂停中引擎时钟
@@ -428,6 +438,7 @@ class SampleScorePlayer implements ScorePlayback {
   /// 预备拍落在 [now, now+lenRaw/rate)、全在未来；预备拍不占谱面时间轴
   /// （A 点靠前也不会把拍挤到过去）。
   void _beginCountIn(double startRaw, double lenRaw) {
+    _countInEndingFired = false; // 重铺（变速等）后重新武装收尾回调
     _reanchor(startRaw, keepPause: false, t0OffsetSec: lenRaw / _rate);
     _scheduleCountIn(startRaw);
     _publishPosition();
@@ -454,6 +465,18 @@ class SampleScorePlayer implements ScorePlayback {
   /// 返回发布值（调用方按需封顶）。
   double _publishPosition() {
     final until = _countInUntilRaw;
+    if (until != null) {
+      // 预备拍临近结束：通知一次宿主（干录静音要抢在 A 点第一个音之前）。
+      // 已越过边界仍未触发过时照发（刷新器被拖延的兜底）。
+      final remaining = until - _rawNow();
+      if (remaining < _countInEndLead &&
+          !_countInEndingFired &&
+          _playing &&
+          !_paused) {
+        _countInEndingFired = true;
+        onCountInEnding?.call();
+      }
+    }
     final shown = until != null && _rawNow() < until - 1e-9
         ? until
         : _positionSeconds();
@@ -478,7 +501,8 @@ class SampleScorePlayer implements ScorePlayback {
   /// 成本。voice 并发相应增大（上限 128 已配套）。
   static const _horizonSeconds = 2.0;
 
-  /// 闷音 x：与 KS 路径同款 0.3s 截短（scheduleAt 到点自动停）。
+  /// 闷音 x 兜底（打板采样装载失败退回闷音拨弦时）：与 KS 路径同款 0.3s
+  /// 截短。打板采样本身自然播完不截短。
   static const _mutedSeconds = 0.3;
 
   /// 解析 IR → 预载本曲触到的采样 → 开始调度。返回 false 表示采样路径
@@ -519,6 +543,21 @@ class SampleScorePlayer implements ScorePlayback {
       return false; // 调弦解析失败等坏 IR：整曲降级 KS
     }
     for (final e in _pending) {
+      // 死音 x（V1.4 规格 3.2）：改播拇指拍弦闷音采样——播放速率 1.0
+      // 不移调、自然播完不截短（见 onTick 调度处 deadSlap 分支），音量
+      // 仍走死音力度比例（_collectEvents 的 0.7 层）。装载失败退回下方
+      // 闷音拨弦原路径（0.3s 截短），播放不中断。
+      if (e.muted) {
+        final perc = await _bank.loadDeadSlap();
+        if (gen != _gen) return false; // 预载期间被 stop：放弃起播
+        if (perc != null) {
+          _sound.activatePitchShift(perc);
+          e.src = perc;
+          e.speed = 1.0; // 打板采样按录音原速发声，不随品位移调
+          e.deadSlap = true;
+          continue;
+        }
+      }
       var src = await _bank.load(e.file);
       if (gen != _gen) return false; // 预载期间被 stop：放弃起播
       if (src == null) {
@@ -977,6 +1016,21 @@ class SampleScorePlayer implements ScorePlayback {
   /// 判定与灯排全闪用。播放头在预备中停在起播点。
   double? _countInFromRaw;
   double? _countInUntilRaw;
+
+  /// 预备拍是否进行中（起播/回跳的 count-in 铺轨后到音乐起播前）。
+  /// AB 干录宿主以它为准衔接"预备拍何时结束"，不再自己估墙钟。
+  bool get inCountIn => _inCountIn();
+
+  /// 预备拍临近结束（剩 [_countInEndLead] 秒内，音乐即将从起播点开始）
+  /// 时触发一次：宿主抢在 A 点第一个音出声之前完成静音等动作（干录）。
+  /// 预备拍重铺（变速）后重新武装；无预备拍/被取消不触发。
+  void Function()? onCountInEnding;
+  bool _countInEndingFired = false;
+
+  /// 预备拍收尾回调的提前量：宽过位置刷新周期（16ms），让宿主的静音
+  /// 动作稳稳落在音乐起播之前；远小于最小音乐拍长，不会截掉预备拍
+  /// 的最后一响。
+  static const _countInEndLead = 0.05;
   /// 上次铺轨的 IR（播放中打开打点时重建时间轴用）。
   ScoreIr? _lastIr;
 
@@ -1329,17 +1383,18 @@ class SampleScorePlayer implements ScorePlayback {
           src,
           atTime: _t0 +
               Duration(microseconds: (e.time / _rate * 1e6).round()),
-          // 声部播放速率 = 移调值 × 变速率（2026-11-10 实时变速修复：
-          // scale 是 soloud 的播放速率——此前只传移调恒 1.0，变速无效
-          // 根因。duration 同步按变速率缩短）。
-          scale: e.speed * _rate,
+          // 声部播放速率 = 移调值（2026-12-14 规格 2.1 变速不变调）：
+          // scale 只负责品位/跨采样重移调，与倍速彻底分开——旧实现乘
+          // _rate，放慢时音高跟着降。倍速只缩放 atTime 与时长。
+          scale: e.speed,
           // 普通音 duration=zero（完整自然衰减 2s）——制谱基准 RSE 同弦连拨
           // **叠振不断音**（2026-11-25 用户对照 制谱基准 实证：此前"新拨断
           // 旧振"打断把音截到同弦音距，哆啦A梦附点段 0.25 拍音距全吞、
           // m1-8 音距 0.5-0.75 拍听感"持续短不连贯"——撤打断，voice
           // 并发 128 承载）；fixedDur（staccato/grace/tremolo/trill 粒）
-          // 保留技法短值；muted 保留闷音短截。
-          duration: e.muted
+          // 保留技法短值；muted 保留闷音短截；muted + deadSlap（死音打板
+          // 采样，V1.4 规格 3.2）自然播完不截短——震音/颤音粒仍按粒短值。
+          duration: e.muted && !e.deadSlap
               ? Duration(milliseconds: (_mutedSeconds * 1000).round())
               : e.fixedDur
                   ? Duration(
@@ -1366,6 +1421,29 @@ class SampleScorePlayer implements ScorePlayback {
                   Duration(
                       microseconds:
                           ((e.time + 0.15) / _rate * 1e6).round())));
+        } else if (_rate > 1.1 &&
+            !e.muted &&
+            !e.fixedDur &&
+            e.fade == null) {
+          // 快放柔和收尾（2026-12-14 规格 2.1）：倍速 > 1.1 时自然余振
+          // （采样全长）相对音符密度变长，密集段余振叠糊——duration 仍
+          // 为 zero 不硬截停，改用音量 ramp 把听感尾长按倍率缩到
+          // noteSeconds/rate 真实秒（余振在音乐时间里止于同弦下一音或
+          // 2s 上限）：前半段满音量（音身不变），后半段线性淡到 0。
+          // 慢速不处理：普通音 duration 恒 zero，完整自然衰减（<0.7x
+          // 规格边界同样由它覆盖）。fade 技法音自带渐变、graceHarm 有
+          // 专属延迟淡出，不叠加（一柄一 ramp）。
+          final keep = e.noteSeconds / _rate; // 听感尾长（真实秒）
+          _volumeRamps.add(_VolumeRamp(
+              handle: h,
+              from: e.volume,
+              to: 0.0,
+              step: 0,
+              steps: (keep * 500 / 16).round().clamp(2, 128),
+              startAt: _t0 +
+                  Duration(
+                      microseconds:
+                          ((e.time / _rate + keep * 0.5) * 1e6).round())));
         }
         // 颤音 Trill 交替粒：固定移调（恒定 PitchShift，非 ramp）。
         // Trill 交替粒固定移调（basePitch）；其余声部恒 1.0 不移调。
@@ -1571,6 +1649,9 @@ class _PendingEvent {
   String file; // 可写（2026-11-23 预载兜底：单采样失败回退拨弦采样）
   double speed; // 可写（同上：回退时重算移调比）
   final bool muted;
+  // 死音打板采样（2026-12-14 V1.4 规格 3.2）：预载时打板采样装载成功置
+  // 位——调度按"自然播完不截短"处理；false = 退回闷音拨弦（0.3s 截短）。
+  bool deadSlap = false;
   double noteSeconds; // 采样时长限制（音符时值+余振；tie 链延长可写）
   final double volume; // 力度（击勾弱击/闷音暗音色的力度层用）
   final bool slide; // 滑音起音（起播后 PitchShift ramp 向终点）

@@ -21,6 +21,7 @@ class PresetSheet extends StatefulWidget {
     required this.onDuplicate,
     required this.onDelete,
     required this.onEdit,
+    this.isSelected,
   });
 
   final TuningState state;
@@ -31,6 +32,11 @@ class PresetSheet extends StatefulWidget {
 
   /// 编辑自定义调弦（2026-12-01 补齐的能力：此前只能建/复制/删）。
   final ValueChanged<TuningPreset> onEdit;
+
+  /// 选中项判断（可选）：默认按调音器全局当前预设（state.current）。
+  /// 曲谱参数卡这类复用处传自己的判断——曲谱的调弦是曲谱自己的属性，
+  /// 高亮应该跟着它走，不跟着调音器当前调弦走。
+  final bool Function(TuningPreset t)? isSelected;
 
   @override
   State<PresetSheet> createState() => _PresetSheetState();
@@ -55,9 +61,21 @@ class _PresetSheetState extends State<PresetSheet> {
   void initState() {
     super.initState();
     // 默认展开「自定义」（空组也展开，好让新用户看到提示与「新建」入口）
-    // 与当前预设所在组，其余收起。
+    // 与"选中项"所在组，其余收起。选中项按 isSelected 判断（曲谱参数卡
+    // 传曲谱调弦匹配到的预设，否则用户打开面板看不到自己那一条在哪组）。
     _open.add(_customKey);
-    _open.add(_groupKey(widget.state.current.group));
+    _open.add(_groupKey(_focusGroup()));
+  }
+
+  /// 默认展开哪个组：优先 isSelected 命中的预设所在组，其次调音器当前组。
+  TuningGroup _focusGroup() {
+    final sel = widget.isSelected;
+    if (sel != null) {
+      for (final t in [...builtinTunings, ...widget.state.custom]) {
+        if (sel(t)) return t.group;
+      }
+    }
+    return widget.state.current.group;
   }
 
   @override
@@ -237,7 +255,8 @@ class _PresetSheetState extends State<PresetSheet> {
   /// 预设行：名称 + 六根弦音名；当前项整行药丸底、勾标，行尾「更多」菜单。
   Widget _row(TuningPreset t, {required bool isCustom}) {
     final p = context.palette;
-    final current = widget.state.current.id == t.id;
+    final current =
+        widget.isSelected?.call(t) ?? widget.state.current.id == t.id;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 1),
       child: Material(

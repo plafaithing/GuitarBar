@@ -10,6 +10,7 @@
 
 #include <memory>
 
+#include "ocr_reader.h"
 #include "wasapi_capture.h"
 #include "win32_window.h"
 
@@ -38,6 +39,9 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>>
       capture_channel_;
   WasapiCapture wasapi_capture_;
+
+  // 系统 OCR 通道（PDF / 图片曲谱的调弦、变调夹、速度自动识别）。
+  std::unique_ptr<OcrReader> ocr_reader_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

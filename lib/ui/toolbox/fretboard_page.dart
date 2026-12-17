@@ -614,22 +614,18 @@ class _FretboardPageState extends State<FretboardPage>
         ]),
         Wrap(spacing: 8, runSpacing: 8, children: [
           for (final pc in scalePitchClasses(_rootPc, _scale))
-            GestureDetector(
+            _TapChip(
+              selected: pc == _rootPc,
               onTap: () => unawaited(_tapTone(state, pc)),
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                decoration: BoxDecoration(
-                    color: pc == _rootPc ? rootColor : p.surface,
-                    borderRadius: BorderRadius.circular(18),
-                    border:
-                        pc == _rootPc ? null : Border.all(color: p.border)),
-                child: Text('${degreeName(_rootPc, pc)} ${_pcNames[pc]}',
-                    style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: pc == _rootPc ? onDataHue : p.ink)),
-              ),
+              radius: 18,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              bg: p.surface,
+              bgSelected: rootColor,
+              child: Text('${degreeName(_rootPc, pc)} ${_pcNames[pc]}',
+                  style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: pc == _rootPc ? onDataHue : p.ink)),
             ),
         ]),
         Container(
@@ -671,32 +667,30 @@ class _FretboardPageState extends State<FretboardPage>
   /// 顺阶和弦胶囊：罗马级数 + 和弦名；选中态 dataHue 描边 + 11% 浅底。
   Widget _chordChip(GuitarBarPalette p, ScaleChord c,
       {required bool selected, required VoidCallback onTap}) {
-    return GestureDetector(
+    return _TapChip(
+      selected: selected,
       onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
-        decoration: BoxDecoration(
-            color: selected ? p.dataHue.withValues(alpha: 0.11) : p.surface,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: selected ? p.dataHue : p.border)),
-        child: Row(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.baseline,
-            textBaseline: TextBaseline.alphabetic,
-            children: [
-              Text(c.roman,
-                  style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
-                      color: selected ? p.dataHue : p.muted)),
-              const SizedBox(width: 6),
-              Text(chordDisplayName(c.rootPc, c.suffix),
-                  style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: selected ? p.dataHue : p.ink)),
-            ]),
-      ),
+      radius: 10,
+      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
+      bg: p.surface,
+      bgSelected: p.dataHue.withValues(alpha: 0.11),
+      child: Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.baseline,
+          textBaseline: TextBaseline.alphabetic,
+          children: [
+            Text(c.roman,
+                style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: selected ? p.dataHue : p.muted)),
+            const SizedBox(width: 6),
+            Text(chordDisplayName(c.rootPc, c.suffix),
+                style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: selected ? p.dataHue : p.ink)),
+          ]),
     );
   }
 
@@ -732,6 +726,63 @@ class _FretboardPageState extends State<FretboardPage>
                       fontWeight: FontWeight.w600,
                       color: p.dataHue))),
       ]),
+    );
+  }
+}
+
+/// 可点击胶囊（V1.4 精修 1）：裸 GestureDetector 升级为 Material + InkWell
+/// ——悬停手型光标、描边悬停反馈、点击水波纹；选中/悬停的底色描边切换
+/// 走 150ms AnimatedContainer。圆角与配色沿用调用方原有胶囊，不变外观。
+class _TapChip extends StatefulWidget {
+  const _TapChip({
+    required this.selected,
+    required this.onTap,
+    required this.radius,
+    required this.padding,
+    required this.bg,
+    required this.bgSelected,
+    required this.child,
+  });
+
+  final bool selected; // 选中态：dataHue 描边
+  final VoidCallback onTap;
+  final double radius;
+  final EdgeInsetsGeometry padding;
+  final Color bg; // 未选中底色
+  final Color bgSelected; // 选中底色
+  final Widget child;
+
+  @override
+  State<_TapChip> createState() => _TapChipState();
+}
+
+class _TapChipState extends State<_TapChip> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Material(
+      // 透明 Material 只做水波纹载体；胶囊底色描边仍由 AnimatedContainer 画。
+      type: MaterialType.transparency,
+      child: InkWell(
+        onTap: widget.onTap,
+        onHover: (h) => setState(() => _hover = h),
+        mouseCursor: SystemMouseCursors.click,
+        // 水波纹与悬停高亮按胶囊圆角裁剪。
+        customBorder: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(widget.radius)),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 150),
+          padding: widget.padding,
+          decoration: BoxDecoration(
+              color: widget.selected ? widget.bgSelected : widget.bg,
+              borderRadius: BorderRadius.circular(widget.radius),
+              border: Border.all(
+                  color: widget.selected || _hover ? p.dataHue : p.border)),
+          child: widget.child,
+        ),
+      ),
     );
   }
 }

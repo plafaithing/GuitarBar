@@ -257,4 +257,116 @@ void main() {
     expect(row.pinned, isFalse);
     expect(row.lastOpenedAt, isNull, reason: '缺的那一列在这次补上');
   });
+
+  // —— v5→v6 迁移（2026-12-14 V1.4：capo/bpm/practiceStateJson 三列）——
+  test('v5→v6 迁移：旧行数据不变，新列为空且可写', () async {
+    final tempDir = await Directory.systemTemp.createTemp('guitarbar_mig_v6');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+    final fixturePath = p.join(tempDir.path, 'guitarbar.sqlite');
+    // v5 形态 fixture：scores 表已有 pinned、last_opened_at，还没有
+    // capo、bpm、practice_state_json。
+    final raw = sqlite3.open(fixturePath);
+    raw.execute('CREATE TABLE "scores" ('
+        '"id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, '
+        '"title" TEXT NOT NULL, "source_type" TEXT NOT NULL, '
+        '"source_path" TEXT NOT NULL, "ir_json" TEXT NULL, '
+        '"tuning" TEXT NULL, "note_url" TEXT NULL, "deleted_at" TEXT NULL, '
+        '"created_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+        '"updated_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+        '"pinned" INTEGER NOT NULL DEFAULT 0, '
+        '"last_opened_at" TEXT NULL)');
+    raw.execute('INSERT INTO scores (title, source_type, source_path, ir_json, '
+        'tuning, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ['旧曲', 'gtp', 'scores/1/source.gpx', '{"measures":[]}',
+         'E2,A2,D3,G3,B3,E4', _isoLocal(DateTime(2026, 12, 1)),
+         _isoLocal(DateTime(2026, 12, 1))]);
+    raw.execute('PRAGMA user_version = 5');
+    raw.close();
+
+    final db = AppDatabase(NativeDatabase(File(fixturePath)));
+    addTearDown(db.close);
+
+    final row = await db.select(db.scores).getSingle();
+    // ① 旧行数据原样保留。
+    expect(row.title, '旧曲');
+    expect(row.irJson, '{"measures":[]}');
+    expect(row.tuning, 'E2,A2,D3,G3,B3,E4');
+    // ② 新列默认空。
+    expect(row.capo, isNull);
+    expect(row.bpm, isNull);
+    expect(row.practiceStateJson, isNull);
+
+    // ③ 新列可写（迁移目的）。
+    await (db.update(db.scores)..where((s) => s.id.equals(row.id))).write(
+        const ScoresCompanion(
+            capo: Value(2), bpm: Value(96), practiceStateJson: Value('{}')));
+    final after = await db.select(db.scores).getSingle();
+    expect(after.capo, 2);
+    expect(after.bpm, 96);
+    expect(after.practiceStateJson, '{}');
+  });
+
+  test('v5→v6 升级做到一半中断（只加了 capo 列）：下次启动能接着完成', () async {
+    final tempDir = await Directory.systemTemp.createTemp('guitarbar_mig_v6b');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+    final fixturePath = p.join(tempDir.path, 'guitarbar.sqlite');
+    final raw = sqlite3.open(fixturePath);
+    raw.execute('CREATE TABLE "scores" ('
+        '"id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, '
+        '"title" TEXT NOT NULL, "source_type" TEXT NOT NULL, '
+        '"source_path" TEXT NOT NULL, "ir_json" TEXT NULL, '
+        '"tuning" TEXT NULL, "note_url" TEXT NULL, "deleted_at" TEXT NULL, '
+        '"created_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+        '"updated_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+        '"pinned" INTEGER NOT NULL DEFAULT 0, '
+        '"last_opened_at" TEXT NULL, '
+        // 上次升级已经加上、但没来得及记下新版本号的那一列。
+        '"capo" INTEGER NULL)');
+    raw.execute('INSERT INTO scores (title, source_type, source_path) '
+        'VALUES (?, ?, ?)', ['中断前的曲', 'gtp', 'scores/1/source.gpx']);
+    raw.execute('PRAGMA user_version = 5');
+    raw.close();
+
+    final db = AppDatabase(NativeDatabase(File(fixturePath)));
+    addTearDown(db.close);
+    final row = (await db.select(db.scores).get()).single;
+    expect(row.title, '中断前的曲');
+    expect(row.capo, isNull);
+    expect(row.bpm, isNull, reason: '缺的那两列在这次补上');
+    expect(row.practiceStateJson, isNull);
+  });
+
+  test('v6→v7 迁移：合集两表建立、旧曲谱无损（2026-12-16 合集规格）', () async {
+    final tempDir = await Directory.systemTemp.createTemp('guitarbar_mig_v7');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+    final fixturePath = p.join(tempDir.path, 'guitarbar.sqlite');
+    // v6 形态 fixture：scores已含全部 V1.4 列，尚无合集表。
+    final raw = sqlite3.open(fixturePath);
+    raw.execute('CREATE TABLE "scores" ('
+        '"id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, '
+        '"title" TEXT NOT NULL, "source_type" TEXT NOT NULL, '
+        '"source_path" TEXT NOT NULL, "ir_json" TEXT NULL, '
+        '"tuning" TEXT NULL, "note_url" TEXT NULL, "deleted_at" TEXT NULL, '
+        '"created_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+        '"updated_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+        '"pinned" INTEGER NOT NULL DEFAULT 0, "last_opened_at" TEXT NULL, '
+        '"capo" INTEGER NULL, "bpm" INTEGER NULL, '
+        '"practice_state_json" TEXT NULL)');
+    raw.execute('INSERT INTO scores (title, source_type, source_path) '
+        'VALUES (?, ?, ?)', ['旧曲', 'gtp', 'scores/1/source.gpx']);
+    raw.execute('PRAGMA user_version = 6');
+    raw.close();
+
+    final db = AppDatabase(NativeDatabase(File(fixturePath)));
+    addTearDown(db.close);
+    // 旧行保留。
+    expect((await db.select(db.scores).getSingle()).title, '旧曲');
+    // 合集表可写可读。
+    final cid = await db.into(db.scoreCollections).insert(
+        ScoreCollectionsCompanion.insert(name: '热手基本功'));
+    await db.into(db.scoreCollectionItems).insert(
+        ScoreCollectionItemsCompanion.insert(collectionId: cid, scoreId: 1));
+    expect((await db.select(db.scoreCollections).getSingle()).name, '热手基本功');
+    expect((await db.select(db.scoreCollectionItems).getSingle()).scoreId, 1);
+  });
 }

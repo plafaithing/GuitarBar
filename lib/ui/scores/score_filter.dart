@@ -9,6 +9,19 @@ import '../../state/tuning_state.dart';
 String scoreTypeLabel(String sourceType) =>
     switch (sourceType) {'pdf' => 'PDF', 'gtp' => 'GTP', _ => '图片'};
 
+/// PDF / 图片谱的变调夹与速度片段（V1.4 规格 3.3 第 3 条，列表行副标题 /
+/// 工作台卡片 / 长按预览卡共用）：有变调夹显示 "Capo N"（null 或 0 =
+/// 无变调夹），有速度显示 "N BPM"；GTP 曲谱不参与（保持原样）。两项都
+/// 没设置时为空串。
+String capoBpmLabel(Score s) {
+  if (s.sourceType == 'gtp') return '';
+  final parts = [
+    if (s.capo != null && s.capo! > 0) 'Capo ${s.capo}',
+    if (s.bpm != null) '${s.bpm} BPM',
+  ];
+  return parts.join(' · ');
+}
+
 /// 筛选"未设置调弦"用的键。
 const unsetTuningKey = 'unset';
 
@@ -103,6 +116,37 @@ bool matchesTuningFilter(TuningRef ref, String? filter, Set<String> collapsed) =
       otherSpecialTuningKey => ref.isRaw && collapsed.contains(ref.key),
       _ => ref.key == filter,
     };
+
+// ---- 多选筛选（2026-12-16 合集规格 2.1）：维度内 OR、跨维度 AND ----
+
+/// 合集筛选里"未归类曲谱"的键（与真实合集 id 区分）。
+const unclassifiedKey = -1;
+
+/// 维度内 OR：未选任何项 = 全通过。
+bool matchesAny<T>(Set<T> selected, T value) =>
+    selected.isEmpty || selected.contains(value);
+
+/// 合集维度 OR：选中的任一合集包含该曲；选了"未归类"且该曲无任何合集
+/// 也算命中（可与具体合集一起多选）。
+bool matchesCollectionFilter(Set<int> selected, List<int> scoreCollections) {
+  if (selected.isEmpty) return true;
+  if (scoreCollections.isEmpty) return selected.contains(unclassifiedKey);
+  return scoreCollections.any(selected.contains);
+}
+
+/// 调弦维度 OR：任一选中键命中即可。
+bool matchesTuningFilterMulti(
+        TuningRef ref, Set<String> selected, Set<String> collapsed) =>
+    selected.isEmpty ||
+    selected.any((k) => matchesTuningFilter(ref, k, collapsed));
+
+/// 胶囊文案：未选 = "前缀: 全部"；1 项显全名；N>=2 压缩为 "首项 +N-1"。
+String multiCapsuleLabel(String prefix, List<String> selectedLabels) =>
+    selectedLabels.isEmpty
+        ? '$prefix: 全部'
+        : selectedLabels.length == 1
+            ? '$prefix: ${selectedLabels.first}'
+            : '$prefix: ${selectedLabels.first} +${selectedLabels.length - 1}';
 
 /// 调弦下拉里的一项。
 class TuningOption {

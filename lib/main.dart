@@ -7,6 +7,7 @@ import 'package:window_manager/window_manager.dart';
 import 'core/watchdog.dart';
 import 'data/database.dart';
 import 'state/practice_timer.dart';
+import 'state/shortcut_settings.dart';
 import 'state/theme_settings.dart';
 import 'state/tuning_jump.dart';
 import 'state/tuning_state.dart';
@@ -49,6 +50,7 @@ Future<void> main() async {
     // 调弦直达会话（曲谱 ↔ 调音器跨页状态）。
     ChangeNotifierProvider(create: (_) => TuningJump()),
     ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
+    ChangeNotifierProvider(create: (_) => ShortcutSettings(db)..load()),
     ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
   ], child: const GuitarBarApp()));
 }

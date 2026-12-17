@@ -176,6 +176,33 @@ class SteelSampleBank {
   /// 最近一次 loadOgg 的引擎错误原文（诊断用，SnackBar 显示）。
   String? lastLoadError;
 
+  // —— 死音打板采样（V1.4 规格 3.2，assets/sounds/perc/）——
+  // 死音 x 不再用被截短的闷音拨弦近似，改播真实的拇指拍弦闷音采样
+  //（CC0 来源见该目录 ATTRIBUTION.md）。全库只此一枚：装载一次缓存，
+  // 失败负缓存（不重复尝试）；失败时调用方退回闷音拨弦原路径。
+  static const _deadSlapAsset = 'assets/sounds/perc/perc_dead_slap.ogg';
+  AudioSource? _deadSlapSrc;
+  bool _deadSlapFailed = false;
+
+  /// 死音打板采样音源（缓存优先；失败返回 null 并负缓存）。
+  Future<AudioSource?> loadDeadSlap() async {
+    if (_deadSlapSrc != null) return _deadSlapSrc;
+    if (_deadSlapFailed) return null;
+    try {
+      final data = await _assetLoader(_deadSlapAsset);
+      final src =
+          await _sound.loadOgg('perc_dead_slap', data.buffer.asUint8List());
+      _deadSlapSrc = src;
+      return src;
+    } catch (e, st) {
+      // 降级原因可见化（同 load）：失败落日志、进 lastLoadError。
+      lastLoadError = '$e';
+      debugPrint('[sample-bank] 死音拍弦采样装载失败，退回闷音拨弦: $e\n$st');
+      _deadSlapFailed = true;
+      return null;
+    }
+  }
+
   Future<AudioSource?> load(String file) async {
     final hit = _cache[file];
     if (hit != null) return hit;
@@ -199,6 +226,9 @@ class SteelSampleBank {
   /// 不逐个 await——顺序 await ~50 个原生释放曾把主 isolate 冻结数秒。
   Future<void> dispose() async {
     final sources = List.of(_cache.values);
+    if (_deadSlapSrc != null) sources.add(_deadSlapSrc!);
+    _deadSlapSrc = null;
+    _deadSlapFailed = false;
     _cache.clear();
     for (final s in sources) {
       // 释放失败静默（原 try/catch 语义）：关闭路径不该因单音源报错炸出。
@@ -213,9 +243,11 @@ class SteelSampleBank {
     if (ir.tuning.length != 6) return;
     final tunings = [for (final s in ir.tuning) Note.parse(s)];
     final files = <String>{};
+    var hasDead = false;
     for (final m in ir.tracks.first.measures) {
       for (final n in m.notes) {
         if (n.tieEnd) continue;
+        hasDead |= n.technique == 'x';
         final capoShift = ir.capoApplied ? 0 : ir.capo;
         final soundingMidi =
             tunings[6 - n.string].midi + capoShift + n.fret;
@@ -231,5 +263,7 @@ class SteelSampleBank {
     for (final f in files) {
       await load(f);
     }
+    // 死音打板采样随开谱预载（点播放零等待，与钢弦采样同款口径）。
+    if (hasDead) await loadDeadSlap();
   }
 }

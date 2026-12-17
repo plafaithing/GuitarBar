@@ -484,4 +484,23 @@ void main() {
     await tester.pump(const Duration(milliseconds: 2000));
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('构成音与顺阶和弦胶囊是可点击的 InkWell（V1.4 精修 1）', (tester) async {
+    await _pumpPage(tester, const Size(1150, 800));
+    // 两张卡里的胶囊都包 Material+InkWell：悬停手型光标、水波纹载体，
+    // onTap 保持原有行为。
+    final toneInk = tester.widget<InkWell>(find.ancestor(
+        of: find.text('1 C'), matching: find.byType(InkWell)));
+    expect(toneInk.onTap, isNotNull);
+    expect(toneInk.mouseCursor, SystemMouseCursors.click);
+    // 选中 / 悬停过渡走 150ms AnimatedContainer。
+    expect(
+        find.ancestor(
+            of: find.text('IV'), matching: find.byType(AnimatedContainer)),
+        findsOneWidget);
+    final chordInk = tester.widget<InkWell>(find.ancestor(
+        of: find.text('IV'), matching: find.byType(InkWell)));
+    expect(chordInk.onTap, isNotNull);
+    expect(chordInk.mouseCursor, SystemMouseCursors.click);
+  });
 }

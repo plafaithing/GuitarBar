@@ -15,6 +15,14 @@ import 'package:guitarbar/ui/theme.dart';
 import 'package:path/path.dart' as p;
 import 'package:provider/provider.dart';
 
+/// 写入抛错的仓库替身（round2 1.5 弹窗异常保护用例）。
+class _ThrowingRepo extends ScoreRepository {
+  _ThrowingRepo(super.db, super.files);
+  @override
+  Future<void> addScoresToCollection(int cid, Iterable<int> scoreIds) async =>
+      throw StateError('模拟写入失败');
+}
+
 void main() {
   // 每用例独立环境：内存库 + 临时曲谱目录。
   (AppDatabase, Directory) makeEnv() {
@@ -28,7 +36,8 @@ void main() {
   }
 
   // 页面自带 Scaffold 壳（MaterialApp home 直挂，测试壳分叉会掩盖缺壳问题）。
-  Future<void> pumpPage(WidgetTester tester, AppDatabase db, Directory tmp) =>
+  Future<void> pumpPage(WidgetTester tester, AppDatabase db, Directory tmp,
+          {ScoreRepository Function()? repoFactory}) =>
       tester.pumpWidget(MultiProvider(
         providers: [
           Provider<AppDatabase>.value(value: db),
@@ -38,7 +47,8 @@ void main() {
         child: MaterialApp(
             theme: GuitarBarTheme.light(),
             home: ScoresPage(
-                repoFactory: () => ScoreRepository(db, ScoreFiles(tmp)))),
+                repoFactory:
+                    repoFactory ?? () => ScoreRepository(db, ScoreFiles(tmp)))),
       ));
 
   TuningState tuningOf(WidgetTester tester) =>
@@ -215,6 +225,62 @@ void main() {
     expect(find.textContaining('Standard'), findsNothing);
   });
 
+  testWidgets('设置过调弦/变调夹/速度的 PDF 谱：副标题与工作台卡片只读展示（无编辑入口）',
+      (tester) async {
+    final (db, tmp) = makeEnv();
+    final id = await db.into(db.scores).insert(ScoresCompanion.insert(
+        title: '带参数 PDF',
+        sourceType: 'pdf',
+        sourcePath: '',
+        irJson: const Value(null),
+        tuning: const Value('D2,A2,D3,G3,A3,D4'),
+        capo: const Value(2),
+        bpm: const Value(96),
+        pinned: const Value(true)));
+    Directory(p.join(tmp.path, '$id')).createSync(recursive: true);
+    File(p.join(tmp.path, '$id', 'page-001.png')).writeAsBytesSync([0]);
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+    // 列表副标题：类型 页数 · 调弦 · Capo · BPM · 查看器。
+    expect(find.textContaining('PDF · 1 页 · DADGAD · Capo 2 · 96 BPM'),
+        findsOneWidget);
+    // 置顶曲进工作台：卡片同一套只读展示（琥珀调弦名 + 淡色 Capo/BPM）。
+    expect(
+        find.descendant(
+            of: wbCards('pinned'),
+            matching: find.textContaining('DADGAD · Capo 2 · 96 BPM')),
+        findsOneWidget);
+    // 只读：列表行内没有任何编辑按钮。
+    expect(find.byTooltip('设置调弦'), findsNothing);
+  });
+
+  testWidgets('自动预填的 PDF 谱：调弦下拉筛得出、按调弦名搜索搜得到', (tester) async {
+    final (db, tmp) = makeEnv();
+    await seed(db, '预填 PDF',
+        type: 'pdf', tuning: 'D2,A2,D3,G3,A3,D4', irJson: null);
+    await seed(db, '标准 GTP');
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+
+    // 下拉里出现 DADGAD，勾选后只剩这份 PDF 谱。
+    await tester.tap(find.text('调弦: 全部'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('DADGAD'));
+    await tester.pumpAndSettle();
+    expect(find.text('预填 PDF'), findsOneWidget);
+    expect(find.text('标准 GTP'), findsNothing);
+
+    // 清掉筛选（菜单底部「显示全部」），收起菜单后按调弦名搜索同样能命中。
+    await tester.tap(find.byKey(const ValueKey('tuning-show-all')));
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('调弦: 全部'), findsOneWidget);
+    await typeQuery(tester, 'dadgad');
+    expect(find.text('预填 PDF'), findsOneWidget);
+    expect(find.text('标准 GTP'), findsNothing);
+  });
+
   // —— 搜索（拼音、分词、高亮）——
   bool hasHighlight(WidgetTester tester) =>
       tester.widgetList<RichText>(find.byType(RichText)).any((r) {
@@ -261,14 +327,22 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Standard'));
     await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
     expect(find.text('调弦: Standard'), findsOneWidget);
     expect(find.text('标准调弦曲'), findsOneWidget);
     expect(find.text('PDF 谱'), findsNothing);
 
+    // 菜单底部「显示全部」清空调弦维度，再勾未设置调弦。
     await tester.tap(find.text('调弦: Standard'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('tuning-show-all')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('未设置调弦 (PDF/图片)'));
     await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('调弦: 未设置调弦'), findsOneWidget);
     expect(find.text('PDF 谱'), findsOneWidget);
     expect(find.text('标准调弦曲'), findsNothing);
     expect(find.text('共 1 首'), findsOneWidget);
@@ -277,6 +351,8 @@ void main() {
     await tester.tap(find.text('类型: 全部'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('GTP').last);
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
     await tester.pumpAndSettle();
     expect(find.text('PDF 谱'), findsNothing);
     expect(find.text('当前筛选条件下无匹配曲谱'), findsOneWidget);
@@ -323,7 +399,7 @@ void main() {
     await tester.tap(find.text('调弦: 全部'));
     await tester.pumpAndSettle();
     expect(find.text('其他特殊调弦（2 种）'), findsOneWidget);
-    expect(find.text('展开全部 7 种特殊调弦 ▾'), findsOneWidget);
+    expect(find.text('展开全部 7 种特殊调弦'), findsOneWidget);
     // 条目超过 12 项：顶部出现过滤框。
     expect(find.text('过滤调弦名称或音名…'), findsOneWidget);
 
@@ -531,5 +607,544 @@ void main() {
     await mouse.up();
     await pumpCard();
     expect(find.textContaining('导入于'), findsOneWidget, reason: '右键打开预览');
+  });
+
+  // —— 合集分类、三胶囊多选与批量操作（2026-12-16 规格 2.1–2.4）——
+  testWidgets('三胶囊多选：连勾不关菜单，维度内 OR、跨维度 AND', (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    final a = await seed(db, '甲曲');
+    final b = await seed(db, '乙曲',
+        type: 'pdf', tuning: 'D2,A2,D3,G3,A3,D4', irJson: null);
+    await seed(db, '丙曲', type: 'image', irJson: null);
+    final c1 = await repo.createCollection('热手');
+    final c2 = await repo.createCollection('专练');
+    await repo.addScoresToCollection(c1.id, [a]);
+    await repo.addScoresToCollection(c2.id, [b]);
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+
+    // 合集菜单连勾两项：菜单保持打开
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('col-opt-${c1.id}')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(ValueKey('col-opt-${c2.id}')), findsOneWidget,
+        reason: '连勾不自动关闭菜单');
+    await tester.tap(find.byKey(ValueKey('col-opt-${c2.id}')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('col-opt-unclassified')), findsOneWidget);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('合集: 热手 +1'), findsOneWidget);
+    expect(find.text('甲曲'), findsOneWidget);
+    expect(find.text('乙曲'), findsOneWidget);
+    expect(find.text('丙曲'), findsNothing);
+
+    // 类型菜单连勾 PDF + 图片，跨维度 AND：只剩乙曲
+    await tester.tap(find.byKey(const ValueKey('filter-type')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('type-opt-pdf')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('type-opt-image')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('type-opt-image')));
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('类型: PDF +1'), findsOneWidget);
+    expect(find.text('乙曲'), findsOneWidget);
+    expect(find.text('甲曲'), findsNothing);
+    expect(find.text('丙曲'), findsNothing);
+
+    // 空态摘要列出各维度多项名称（顿号分隔）
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('col-opt-unclassified')));
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    await typeQuery(tester, '不存在的词');
+    expect(find.textContaining('合集「热手、专练、未归类曲谱」'), findsOneWidget);
+    expect(find.textContaining('类型「PDF、图片」'), findsOneWidget);
+  });
+
+  testWidgets('多选操作条：全选 / 取消全选按当前筛选结果切换', (tester) async {
+    final (db, tmp) = makeEnv();
+    await seed(db, '甲曲');
+    await seed(db, '乙曲');
+    await seed(db, '丙曲');
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('选择'));
+    await tester.pumpAndSettle();
+    expect(find.text('全选'), findsOneWidget);
+    expect(find.text('取消全选'), findsNothing);
+    expect(find.text('删除 1'), findsNothing);
+
+    await typeQuery(tester, '甲');
+    await tester.tap(find.byKey(const ValueKey('batch-select-all')));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 项'), findsOneWidget);
+    expect(find.text('取消全选'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('batch-select-all')));
+    await tester.pumpAndSettle();
+    expect(find.text('选择曲谱'), findsOneWidget);
+    expect(find.text('全选'), findsOneWidget);
+
+    await typeQuery(tester, '');
+    await tester.tap(find.byKey(const ValueKey('batch-select-all')));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 3 项'), findsOneWidget);
+    expect(find.text('取消全选'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('batch-select-all')));
+    await tester.pumpAndSettle();
+    expect(find.text('选择曲谱'), findsOneWidget);
+  });
+
+  testWidgets('单一合集筛选下：批量移出「合集」快捷钮', (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    final a = await seed(db, '甲曲');
+    final b = await seed(db, '乙曲');
+    final c = await seed(db, '丙曲');
+    final hot = await repo.createCollection('热手');
+    final focus = await repo.createCollection('专练');
+    await repo.addScoresToCollection(hot.id, [a, b]);
+    await repo.addScoresToCollection(focus.id, [a, c]);
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('col-opt-${hot.id}')));
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('甲曲'), findsOneWidget);
+    expect(find.text('乙曲'), findsOneWidget);
+    expect(find.text('丙曲'), findsNothing);
+
+    await tester.tap(find.byTooltip('选择'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('batch-select-all')));
+    await tester.pumpAndSettle();
+    expect(find.text('移出「热手」'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('batch-remove-current')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('曲谱库'), findsOneWidget, reason: '移出后退出多选');
+    expect(find.text('「热手」还没有曲谱'), findsOneWidget,
+        reason: '空合集专属引导态（round2 1.2）');
+    expect(await repo.scoreIdsInCollection(hot.id), isEmpty);
+    expect((await repo.scoreIdsInCollection(focus.id)).toSet(), {a, c});
+  });
+
+  testWidgets('单一合集筛选：移出当前与归入/移出并存、添加钮可加曲（round2 1.1）',
+      (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    final a = await seed(db, '甲曲');
+    final b = await seed(db, '乙曲');
+    final c = await seed(db, '丙曲');
+    final hot = await repo.createCollection('热手');
+    await repo.addScoresToCollection(hot.id, [a]);
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('col-opt-${hot.id}')));
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    // 导入按钮下方出现添加钮。
+    expect(find.byKey(const ValueKey('add-to-collection')), findsOneWidget);
+    // 多选下：单一合集 → 移出快捷钮与归入/移出主钮并存（round2 1.1）。
+    await tester.tap(find.byTooltip('选择'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('batch-select-all')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('batch-remove-current')), findsOneWidget);
+    expect(find.byKey(const ValueKey('batch-collections')), findsOneWidget);
+    await tester.tap(find.byTooltip('完成')); // 退出多选
+    await tester.pumpAndSettle();
+    // 添加弹窗：只列未加入的乙/丙，全选后提交。
+    await tester.tap(find.byKey(const ValueKey('add-to-collection')));
+    await tester.pumpAndSettle();
+    final inDlg = find.byType(AlertDialog);
+    expect(find.descendant(of: inDlg, matching: find.text('乙曲')), findsOneWidget);
+    expect(find.descendant(of: inDlg, matching: find.text('丙曲')), findsOneWidget);
+    expect(find.descendant(of: inDlg, matching: find.text('甲曲')), findsNothing);
+    await tester.tap(find.descendant(of: inDlg, matching: find.text('全选')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('添加进「热手」'));
+    await tester.pumpAndSettle();
+    expect((await repo.scoreIdsInCollection(hot.id)).toSet(), {a, b, c});
+  });
+
+  testWidgets('单选空合集：专属引导态+添加按钮（round2 1.2）', (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    await seed(db, '甲曲');
+    final empty = await repo.createCollection('空合集');
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('col-opt-${empty.id}')));
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('「空合集」还没有曲谱'), findsOneWidget);
+    expect(find.text('当前筛选条件下无匹配曲谱'), findsNothing);
+    expect(find.text('+ 添加曲谱到「空合集」'), findsOneWidget);
+    // 点引导按钮打开选曲弹窗，添加后列表立即展示。
+    await tester.tap(find.text('+ 添加曲谱到「空合集」'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('全选'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('添加进「空合集」'));
+    await tester.pumpAndSettle();
+    expect(find.text('甲曲'), findsOneWidget);
+    expect(await repo.scoreIdsInCollection(empty.id), isNotEmpty);
+  });
+
+  testWidgets('空合集叠加不命中搜索：退回通用无匹配态（round2 1.2）',
+      (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    await seed(db, '甲曲');
+    final empty = await repo.createCollection('空合集');
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('col-opt-${empty.id}')));
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, '不存在的词');
+    await tester.pumpAndSettle();
+    expect(find.text('当前筛选条件下无匹配曲谱'), findsOneWidget);
+    expect(find.text('「空合集」还没有曲谱'), findsNothing);
+  });
+
+  testWidgets('添加弹窗：搜索过滤后全选只作用可见项、隐藏已勾保留（round2 1.3）',
+      (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    await seed(db, '甲曲');
+    await seed(db, '乙曲');
+    await seed(db, '丙曲');
+    final col = await repo.createCollection('目标');
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('col-opt-${col.id}')));
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('+ 添加曲谱到「目标」'));
+    await tester.pumpAndSettle();
+    final dlg = find.byType(AlertDialog);
+    // 搜索"甲"→ 可见 1 项；全选只勾它。
+    await tester.enterText(
+        find.descendant(of: dlg, matching: find.byType(TextField)), '甲');
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: dlg, matching: find.text('全选')));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 首（当前显示 1 / 3）'), findsOneWidget);
+    // 清空搜索：隐藏项未被误勾，已勾保留。
+    await tester.enterText(
+        find.descendant(of: dlg, matching: find.byType(TextField)), '');
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 / 3'), findsOneWidget);
+    // 再全选 → 3 项全勾；提交写入 3 首。
+    await tester.tap(find.descendant(of: dlg, matching: find.text('全选')));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 3 / 3'), findsOneWidget);
+    await tester.tap(find.text('添加进「目标」'));
+    await tester.pumpAndSettle();
+    expect((await repo.scoreIdsInCollection(col.id)).length, 3);
+  });
+
+  testWidgets('添加弹窗保存抛错：恢复可点不卡死（round2 1.5）', (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    await seed(db, '甲曲');
+    final col = await repo.createCollection('目标');
+    await pumpPage(tester, db, tmp,
+        repoFactory: () => _ThrowingRepo(db, ScoreFiles(tmp)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('col-opt-${col.id}')));
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('+ 添加曲谱到「目标」'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('全选'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('添加进「目标」'));
+    await tester.pumpAndSettle();
+    // 抛错后弹窗仍在、确认按钮恢复可点（非永久禁用）。
+    expect(find.byType(AlertDialog), findsOneWidget);
+    final btn = tester.widget<FilledButton>(
+        find.ancestor(of: find.text('添加进「目标」'), matching: find.byType(FilledButton)));
+    expect(btn.onPressed, isNotNull);
+    expect(find.textContaining('添加失败'), findsOneWidget);
+  });
+
+  testWidgets('添加曲谱钮：非空合集显文案、全满置灰不可点（polish 一/二.4）',
+      (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    final a = await seed(db, '甲曲');
+    final b = await seed(db, '乙曲');
+    final partial = await repo.createCollection('部分');
+    final full = await repo.createCollection('全满');
+    await repo.addScoresToCollection(partial.id, [a]);
+    await repo.addScoresToCollection(full.id, [a, b]);
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+    // 部分合集：可点。
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('col-opt-${partial.id}')));
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('添加曲谱'), findsOneWidget);
+    expect(
+        tester
+            .widget<InkWell>(find.byKey(const ValueKey('add-to-collection')))
+            .onTap,
+        isNotNull);
+    // 重置后选全满合集：置灰不可点、点了不开弹窗。
+    await tester.tap(find.text('重置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('col-opt-${full.id}')));
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    final ink = tester.widget<InkWell>(
+        find.byKey(const ValueKey('add-to-collection')));
+    expect(ink.onTap, isNull, reason: '全满置灰');
+    await tester.tap(find.byKey(const ValueKey('add-to-collection')));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+  });
+
+  testWidgets('新建弹窗：创建并继续不关弹窗、完成保留筛选；创建并加曲接选曲（polish 二.3）',
+      (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    await seed(db, '甲曲');
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('col-new')));
+    await tester.pumpAndSettle();
+    // 创建并继续 ×2：弹窗保持、输入清空、成功提示、左钮变完成。
+    await tester.enterText(find.byType(TextField).last, '合集一');
+    await tester.tap(find.text('创建并继续'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(find.textContaining('已创建「合集一」'), findsOneWidget);
+    expect(find.text('完成'), findsOneWidget);
+    await tester.enterText(find.byType(TextField).last, '合集二');
+    await tester.tap(find.text('创建并继续'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('本次共新建 2 个'), findsOneWidget);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    expect((await repo.listCollections()).map((c) => c.name),
+        containsAll(['合集一', '合集二']));
+    // 创建并加曲：关新建弹窗、直接开针对新合集的选曲弹窗。
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('col-new')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, '合集三');
+    await tester.tap(find.text('创建并加曲'));
+    await tester.pumpAndSettle();
+    expect(find.text('添加曲谱到「合集三」'), findsOneWidget);
+    // 勾 1 首保存 → SnackBar 具体首数（polish 二.4）。
+    await tester.tap(find.text('全选'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('添加进「合集三」'));
+    await tester.pumpAndSettle();
+    expect(find.text('已添加 1 首曲谱进「合集三」'), findsOneWidget);
+  });
+
+  testWidgets('非单一合集筛选：归入/移出主钮显示、移出快捷钮隐藏', (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    final a = await seed(db, '甲曲');
+    final hot = await repo.createCollection('热手');
+    await repo.addScoresToCollection(hot.id, [a]);
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('add-to-collection')), findsNothing);
+    await tester.tap(find.byTooltip('选择'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('batch-select-all')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('batch-collections')), findsOneWidget);
+    expect(find.byKey(const ValueKey('batch-remove-current')), findsNothing);
+  });
+
+  testWidgets('多选作用域：筛选外旧选中不进入快捷移出，操作条全选只选可见',
+      (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    final a = await seed(db, '甲曲');
+    final b = await seed(db, '乙曲');
+    final hot = await repo.createCollection('热手');
+    await repo.addScoresToCollection(hot.id, [a, b]);
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('col-opt-${hot.id}')));
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('选择'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('甲曲'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 项'), findsOneWidget);
+    // 筛选到只可见乙曲：甲曲仍勾着但已被筛掉。
+    await typeQuery(tester, '乙');
+    await tester.pumpAndSettle();
+    expect(find.text('乙曲'), findsOneWidget);
+    expect(find.text('甲曲'), findsNothing);
+    // 快捷「移出」只作用可见选中：此时可见选中有 0 首，不能把甲曲移出合集。
+    await tester.tap(find.byKey(const ValueKey('batch-remove-current')));
+    await tester.pumpAndSettle();
+    expect((await repo.scoreIdsInCollection(hot.id)).toSet(), {a, b},
+        reason: '筛选外的甲曲不能被快捷移出');
+    // 操作条「全选」只选当前筛选结果，清掉筛选外的旧选中。
+    await tester.tap(find.byKey(const ValueKey('batch-select-all')));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 项'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('batch-remove-current')));
+    await tester.pumpAndSettle();
+    expect(await repo.scoreIdsInCollection(hot.id), [a],
+        reason: '只移出可见选中的乙曲，甲曲保留在合集里');
+    expect(find.text('当前筛选条件下无匹配曲谱'), findsOneWidget);
+  });
+
+  testWidgets('三态批量弹窗：部分在列默认不动、不破坏其他合集，可新建并全部加入',
+      (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    final s1 = await seed(db, '甲曲');
+    final s2 = await seed(db, '乙曲');
+    final s3 = await seed(db, '丙曲');
+    final all = await repo.createCollection('全部在列');
+    final some = await repo.createCollection('部分在列');
+    await repo.addScoresToCollection(all.id, [s1, s2]);
+    await repo.addScoresToCollection(some.id, [s1, s3]);
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+
+    // 合集筛选保持"全部"（单一合集筛选下按新规则不显示归入/移出钮），
+    // 手动勾选甲、乙两首：all=全部加入、some=部分在列。
+    await tester.tap(find.byTooltip('选择'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('甲曲'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('乙曲'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('batch-collections')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('全部加入'), findsOneWidget);
+    expect(find.text('部分在列（保留各自状态）'), findsOneWidget);
+    expect(find.text('未加入'), findsNothing);
+
+    // 循环：—→✓→✕→—
+    final someRow = find.byKey(ValueKey('batch-col-${some.id}'));
+    await tester.tap(someRow);
+    await tester.pumpAndSettle();
+    expect(find.text('部分在列（保留各自状态）'), findsNothing);
+    expect(find.text('全部加入'), findsNWidgets(2));
+    await tester.tap(someRow);
+    await tester.pumpAndSettle();
+    expect(find.text('从该合集移出'), findsOneWidget);
+    await tester.tap(someRow);
+    await tester.pumpAndSettle();
+    expect(find.text('部分在列（保留各自状态）'), findsOneWidget);
+
+    // 新建合集并设为全部加入
+    await tester.enterText(
+        find.descendant(
+            of: find.byType(AlertDialog), matching: find.byType(TextField)),
+        '新合集');
+    await tester.tap(find.text('新建并加入'));
+    await tester.pumpAndSettle();
+    expect(find.text('新合集'), findsOneWidget);
+    expect(find.text('全部加入'), findsNWidgets(2));
+
+    // 取消「全部在列」（✓→✕）：甲乙都移出该合集；「部分在列」保持不动
+    await tester.tap(find.byKey(ValueKey('batch-col-${all.id}')));
+    await tester.pumpAndSettle();
+    expect(find.text('从该合集移出'), findsOneWidget);
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('曲谱库'), findsOneWidget);
+    expect(find.textContaining('已更新 2 首曲谱的合集归属'), findsOneWidget);
+    expect(await repo.scoreIdsInCollection(all.id), isEmpty);
+    expect((await repo.scoreIdsInCollection(some.id)).toSet(), {s1, s3});
+    final created = (await repo.listCollections())
+        .firstWhere((c) => c.name == '新合集');
+    expect((await repo.scoreIdsInCollection(created.id)).toSet(), {s1, s2});
+  });
+
+  testWidgets('管理合集：删除合集仅删分组，曲谱保留且筛选项剔除', (tester) async {
+    final (db, tmp) = makeEnv();
+    final repo = ScoreRepository(db, ScoreFiles(tmp));
+    final s1 = await seed(db, '甲曲');
+    final other = await seed(db, '乙曲');
+    final hot = await repo.createCollection('热手');
+    await repo.addScoresToCollection(hot.id, [s1]);
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('filter-collection')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('col-opt-${hot.id}')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('col-manage')));
+    await tester.pumpAndSettle();
+    expect(find.text('热手'), findsWidgets);
+    expect(find.text('1 首'), findsOneWidget);
+
+    await tester.tap(find.byKey(ValueKey('manage-delete-${hot.id}')));
+    await tester.pumpAndSettle();
+    expect(
+        find.text('删除合集『热手』？仅删除合集分组，里面的 1 首曲谱会保留在曲谱库中。'),
+        findsOneWidget);
+    await tester.tap(find.text('删除').last);
+    await tester.pumpAndSettle();
+    expect(find.text('暂无自定义合集'), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+
+    expect(await repo.listCollections(), isEmpty);
+    final rows = await db.select(db.scores).get();
+    expect(rows.map((r) => r.id).toSet(), {s1, other});
+    expect(rows.every((r) => r.deletedAt == null), isTrue);
+    expect(find.text('合集: 全部'), findsOneWidget);
+    expect(find.text('甲曲'), findsOneWidget);
+    expect(find.text('乙曲'), findsOneWidget);
   });
 }

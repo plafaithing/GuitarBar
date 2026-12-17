@@ -73,6 +73,10 @@ bool FlutterWindow::OnCreate() {
     this->Show();
   });
 
+  // 注册系统 OCR 通道（PDF / 图片曲谱的参数自动识别）。
+  ocr_reader_ = std::make_unique<OcrReader>(GetHandle());
+  ocr_reader_->Register(flutter_controller_->engine()->messenger());
+
   // Flutter can complete the first frame before the "show window" callback is
   // registered. The following call ensures a frame is pending to ensure the
   // window is shown. It is a no-op if the first frame hasn't completed yet.
@@ -84,6 +88,8 @@ bool FlutterWindow::OnCreate() {
 void FlutterWindow::OnDestroy() {
   // 先停采集线程再拆 Flutter 引擎，保证退出时不挂起。
   wasapi_capture_.Stop();
+  // OCR 后台线程在窗口销毁后完成时会自行丢结果（见 ocr_reader.h）。
+  ocr_reader_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -112,6 +118,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case kWasapiCaptureDataMessage:
       // 采集线程通知：在平台线程上把积压的样本块发给 Dart。
       wasapi_capture_.Drain();
+      break;
+    case kOcrDoneMessage:
+      // OCR 后台线程完成：在平台线程上把结果交回 Dart。
+      if (ocr_reader_) ocr_reader_->Drain();
       break;
   }
 

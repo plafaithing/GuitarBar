@@ -75,6 +75,13 @@ class PlayBar extends StatefulWidget {
     this.onDrawerOpenChanged,
     this.onReplay,
     this.onClearLoop,
+    this.recOpen = false,
+    this.onToggleRec,
+    this.recActive = false,
+    this.recPanel,
+    this.onCollapse,
+    this.onInteraction,
+    this.onHoverOrDragChanged,
   });
   final bool playing;
 
@@ -138,6 +145,30 @@ class PlayBar extends StatefulWidget {
   /// 重新播放（2026-12-11 用户定）。忙碌时禁用。
   final VoidCallback? onReplay;
 
+  /// 自录自检入口（V1.4 3.1）：走带区旁的"🎙 自录"钮与展开态；面板
+  /// 本体由宿主构建传入（recPanel 非 null = 显示在岛的正上方），展开
+  /// 与工具翼互不影响。
+  final bool recOpen;
+  final VoidCallback? onToggleRec;
+
+  /// 干录流程进行中（预备拍 / 录音）：岛上按钮红色提示正在录音。
+  final bool recActive;
+
+  /// 自录面板本体（宿主用 RecPanel 构建）。
+  final Widget? recPanel;
+
+  /// 沉浸态"收起为圆球"回调（2026-12-15 用户需求）：非 null 时岛身多一
+  /// 枚收起钮，点它回到小圆球态；null = 不显示（非沉浸态）。
+  final VoidCallback? onCollapse;
+
+  /// 岛内交互（点走带/灯排/工具翼、拖拽松手、seek 提交）通知宿主重置
+  /// 沉浸态 5 秒自动缩回计时（2026-12-16 规格 4.1）。
+  final VoidCallback? onInteraction;
+
+  /// 悬停 / 按住拖拽状态变化（true=鼠标在浮层上或正拖拽）：宿主据此暂停
+  /// 自动缩回，绝不抢收（2026-12-16 规格 4.1）。
+  final ValueChanged<bool>? onHoverOrDragChanged;
+
   @override
   State<PlayBar> createState() => _PlayBarState();
 }
@@ -149,6 +180,19 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
   bool _lineActive = false;
   bool _lineHover = false;
   bool _lineDragging = false;
+
+  /// 鼠标是否悬停在岛身 / 进度线上（与拖拽态合并上报宿主）。
+  bool _hovering = false;
+
+  void _notifyInteracting() => widget.onHoverOrDragChanged
+      ?.call(_hovering || _dragging || _lineDragging);
+
+  void _touch() => widget.onInteraction?.call();
+
+  /// 左停靠 = 右停靠的水平镜像：仅反转外层排列顺序（含间距），单个控件
+  /// 内部内容（时钟数字、芯片文字、灯排方向）保持正向可读。
+  List<Widget> _ordered(List<Widget> children) =>
+      _corner == PlayBarCorner.left ? children.reversed.toList() : children;
 
   /// 速度预设网格展开态。
   bool _presetsOpen = false;
@@ -232,28 +276,50 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
       }
       _dragging = true;
     });
+    _notifyInteracting();
     if (widget.drawerOpen) widget.onDrawerOpenChanged?.call(false);
   }
 
   void _onIslandDragUpdate(DragUpdateDetails d) {
     final max = _travel;
-    setState(
-      () => _dx = (_dx + d.delta.dx).clamp(
-        _corner == PlayBarCorner.right ? -max : 0.0,
-        _corner == PlayBarCorner.right ? 0.0 : max,
-      ),
-    );
+    final right = _corner == PlayBarCorner.right;
+    final canOut = widget.onCollapse != null;
+    var next = _dx + d.delta.dx;
+    // 向外（right 往右 / left 往左）跟手阻尼外推，仅沉浸可收起态允许；
+    // 非沉浸 / 自录锁定向外钳死在停靠边。
+    final outward = right ? next > 0 : next < 0;
+    if (canOut && outward) next = _dx + d.delta.dx * 0.45;
+    final lo = right ? -max : (canOut ? -44.0 : 0.0);
+    final hi = right ? (canOut ? 44.0 : 0.0) : max;
+    setState(() => _dx = next.clamp(lo, hi));
   }
 
-  /// 松手：拖过 22% 行程或朝另一侧的甩动速度超过 350px/s 就吸到对侧，
-  /// 否则弹回原侧。
+  /// 松手：向内拖过 22% 行程或甩速 >350 吸到对侧；向外推过阈值（有效
+  /// 外推 >=28dp 或外甩速 >320）收起为圆球；否则弹回原侧。
   void _onIslandDragEnd(DragEndDetails d) {
-    final toward = _corner == PlayBarCorner.right ? -1.0 : 1.0;
+    final right = _corner == PlayBarCorner.right;
+    final outward = right ? _dx : -_dx;
+    final outVel =
+        right ? (d.primaryVelocity ?? 0) : -(d.primaryVelocity ?? 0);
+    if (widget.onCollapse != null && (outward >= 28 || outVel > 320)) {
+      setState(() {
+        _dragging = false;
+        _dx = 0;
+      });
+      _notifyInteracting();
+      widget.onCollapse!();
+      return;
+    }
+    final toward = right ? -1.0 : 1.0;
     final toOther =
         _dx * toward > _travel * 0.22 ||
         (d.primaryVelocity ?? 0) * toward > 350;
     _settleTo(toOther ? _other(_corner) : _corner);
   }
+
+  /// 外推程度 0–1（视觉缩窄 / 变淡 hint 用）。
+  double get _outT =>
+      ((_corner == PlayBarCorner.right ? _dx : -_dx) / 44).clamp(0.0, 1.0);
 
   /// 停到 [target] 侧时，相对当前 [_corner] 停靠位要移动到的位移。
   double _restDx(PlayBarCorner target) => target == _corner
@@ -267,6 +333,8 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
     _snapAnim = _snap.drive(Tween(begin: _dx, end: _restDx(target)));
     _pendingCorner = switchSide ? target : null;
     setState(() => _dragging = false);
+    _notifyInteracting();
+    _touch();
     _snap
       ..reset()
       ..forward();
@@ -281,11 +349,14 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
   /// 拖动已经开始后指针被取消，系统会把它当成正常松手报给 onEnd（只有
   /// 还没接手时才报 onCancel），这种情况按松手定位——实践中拖到一半时
   /// 窗口失焦极少见，定位到的也是用户正拖向的位置。
-  void _seekCancel() => setState(() {
-    _dragRatio = null;
-    _lineActive = false;
-    _lineDragging = false;
-  });
+  void _seekCancel() {
+    setState(() {
+      _dragRatio = null;
+      _lineActive = false;
+      _lineDragging = false;
+    });
+    _notifyInteracting();
+  }
 
   void _seekCommit() {
     // 单击时点击 recognizer 先提交、拖动 recognizer 随后被取消：第二次
@@ -297,6 +368,8 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
       _lineActive = false;
       _lineDragging = false;
     });
+    _notifyInteracting();
+    _touch();
   }
 
   @override
@@ -306,54 +379,86 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
     return LayoutBuilder(
       builder: (context, box) {
         _laneW = box.maxWidth;
+        final panelAl = _corner == PlayBarCorner.left
+            ? Alignment.bottomLeft
+            : Alignment.bottomRight;
+        // 工具翼展开着或正在展开 / 收起的动画期间：自录面板放在工具翼
+        // 的上方，不遮挡工具翼。
+        final wingVisible = w.drawerOpen || _drawer.isAnimating;
+        Widget panel() => Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: math.min(math.max(0.0, _laneW - 32), 360),
+                ),
+                child: w.recPanel!,
+              ),
+            );
         return SafeArea(
           top: false,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (w.recPanel != null && wingVisible) ...[
+                Align(alignment: panelAl, child: panel()),
+                const SizedBox(height: 8),
+              ],
               // 工具翼：收起后透明且不响应点击（占位留在原处，岛身不动）。
               // 淡出期间仍看得见，所以等动画走完才让点击穿过去。
-              IgnorePointer(
-                ignoring: !w.drawerOpen && !_drawer.isAnimating,
-                child: AnimatedBuilder(
-                  animation: _drawer,
-                  builder: (context, _) {
-                    final t = Curves.easeOutCubic.transform(_drawer.value);
-                    return Align(
-                      // 同侧对齐：岛在左下则翼的左缘对齐岛的左缘，右下同理。
-                      alignment: _corner == PlayBarCorner.left
-                          ? Alignment.bottomLeft
-                          : Alignment.bottomRight,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: Opacity(
-                          opacity: t,
-                          child: Transform.translate(
-                            offset: Offset(0, (1 - t) * 8),
-                            child: Transform.scale(
-                              scale: 0.97 + 0.03 * t,
-                              alignment: _corner == PlayBarCorner.left
-                                  ? Alignment.bottomLeft
-                                  : Alignment.bottomRight,
-                              child: _PracticeDrawer(
-                                bar: w,
-                                width: math.min(_laneW - 32, 420),
-                                presetsOpen:
-                                    _presetsOpen && !(w.progressiveOn ?? false),
-                                onPresetsToggle: () => setState(
-                                  () => _presetsOpen = !_presetsOpen,
+              Stack(
+                alignment: panelAl,
+                children: [
+                  IgnorePointer(
+                    ignoring: !wingVisible,
+                    child: AnimatedBuilder(
+                      animation: _drawer,
+                      builder: (context, _) {
+                        final t = Curves.easeOutCubic.transform(_drawer.value);
+                        return Align(
+                          // 同侧对齐：岛在左下则翼的左缘对齐岛的左缘，右下同理。
+                          alignment: _corner == PlayBarCorner.left
+                              ? Alignment.bottomLeft
+                              : Alignment.bottomRight,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            child: Opacity(
+                              opacity: t,
+                              child: Transform.translate(
+                                offset: Offset(0, (1 - t) * 8),
+                                child: Transform.scale(
+                                  scale: 0.97 + 0.03 * t,
+                                  alignment: _corner == PlayBarCorner.left
+                                      ? Alignment.bottomLeft
+                                      : Alignment.bottomRight,
+                                  child: _PracticeDrawer(
+                                    bar: w,
+                                    width: math.min(_laneW - 32, 420),
+                                    presetsOpen: _presetsOpen &&
+                                        !(w.progressiveOn ?? false),
+                                    onPresetsToggle: () => setState(
+                                      () => _presetsOpen = !_presetsOpen,
+                                    ),
+                                    onPresetsClose: () =>
+                                        setState(() => _presetsOpen = false),
+                                  ),
                                 ),
-                                onPresetsClose: () =>
-                                    setState(() => _presetsOpen = false),
                               ),
                             ),
                           ),
-                        ),
-                      ),
-                    );
-                  },
-                ),
+                        );
+                      },
+                    ),
+                  ),
+                  // 工具翼收起时，那一格是透明的：自录面板作为普通子级放进
+                  // 这一格、按角落对齐——格子高到能装下面板（面板比翼高时
+                  // 撑高这一格），面板底仍紧贴岛的正上方，且整块都在播放条
+                  // 的边界内、上半截点得到（用 Positioned 塞进去时面板向上
+                  // 超出播放条边界，超出的部分画得出但点不到，2026-12-14
+                  // 走查实测）。面板比翼矮时格子仍是翼的高度，多出的空当
+                  // 透明且点击穿透。
+                  if (w.recPanel != null && !wingVisible) panel(),
+                ],
               ),
               const SizedBox(height: 8),
               // 岛身车道 + 贴底进度线（总高 64）：岛底距进度线 10；进度线
@@ -390,17 +495,20 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
                               child: Transform.translate(
                                 offset: Offset(_dx, 0),
                                 child: AnimatedScale(
-                                  scale: _dragging ? 1.03 : 1,
+                                  scale: _dragging ? (1.03 - 0.08 * _outT) : 1,
                                   duration: const Duration(milliseconds: 120),
                                   // 极窄窗口放不下时整体等比缩小，绝不横向溢出。
-                                  child: ConstrainedBox(
-                                    constraints: BoxConstraints(
-                                      maxWidth: math.max(0.0, _laneW - 32),
-                                    ),
-                                    child: FittedBox(
-                                      key: const Key('playbar-island'),
-                                      fit: BoxFit.scaleDown,
-                                      child: _buildIsland(p),
+                                  child: Opacity(
+                                    opacity: 1 - 0.15 * _outT,
+                                    child: ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                        maxWidth: math.max(0.0, _laneW - 32),
+                                      ),
+                                      child: FittedBox(
+                                        key: const Key('playbar-island'),
+                                        fit: BoxFit.scaleDown,
+                                        child: _buildIsland(p),
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -439,6 +547,14 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
     final prog = w.progressiveOn ?? false;
     return MouseRegion(
       cursor: _dragging ? SystemMouseCursors.grabbing : MouseCursor.defer,
+      onEnter: (_) {
+        _hovering = true;
+        _notifyInteracting();
+      },
+      onExit: (_) {
+        _hovering = false;
+        _notifyInteracting();
+      },
       child: RawGestureDetector(
         behavior: HitTestBehavior.opaque,
         gestures: {
@@ -486,7 +602,8 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
                     padding: const EdgeInsets.all(6),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
-                      children: [
+                      // 左停靠整体水平镜像（仅反转排列，不反转控件内部）。
+                      children: _ordered(<Widget>[
                         // 拖拽抓手：纯视觉暗示，整块岛身都能拖。
                         MouseRegion(
                           cursor: SystemMouseCursors.grab,
@@ -507,7 +624,12 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
                           size: 34,
                           radius: 10,
                           background: p.dataHue,
-                          onPressed: w.busy ? null : w.onToggle,
+                          onPressed: w.busy
+                              ? null
+                              : () {
+                                  _touch();
+                                  w.onToggle();
+                                },
                           child: w.busy
                               ? SizedBox(
                                   width: 16,
@@ -532,7 +654,12 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
                           background: p.surface,
                           border: p.border,
                           tooltip: '停止',
-                          onPressed: (w.playing && !w.busy) ? w.onStop : null,
+                          onPressed: (w.playing && !w.busy)
+                              ? () {
+                                  _touch();
+                                  w.onStop();
+                                }
+                              : null,
                           child: Icon(Icons.stop, size: 17, color: p.ink),
                         ),
                         const SizedBox(width: 6),
@@ -543,15 +670,44 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
                           border: p.border,
                           // 没设 AB 段时这个钮是"整曲从头重播"，所以常亮。
                           tooltip: abFormed ? '回到 A 点' : '从头重播',
-                          onPressed: !w.busy ? w.onReplay : null,
+                          onPressed: !w.busy
+                              ? () {
+                                  _touch();
+                                  w.onReplay?.call();
+                                }
+                              : null,
                           child: Icon(Icons.replay, size: 16, color: p.ink),
+                        ),
+                        const SizedBox(width: 6),
+                        // 自录入口：红色 = 干录进行中（预备拍 / 录音）。
+                        _IslandButton(
+                          key: const Key('playbar-rec'),
+                          size: 28,
+                          radius: 8,
+                          background: w.recActive ? p.negative : p.surface,
+                          border: w.recActive ? p.negative : p.border,
+                          tooltip: '自录自检',
+                          onPressed: () {
+                            _touch();
+                            w.onToggleRec?.call();
+                          },
+                          child: Icon(
+                            w.recActive ? Icons.mic : Icons.mic_none,
+                            size: 16,
+                            color: w.recActive
+                                ? (dark ? p.ground : p.surface)
+                                : p.ink,
+                          ),
                         ),
                         const SizedBox(width: 8),
                         // 节拍灯排：打点关闭时槽位保留，全部为空心描边圈。
                         GestureDetector(
                           key: const Key('playbar-lights'),
                           behavior: HitTestBehavior.opaque,
-                          onTap: w.onToggleTickMode,
+                          onTap: () {
+                            _touch();
+                            w.onToggleTickMode?.call();
+                          },
                           child: ConstrainedBox(
                             constraints: const BoxConstraints(
                               minWidth: 48,
@@ -594,8 +750,10 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
                           active: w.drawerOpen,
                           onTap: w.onDrawerOpenChanged == null
                               ? null
-                              : () =>
-                                    w.onDrawerOpenChanged?.call(!w.drawerOpen),
+                              : () {
+                                  _touch();
+                                  w.onDrawerOpenChanged?.call(!w.drawerOpen);
+                                },
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
@@ -643,7 +801,7 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
                             ],
                           ),
                         ),
-                      ],
+                      ]),
                     ),
                   ),
                 ),
@@ -663,8 +821,16 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
     final canSeek = !w.busy && w.durationSeconds > 0;
     final width = _laneW;
     return MouseRegion(
-      onEnter: (_) => setState(() => _lineHover = true),
-      onExit: (_) => setState(() => _lineHover = false),
+      onEnter: (_) {
+        setState(() => _lineHover = true);
+        _hovering = true;
+        _notifyInteracting();
+      },
+      onExit: (_) {
+        setState(() => _lineHover = false);
+        _hovering = false;
+        _notifyInteracting();
+      },
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         dragStartBehavior: DragStartBehavior.down,
@@ -688,11 +854,14 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
               }
             : null,
         onHorizontalDragStart: canSeek
-            ? (d) => setState(() {
-                _lineDragging = true;
-                _lineActive = true;
-                _dragRatio = (d.globalPosition.dx / width).clamp(0.0, 1.0);
-              })
+            ? (d) {
+                setState(() {
+                  _lineDragging = true;
+                  _lineActive = true;
+                  _dragRatio = (d.globalPosition.dx / width).clamp(0.0, 1.0);
+                });
+                _notifyInteracting();
+              }
             : null,
         onHorizontalDragUpdate: canSeek
             ? (d) => _seekPreview(_dragRatio! + d.delta.dx / width)

@@ -47,6 +47,11 @@ void main() {
     WidgetTester tester, {
     bool dark = false,
     Size? size,
+    // 自录自检（V1.4 3.1）：入口按钮与面板承载。
+    bool recActive = false,
+    VoidCallback? onToggleRec,
+    Widget? recPanel,
+    VoidCallback? onCollapse,
   }) async {
     if (size != null) {
       tester.view.physicalSize = size;
@@ -100,6 +105,11 @@ void main() {
                       drawerOpen: open,
                       onDrawerOpenChanged: (v) => rebuild(() => open = v),
                       onReplay: () => jumps++,
+                      recOpen: recPanel != null,
+                      recActive: recActive,
+                      onToggleRec: onToggleRec,
+                      recPanel: recPanel,
+                      onCollapse: onCollapse,
                     );
                   },
                 ),
@@ -154,7 +164,55 @@ void main() {
     return (math.max(la, lb) + 0.05) / (math.min(la, lb) + 0.05);
   }
 
-  testWidgets('未播放：主按钮 play 图标；停止钮禁用、回放钮可点；时间显示 m:ss', (tester) async {
+  testWidgets('镜像排布：抓手永远里侧（右停靠最左 / 左停靠最右），时钟正向',
+      (tester) async {
+    await pump(tester);
+    // 右停靠：里侧=左 → 抓手在主播放左边。
+    final dragR = tester.getCenter(find.byIcon(Icons.drag_indicator));
+    final playR = tester.getCenter(find.byIcon(Icons.play_arrow));
+    expect(dragR.dx, lessThan(playR.dx));
+    expect(find.text('0:01'), findsOneWidget);
+    // 左停靠：镜像 → 抓手在主播放右边（里侧=右）。
+    corner = PlayBarCorner.left;
+    rebuild(() {});
+    await tester.pumpAndSettle();
+    final dragL = tester.getCenter(find.byIcon(Icons.drag_indicator));
+    final playL = tester.getCenter(find.byIcon(Icons.play_arrow));
+    expect(dragL.dx, greaterThan(playL.dx));
+    expect(find.text('0:01'), findsOneWidget);
+    // 无收起钮（最终规格去掉 >< 按钮）。
+    expect(find.byKey(const Key('playbar-collapse')), findsNothing);
+  });
+
+  testWidgets('全岛双向拖：向外推过阈值收起、向内拖换边（左右镜像）',
+      (tester) async {
+    var collapsed = 0;
+    await pump(tester, onCollapse: () => collapsed++);
+    // 右停靠向外=右推 80px（阻尼 0.45 → 36 >= 28）→ 收起。
+    await tester.drag(find.byIcon(Icons.drag_indicator), const Offset(80, 0));
+    await tester.pumpAndSettle();
+    expect(collapsed, 1);
+    // 向内（左）拖过 22% 行程 → 换边到左下。
+    await tester.drag(find.byIcon(Icons.drag_indicator), const Offset(-400, 0));
+    await tester.pumpAndSettle();
+    expect(corner, PlayBarCorner.left);
+    expect(collapsed, 1);
+    // 左停靠向外=左推 80px → 收起（镜像）。
+    await tester.drag(find.byIcon(Icons.drag_indicator), const Offset(-80, 0));
+    await tester.pumpAndSettle();
+    expect(collapsed, 2);
+  });
+
+  testWidgets('非沉浸 / 自录锁定（onCollapse null）：向外推不溢出也不收起',
+      (tester) async {
+    await pump(tester);
+    await tester.drag(find.byIcon(Icons.drag_indicator), const Offset(80, 0));
+    await tester.pumpAndSettle();
+    expect(corner, PlayBarCorner.right);
+  });
+
+  testWidgets('未播放：主按钮 play 图标；停止钮禁用、回放钮可点；时间显示 m:ss',
+      (tester) async {
     position = 65;
     await pump(tester);
     expect(find.byIcon(Icons.play_arrow), findsOneWidget);
@@ -735,6 +793,49 @@ void main() {
     // 岛身与底部进度线自身照常拦截。
     await tester.tapAt(const Offset(400, 596));
     expect(bodyTaps, 2);
+  });
+
+  testWidgets('自录入口：默认灰色话筒钮，点击触发 onToggleRec；干录中换红色实心话筒',
+      (tester) async {
+    var recTaps = 0;
+    await pump(tester, onToggleRec: () => recTaps++);
+    expect(find.byIcon(Icons.mic_none), findsOneWidget);
+    expect(find.byIcon(Icons.mic), findsNothing);
+    await tester.tap(find.byTooltip('自录自检'));
+    await tester.pump();
+    expect(recTaps, 1);
+
+    // 干录进行中：红色 + mic 图标（按钮样式，回调照常）。
+    await pump(tester, recActive: true, onToggleRec: () => recTaps++);
+    expect(find.byIcon(Icons.mic), findsOneWidget);
+    expect(find.byIcon(Icons.mic_none), findsNothing);
+    // 岛上按键的底色画在 InkWell 外层的 DecoratedBox 上（Material 是
+    // transparency）。
+    final box = tester.widget<DecoratedBox>(
+      find.ancestor(
+          of: find.byIcon(Icons.mic),
+          matching: find.byType(DecoratedBox)).first,
+    );
+    final deco = box.decoration as BoxDecoration;
+    expect(
+        deco.color,
+        lightPalette.negative,
+        reason: '干录中按钮底色 = negative（正在录音提示）');
+  });
+
+  testWidgets('自录面板：传入 recPanel 时在岛的正上方显示，收起时不占位',
+      (tester) async {
+    await pump(tester);
+    expect(find.text('AB 段自检'), findsNothing);
+    await pump(tester,
+        recPanel: SizedBox(height: 40, child: const Text('AB 段自检')));
+    expect(find.text('AB 段自检'), findsOneWidget);
+    final panelTop = tester.getTopLeft(find.text('AB 段自检')).dy;
+    final islandTop = tester.getTopLeft(_island).dy;
+    expect(panelTop < islandTop, isTrue, reason: '面板在岛上方');
+    // 收起（recPanel 传 null）：面板消失。
+    await pump(tester);
+    expect(find.text('AB 段自检'), findsNothing);
   });
 }
 

@@ -51,10 +51,10 @@ class SourceViewer extends StatefulWidget {
   static const transformKey = ValueKey('sourceViewerTransform');
 
   @override
-  State<SourceViewer> createState() => _SourceViewerState();
+  State<SourceViewer> createState() => SourceViewerState();
 }
 
-class _SourceViewerState extends State<SourceViewer>
+class SourceViewerState extends State<SourceViewer>
     with SingleTickerProviderStateMixin {
   static const double _minScale = 1;
   static const double _maxScale = 6;
@@ -445,8 +445,10 @@ class _SourceViewerState extends State<SourceViewer>
     if (_isScrollMode) {
       // 竖看（含缩放态）：滚轮交给内层 ListView 纵向滚动（放大后往下
       // 看的正道）；此处只处理**到底循环**——已在最大滚动位仍向下滚
-      // → 累积超过阈值回第一页。
-      if (_scroll.hasClients &&
+      // → 累积超过阈值回第一页。单页曲谱不做循环（2026-12-15 用户定：
+      // 只有一张图时禁止来回滚动；放大缩小平移照常）。
+      if (_pageCount > 1 &&
+          _scroll.hasClients &&
           _scroll.position.pixels >=
               _scroll.position.maxScrollExtent - 2 &&
           d > 0) {
@@ -465,8 +467,8 @@ class _SourceViewerState extends State<SourceViewer>
       setState(() {
         _matrix = _pannedMatrix(_matrix, Offset(0, -d), vp, content: content);
       });
-    } else {
-      _go(d > 0 ? 1 : -1); // 下/右滚 = 下一页（循环）
+    } else if (_pageCount > 1) {
+      _go(d > 0 ? 1 : -1); // 下/右滚 = 下一页（多页才翻；单页滚轮不响应）
     }
   }
 
@@ -588,6 +590,24 @@ class _SourceViewerState extends State<SourceViewer>
     if (_pageCount == 0 || !_controller.hasClients) return;
     final page = _controller.page;
     _animateToPage((page?.round() ?? _pageBase) + delta); // 无 clamp = 循环
+  }
+
+  /// 外部翻页通道（V1.4 3.4 快捷键：PDF/图片谱 ←/→/PageUp/PageDown）。
+  /// 横看走与滚轮同一路径（循环翻页）；竖看按一页高滚动（clamp 到边界）。
+  void turnPage(int delta) {
+    if (_pageCount == 0) return;
+    if (_isScrollMode) {
+      if (!_scroll.hasClients) return;
+      final pos = _scroll.position;
+      if (!pos.hasContentDimensions) return;
+      final target =
+          _clampD(_scroll.offset + delta * _pageHeight, 0, pos.maxScrollExtent);
+      _scroll.animateTo(target,
+          duration: const Duration(milliseconds: 250),
+          curve: Curves.easeOutCubic);
+      return;
+    }
+    _go(delta);
   }
 
   void _animateToPage(int page) {
@@ -734,8 +754,11 @@ class _SourceViewerState extends State<SourceViewer>
                 child: NotificationListener<ScrollNotification>(
                 onNotification: (n) {
                   // 竖看到底后继续向下滚（ListBody 边界内 overscroll 通知）
-                  // → 累积回顶（滚轮与触控拖动统一走此通道）。
-                  if (n is OverscrollNotification && n.overscroll > 0) {
+                  // → 累积回顶（滚轮与触控拖动统一走此通道）。单页不循环
+                  //（2026-12-15 用户定）。
+                  if (n is OverscrollNotification &&
+                      n.overscroll > 0 &&
+                      _pageCount > 1) {
                     _loopAccum += n.overscroll;
                     if (_loopAccum >= _loopOverscroll) {
                       _loopAccum = 0;

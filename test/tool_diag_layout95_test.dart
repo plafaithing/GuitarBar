@@ -35,13 +35,33 @@ ScoreIr _parse(int id) {
 
 void main() {
   test('LSA layout quant', () {
-    // 动态找最新未删的 Like A Star（用户反复重导，id 递增）
+    // 只从**含 GTP 源文件**的目录里取最大 id：用户曲库最近导入的可能是
+    // PDF/图片谱（目录里没有 GTP 文件），按"最大 id"直接找会 Bad state
+    // （2026-12-15 走查 #2）。找不到就跳过，不让全量套变红。
     var starId = 0;
     final scoresDir = Directory('$_root/scores');
+    if (!scoresDir.existsSync()) {
+      // ignore: avoid_print
+      print('skipped: local score library not found');
+      return;
+    }
     for (final dd in scoresDir.listSync()) {
+      if (dd is! Directory) continue;
       final name = dd.uri.pathSegments.where((s) => s.isNotEmpty).last;
       final id = int.tryParse(name);
-      if (id != null && id > starId) starId = id;
+      if (id == null || id <= starId) continue;
+      final hasGtp = dd.listSync().any((e) =>
+          e.path.endsWith('.gtp') ||
+          e.path.endsWith('.gp3') ||
+          e.path.endsWith('.gp4') ||
+          e.path.endsWith('.gp5') ||
+          e.path.endsWith('.gpx'));
+      if (hasGtp) starId = id;
+    }
+    if (starId == 0) {
+      // ignore: avoid_print
+      print('skipped: no GTP score in local library');
+      return;
     }
     // ignore: avoid_print
     print('starId=$starId');

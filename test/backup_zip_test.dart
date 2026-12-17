@@ -43,11 +43,17 @@ void main() {
     final id = await db.into(db.scores).insert(ScoresCompanion.insert(
         title: 'Bluebird', sourceType: 'gtp', sourcePath: ''));
     await (db.update(db.scores)..where((s) => s.id.equals(id))).write(
-        ScoresCompanion(sourcePath: Value('scores/$id/source.gpx')));
+        ScoresCompanion(
+            sourcePath: Value('scores/$id/source.gpx'),
+            capo: const Value(2),
+            bpm: const Value(96)));
     final dir = Directory(p.join(dataRoot.path, 'scores', '$id'))
       ..createSync(recursive: true);
     File(p.join(dir.path, 'source.gpx')).writeAsBytesSync([9, 9, 9]);
     File(p.join(dir.path, 'page-001.png')).writeAsBytesSync([1, 2, 3, 4]);
+    // 干录草稿（V1.4）：随曲谱目录一起备份/恢复。
+    final recDir = Directory(p.join(dir.path, 'recordings'))..createSync();
+    File(p.join(recDir.path, 'rec-1.wav')).writeAsBytesSync([5, 6, 7]);
     return id;
   }
 
@@ -65,6 +71,7 @@ void main() {
     expect(entries, containsAll(<String>[
       'scores/$id/source.gpx',
       'scores/$id/page-001.png',
+      'scores/$id/recordings/rec-1.wav',
     ]));
 
     final dest = await Directory.systemTemp.createTemp('gb-zip-restore-');
@@ -98,6 +105,11 @@ void main() {
     expect(
         (await incomingDb.select(incomingDb.scores).get()).single.title,
         'Bluebird');
+    // 新列（V1.4）随库快照走。
+    final incomingScore =
+        (await incomingDb.select(incomingDb.scores).get()).single;
+    expect(incomingScore.capo, 2);
+    expect(incomingScore.bpm, 96);
     // Windows 上换名前必须先关掉连接。
     await incomingDb.close();
 
@@ -111,6 +123,10 @@ void main() {
         File(p.join(dest.path, 'scores', '$id', 'page-001.png'))
             .readAsBytesSync(),
         [1, 2, 3, 4]);
+    expect(
+        File(p.join(dest.path, 'scores', '$id', 'recordings', 'rec-1.wav'))
+            .readAsBytesSync(),
+        [5, 6, 7]);
     // 暂存位已清空。
     expect(File(p.join(dest.path, 'guitarbar.sqlite.incoming')).existsSync(),
         isFalse);
