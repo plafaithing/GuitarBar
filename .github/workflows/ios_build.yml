@@ -4,8 +4,18 @@ name: iOS Unsigned Build
 # 产物 GuitarBar-iOS-unsigned.ipa 可在 Windows 用 Sideloadly / AltStore
 # 配合免费 Apple ID 签装到 iPad Pro（7 天需重签，覆盖安装不丢数据）。
 on:
-  # 手动一键构建（省 Actions 配额）。
+  # 手动一键构建（省 Actions 配额）。runner 可选：macos-latest 排队超过
+  # 约 15 分钟会被系统取消（零步骤），换 macos-15 / macos-14 试可用性。
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner 标签'
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15
+          - macos-14
   # 打版本标签时自动出包。
   push:
     tags:
@@ -13,7 +23,7 @@ on:
 
 jobs:
   build-ios:
-    runs-on: macos-latest
+    runs-on: ${{ github.event.inputs.runner || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - name: Checkout
