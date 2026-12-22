@@ -9,6 +9,9 @@ import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:path/path.dart' as p;
 import 'package:provider/provider.dart';
 
+import '../../core/score/ocr_text.dart';
+import '../../core/score/ocr_title.dart';
+import '../../core/score/photo_picker.dart';
 import '../../core/score/score_ir.dart';
 import '../../core/score/score_repository.dart';
 import '../../data/database.dart';
@@ -35,6 +38,7 @@ class ScoresPage extends StatefulWidget {
 
 class _ScoresPageState extends State<ScoresPage> {
   ScoreRepository? _repo;
+  final OcrBackend _ocr = createOcrBackend();
   List<Score>? _scores;
   // 页数缓存：列表行显示用，_reload 时算一次（避免每行每帧同步 IO）。
   Map<int, int>? _pageCounts;
@@ -380,30 +384,107 @@ class _ScoresPageState extends State<ScoresPage> {
   /// 批量导入图片合并为一个曲谱（2026-11-06 用户需求，iOS 场景：文件
   /// 选择器选不了文件夹）：多选图片 → 拖拽排序对话框（预填文件名自然
   /// 排序）→ 命名 → importImages 合成多页。
+  /// iOS：从图片 OCR 曲名（页面上方最大字号一行）；非 iOS / 识别不出返回 null。
+  Future<String?> _ocrTitle(File image) async {
+    if (!Platform.isIOS) return null;
+    try {
+      final lines = await _ocr.recognizeLayout(await image.readAsBytes());
+      return lines == null ? null : pickScoreTitle(lines);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _tip(String msg) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(tipBar(Text(msg)));
+    }
+  }
+
+  /// iOS：单张图片导入为一份曲谱（曲名 OCR 预填，识别不出由用户填）。
+  Future<void> _importSingleImage() async {
+    final repo = _repo;
+    if (repo == null || _busy) return;
+    final photos = await pickImagesFromPhotos(multiple: false);
+    final String path;
+    if (photos != null) {
+      if (photos.isEmpty || !mounted) return;
+      path = photos.first;
+    } else {
+      final picked = await _pickFiles(_imageTypeGroups());
+      final files = _keepExts(picked, ScoreRepository.imageExts, '图片格式');
+      if (files.isEmpty || !mounted) return;
+      path = files.first.path;
+    }
+    final suggested = await _ocrTitle(File(path));
+    if (!mounted) return;
+    if (suggested == null) _tip('未识别出曲名，请填写');
+    final title = await _askTitle(suggested ?? '');
+    if (title == null || title.trim().isEmpty || !mounted) return;
+    setState(() {
+      _busy = true;
+      _batchProgress = '正在导入「${title.trim()}」…';
+    });
+    try {
+      final score =
+          await repo.importScore(title: title.trim(), source: File(path));
+      await _reload();
+      await _showPrefillHint(repo, score.id);
+    } catch (e) {
+      _tip('导入失败：$e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _batchProgress = null;
+        });
+      }
+    }
+  }
+
+  /// 批量导入图片合并为一个曲谱（2026-11-06 用户需求）。iOS 走照片 App
+  /// （保留用户选取顺序），曲名取第一张的 OCR 结果；Windows 仍走文件
+  /// 对话框、按文件名自然排序、文件名做默认曲名。
   Future<void> _importImageBatch() async {
     final repo = _repo;
     if (repo == null || _busy) return;
-    final initialDir = await repo.lastImportDir();
-    final picked =
-        await _pickFiles(_imageTypeGroups(), initialDirectory: initialDir);
-    final files =
-        _keepExts(picked, ScoreRepository.imageExts, '图片格式');
-    if (files.isEmpty || !mounted) return;
-    // 排序确认（预填自然排序——与文件夹导入同款）。
-    final ordered = files
-        .map((f) => File(f.path))
-        .toList()
-      ..sort((a, b) => ScoreRepository.naturalCompare(
-          p.basename(a.path), p.basename(b.path)));
+    final photos = await pickImagesFromPhotos(multiple: true);
+    final List<File> ordered;
+    if (photos != null) {
+      if (photos.isEmpty || !mounted) return;
+      // 照片选择器返回的顺序就是用户选取顺序，不再按文件名重排。
+      ordered = [for (final pth in photos) File(pth)];
+    } else {
+      final initialDir = await repo.lastImportDir();
+      final picked =
+          await _pickFiles(_imageTypeGroups(), initialDirectory: initialDir);
+      final files = _keepExts(picked, ScoreRepository.imageExts, '图片格式');
+      if (files.isEmpty || !mounted) return;
+      // 排序确认（预填自然排序——与文件夹导入同款）。
+      ordered = files.map((f) => File(f.path)).toList()
+        ..sort((a, b) => ScoreRepository.naturalCompare(
+            p.basename(a.path), p.basename(b.path)));
+    }
     final confirmed = await showDialog<List<File>>(
       context: context,
       builder: (ctx) => _ImageOrderDialog(files: ordered),
     );
     if (confirmed == null || confirmed.isEmpty || !mounted) return;
     final firstDir = p.dirname(confirmed.first.path);
-    if (firstDir.isNotEmpty) unawaited(repo.saveLastImportDir(firstDir));
-    final title = await _askTitle(
-        p.basenameWithoutExtension(confirmed.first.path));
+    // iOS 选中的图在临时目录，不记忆为导入目录。
+    if (!Platform.isIOS && firstDir.isNotEmpty) {
+      unawaited(repo.saveLastImportDir(firstDir));
+    }
+    final String initialTitle;
+    if (Platform.isIOS) {
+      final suggested = await _ocrTitle(confirmed.first);
+      if (!mounted) return;
+      if (suggested == null) _tip('未识别出曲名，请填写');
+      initialTitle = suggested ?? '';
+    } else {
+      initialTitle = p.basenameWithoutExtension(confirmed.first.path);
+    }
+    final title = await _askTitle(initialTitle);
     if (title == null || title.trim().isEmpty || !mounted) return;
     setState(() {
       _busy = true;
@@ -414,10 +495,7 @@ class _ScoresPageState extends State<ScoresPage> {
       await _reload();
       await _showPrefillHint(repo, score.id);
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('导入失败：$e')));
-      }
+      _tip('导入失败：$e');
     } finally {
       if (mounted) {
         setState(() {
@@ -898,6 +976,13 @@ class _ScoresPageState extends State<ScoresPage> {
                           MenuItemButton(
                               onPressed: repo == null || _busy ? null : _importImageBatch,
                               child: const Text('批量导入图片（合并为一个曲谱）')),
+                          // iOS：照片 App 选单张，曲名 OCR 预填。
+                          if (Platform.isIOS)
+                            MenuItemButton(
+                                onPressed: repo == null || _busy
+                                    ? null
+                                    : _importSingleImage,
+                                child: const Text('导入图片（单张，OCR 命名）')),
                         ],
                         builder: (ctx, controller, child) => FilledButton.icon(
                           onPressed: _busy

@@ -18,6 +18,9 @@ class FakeBackend implements OcrBackend {
   Future<bool> isAvailable() async => available;
 
   @override
+  Future<List<OcrLine>?> recognizeLayout(Uint8List png) async => null;
+
+  @override
   Future<String?> recognizePng(Uint8List png) async {
     recognizeCalls++;
     lastPng = png;

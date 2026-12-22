@@ -24,6 +24,9 @@ class FakeOcr implements OcrBackend {
   Future<bool> isAvailable() async => available;
 
   @override
+  Future<List<OcrLine>?> recognizeLayout(Uint8List png) async => null;
+
+  @override
   Future<String?> recognizePng(Uint8List png) async {
     if (onRecognize != null) await onRecognize!();
     return available ? text : null;
