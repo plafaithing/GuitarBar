@@ -29,8 +29,10 @@ jobs:
       - name: Show Flutter version
         run: flutter --version
 
-      # 工程保持 flutter create 模板原样（不手改 pbxproj）；插件无 Package.swift
-      # 时工具自动回退 CocoaPods（ios/Podfile 已入库）。
+      # 工程保持 flutter create 模板原样（不手改 pbxproj、不加 Podfile）：纯
+      # Swift Package Manager。仓库 pubspec.lock 记录的是国内镜像源，runner
+      # 走 pub.dev 会整树重解析到最新版（iOS 插件均为 Swift Package 版），
+      # 与 Windows 开发机的锁定版本可能不同——仅影响云端出包，不影响 Windows。
       - name: Flutter pub get
         run: flutter pub get
 
