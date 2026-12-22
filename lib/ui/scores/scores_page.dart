@@ -155,30 +155,75 @@ class _ScoresPageState extends State<ScoresPage> {
     }
   }
 
+  /// 导入文件对话框的类型组。iOS 的文件选择器不认扩展名过滤（只给
+  /// extensions 会抛 ArgumentError），改用 UTI：public.data = 任意文件，
+  /// 选完再按扩展名过滤（2026-12-22 iPad 实测三种导入均无反应）。
+  static const _scoreExts = [
+    'gpx', 'gp5', 'gp4', 'gp3', 'gtp', 'pdf', 'png', 'jpg', 'jpeg', 'webp',
+  ];
+
+  List<XTypeGroup> _scoreTypeGroups() => Platform.isIOS
+      ? const [
+          XTypeGroup(
+              label: '乐谱文件（GTP/PDF/图片）',
+              uniformTypeIdentifiers: ['public.data'])
+        ]
+      : const [
+          XTypeGroup(
+              label: '乐谱文件（GTP/PDF/图片）', extensions: _scoreExts)
+        ];
+
+  List<XTypeGroup> _imageTypeGroups() => Platform.isIOS
+      ? const [
+          XTypeGroup(label: '曲谱图片', uniformTypeIdentifiers: ['public.image'])
+        ]
+      : const [
+          XTypeGroup(
+              label: '曲谱图片', extensions: ['png', 'jpg', 'jpeg', 'webp'])
+        ];
+
+  static String _extOf(String path) =>
+      p.extension(path).replaceFirst('.', '').toLowerCase();
+
+  /// 只保留指定扩展名的已选文件；被丢掉的给出提示（iOS 的"任意文件"
+  /// 选择器会选到不支持的类型）。
+  List<XFile> _keepExts(List<XFile> files, List<String> exts, String what) {
+    final kept = [
+      for (final f in files)
+        if (exts.contains(_extOf(f.path))) f
+    ];
+    if (kept.isEmpty && files.isNotEmpty && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(tipBar(
+          Text('所选文件不是支持的$what（${exts.join('/')}）')));
+    }
+    return kept;
+  }
+
+  /// 打开多选文件对话框；失败时给出提示（不再静默无反应）。
+  /// [initialDirectory] 桌面端生效（上次导入目录记忆），iOS 忽略。
+  Future<List<XFile>> _pickFiles(List<XTypeGroup> groups,
+      {String? initialDirectory}) async {
+    try {
+      return await openFiles(
+          initialDirectory: initialDirectory, acceptedTypeGroups: groups);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(tipBar(Text('无法打开文件选择器：$e')));
+      }
+      return const [];
+    }
+  }
+
   Future<void> _importFile() async {
     final repo = _repo;
     if (repo == null || _busy) return;
     // 上次导入目录记忆（2026-11-04 用户需求）：打开位置 = 上次成功导入处。
     final initialDir = await repo.lastImportDir();
     // 多选批量导入（2026-11-03 走查三件套）：单文件继续走原流程。
-    final files = await openFiles(
-        initialDirectory: initialDir,
-        acceptedTypeGroups: [
-          const XTypeGroup(
-              label: '乐谱文件（GTP/PDF/图片）',
-              extensions: [
-                'gpx',
-                'gp5',
-                'gp4',
-                'gp3',
-                'gtp',
-                'pdf',
-                'png',
-                'jpg',
-                'jpeg',
-                'webp'
-              ]),
-        ]);
+    final picked =
+        await _pickFiles(_scoreTypeGroups(), initialDirectory: initialDir);
+    final files = _keepExts(picked, _scoreExts, '曲谱格式');
     if (files.isEmpty || !mounted) return;
     // 目录记忆：取第一个文件所在文件夹（多选跨目录时以首个为准）。
     final firstDir = p.dirname(files.first.path);
@@ -255,8 +300,27 @@ class _ScoresPageState extends State<ScoresPage> {
   Future<void> _importFolder() async {
     final repo = _repo;
     if (repo == null || _busy) return;
+    // iOS 文件选择器不支持选文件夹（getDirectoryPath 未实现）：回退为
+    // 多选图片合并成一份曲谱，并提示用户（2026-12-22 iPad 实测）。
+    if (Platform.isIOS) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            tipBar(const Text('iPad 不支持选文件夹，已改为多选图片合并导入')));
+      }
+      await _importImageBatch();
+      return;
+    }
     final initialDir = await repo.lastImportDir();
-    final dirPath = await getDirectoryPath(initialDirectory: initialDir);
+    final String? dirPath;
+    try {
+      dirPath = await getDirectoryPath(initialDirectory: initialDir);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(tipBar(Text('无法打开文件夹选择器：$e')));
+      }
+      return;
+    }
     if (dirPath == null || !mounted) return;
     unawaited(repo.saveLastImportDir(dirPath)); // 文件夹导入：记忆其本身
     final images = Directory(dirPath)
@@ -320,13 +384,10 @@ class _ScoresPageState extends State<ScoresPage> {
     final repo = _repo;
     if (repo == null || _busy) return;
     final initialDir = await repo.lastImportDir();
-    final files = await openFiles(
-        initialDirectory: initialDir,
-        acceptedTypeGroups: [
-          const XTypeGroup(
-              label: '曲谱图片',
-              extensions: ['png', 'jpg', 'jpeg', 'webp']),
-        ]);
+    final picked =
+        await _pickFiles(_imageTypeGroups(), initialDirectory: initialDir);
+    final files =
+        _keepExts(picked, ScoreRepository.imageExts, '图片格式');
     if (files.isEmpty || !mounted) return;
     // 排序确认（预填自然排序——与文件夹导入同款）。
     final ordered = files
