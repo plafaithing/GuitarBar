@@ -108,6 +108,45 @@ class _ProfilePageState extends State<ProfilePage> {
                 }),
                 const Divider(),
                 const SizedBox(height: 4),
+                // 界面缩放：整体放大字体与控件（iPad 默认 115%）。
+                LayoutBuilder(builder: (ctx, box) {
+                  final textCol = Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('界面缩放',
+                            style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w500,
+                                color: p.ink)),
+                        const SizedBox(height: 2),
+                        Text('整体放大字体与控件',
+                            style: TextStyle(fontSize: 12, color: p.muted)),
+                      ]);
+                  final seg = SegmentedButton<double>(
+                    segments: [
+                      for (final s in ThemeSettingsState.uiScaleOptions)
+                        ButtonSegment(
+                            value: s, label: Text('${(s * 100).round()}%')),
+                    ],
+                    selected: {theme.uiScale},
+                    onSelectionChanged: (s) => theme.setUiScale(s.first),
+                  );
+                  if (box.maxWidth < 500) {
+                    return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          textCol,
+                          const SizedBox(height: 8),
+                          seg,
+                        ]);
+                  }
+                  return Row(children: [
+                    Expanded(child: textCol),
+                    seg,
+                  ]);
+                }),
+                const Divider(),
+                const SizedBox(height: 4),
                 // 调试模式行（I2）：控制调音页诊断行显隐。
                 Row(children: [
                   Expanded(

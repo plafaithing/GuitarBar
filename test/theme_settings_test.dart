@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -77,5 +79,25 @@ void main() {
     expect(s2.scoreVolume, 1.0, reason: '上限 1');
     await s2.setScoreVolume(-1);
     expect(s2.scoreVolume, 0.0, reason: '下限 0');
+  });
+
+  test('界面缩放默认档位：iOS/iPadOS 115%，桌面 100%；切换落库并重新加载',
+      () async {
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    final expectedDefault = Platform.isIOS ? 1.15 : 1.0;
+    expect(ThemeSettingsState.defaultUiScale, expectedDefault);
+    expect(theme.uiScale, expectedDefault);
+
+    await theme.setUiScale(1.3);
+    expect(theme.uiScale, 1.3);
+    final saved = await (db.select(db.settings)
+          ..where((t) => t.key.equals('uiScale')))
+        .getSingleOrNull();
+    expect(saved?.value, '1.3');
+
+    final reloaded = ThemeSettingsState(db);
+    await reloaded.load();
+    expect(reloaded.uiScale, 1.3);
   });
 }

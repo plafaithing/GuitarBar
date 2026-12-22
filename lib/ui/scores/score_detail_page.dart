@@ -36,6 +36,7 @@ import '../gbar_dropdown.dart';
 import '../theme.dart';
 import '../tip_bar.dart';
 import 'ab_record_session.dart';
+import 'image_order_dialog.dart';
 import 'note_edit_sheet.dart';
 import 'play_bar.dart';
 import 'play_start.dart';
@@ -105,8 +106,9 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
   // 输入框 / 对话框拿走焦点时按键自然不落到这里。
   final FocusNode _shortcutFocus = FocusNode(debugLabel: 'score-detail-keys');
 
-  /// 查看器翻页通道（V1.4 3.4：PDF/图片谱方向键翻页）。
-  final GlobalKey<SourceViewerState> _viewerKey = GlobalKey();
+  /// 查看器翻页通道（V1.4 3.4：PDF/图片谱方向键翻页）。页序重排后换新
+  /// GlobalKey 重建查看器，确保读到重写后的页图。
+  GlobalKey<SourceViewerState> _viewerKey = GlobalKey();
 
   @override
   void initState() {
@@ -2885,6 +2887,55 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
     );
   }
 
+  /// 多页 PDF/图片谱：打开排序对话框调整页序并落盘，重排后刷新查看器。
+  Future<void> _reorderPages() async {
+    final repo = _repo;
+    final pages = _pages;
+    if (repo == null || pages == null || pages.length < 2) return;
+    _closePlayBarDrawer();
+    final result = await showDialog<List<File>>(
+      context: context,
+      builder: (_) => ImageOrderDialog(
+        files: pages,
+        title: '调整页面顺序',
+        confirmLabel: '保存新顺序（${pages.length} 页）',
+      ),
+    );
+    if (result == null || !mounted) return;
+    final order = [
+      for (final f in result) pages.indexWhere((x) => x.path == f.path)
+    ];
+    var changed = false;
+    for (var i = 0; i < order.length; i++) {
+      if (order[i] != i) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return;
+    try {
+      await repo.reorderPages(_currentScoreId, order);
+      // 路径不变内容已变：清图片缓存并重建查看器，避免显示旧页图。
+      // 排序对话框的缩略图带 cacheWidth，缓存键是包了一层的 ResizeImage。
+      for (final f in pages) {
+        await FileImage(f).evict();
+        await ResizeImage(FileImage(f), width: 128).evict();
+      }
+      if (!mounted) return;
+      setState(() => _viewerKey = GlobalKey<SourceViewerState>());
+      await _reload();
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(tipBar(const Text('页面顺序已更新')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(tipBar(Text('保存失败：$e')));
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
@@ -2956,6 +3007,14 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
           // PDF/图片谱顶栏胶囊（V1.4 3.3 第 1 条）：调弦+Capo 与 BPM
           // 节拍器开关，放在"打开链接/编辑备注"图标左侧；GTP 谱不加。
           if (_row != null && _isSheetSource) ...[
+            if ((_pages?.length ?? 0) >= 2) ...[
+              IconButton(
+                  key: const Key('detail-reorder-pages'),
+                  tooltip: '页面排序',
+                  icon: const Icon(Icons.swap_vert, size: 22),
+                  onPressed: _reorderPages),
+              const SizedBox(width: 4),
+            ],
             _tuningPill(p),
             const SizedBox(width: 8),
             _bpmPill(p),

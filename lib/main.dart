@@ -77,6 +77,34 @@ class GuitarBarApp extends StatelessWidget {
               // 主题模式由 ThemeSettingsState 持久化驱动（个人中心三选）。
               themeMode: theme.mode,
               debugShowCheckedModeBanner: false,
+              // 界面缩放：整体 Transform 放大 + 反向 SizedBox（逻辑宽高 =
+              // 实际 ÷ 缩放），内容区等效变窄、字与控件一起变大，命中测试
+              // 由 Transform 逆变换自动对齐。
+              builder: (context, child) {
+                final scale = theme.uiScale;
+                if (scale == 1.0 || child == null) {
+                  return child ?? const SizedBox.shrink();
+                }
+                return LayoutBuilder(builder: (_, box) {
+                  final w = box.maxWidth / scale;
+                  final h = box.maxHeight / scale;
+                  return ClipRect(
+                    child: Transform.scale(
+                      scale: scale,
+                      alignment: Alignment.topLeft,
+                      child: SizedBox(
+                        width: w,
+                        height: h,
+                        child: MediaQuery(
+                          data: MediaQuery.of(context)
+                              .copyWith(size: Size(w, h)),
+                          child: child,
+                        ),
+                      ),
+                    ),
+                  );
+                });
+              },
               home: const RootPage(),
             ),
       );

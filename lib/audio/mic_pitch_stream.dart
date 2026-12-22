@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:record/record.dart';
 
+import 'ios_audio_session.dart';
 import 'pitch_detector.dart';
 
 /// 滑窗累积器：每新增 hopSamples 个样本，吐出一个末尾 windowSamples 大小的窗口
@@ -302,6 +303,7 @@ class MicPitchStream {
       if (!native && session == _session) {
         await _openRaw(session);
       }
+      noteRecorderStarted();
       return _out!.stream;
     } catch (_) {
       _busy = false;
@@ -646,6 +648,7 @@ class MicPitchStream {
   }
 
   Future<void> stop() async {
+    noteRecorderStopped();
     await _wasapiSub?.cancel();
     _wasapiSub = null;
     _wasapiReady = false;

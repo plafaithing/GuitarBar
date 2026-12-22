@@ -20,6 +20,7 @@ import '../gbar_background.dart';
 import '../theme.dart';
 import '../tip_bar.dart';
 import 'collection_dialogs.dart';
+import 'image_order_dialog.dart';
 import 'recycle_bin_page.dart';
 import 'score_detail_page.dart';
 import 'score_filter.dart';
@@ -267,30 +268,29 @@ class _ScoresPageState extends State<ScoresPage> {
     }
   }
 
-  /// 批量导入执行（多选文件）：逐个导入（标题=文件名），SnackBar 汇总
-  /// （成功数用 importFiles 返回值，失败名单列出——dsh 复测 P1）。
+  /// 批量导入执行（多选文件）：逐个导入（标题=文件名），失败逐条列出
+  /// 原因对话框 + 简短 SnackBar 摘要；整批抛错也兜住提示。
   Future<void> _importBatch(List<File> files) async {
     final repo = _repo;
     if (repo == null || !mounted) return;
     setState(() => _busy = true);
-    final failedNames = <String>[];
+    final failures = <(String, String)>[];
+    var okCount = 0;
+    String? batchError;
     try {
-      final okCount = await repo.importFiles(files,
+      okCount = await repo.importFiles(files,
           onProgress: (done, total, name, error) {
-        if (error != null) failedNames.add(name);
+        if (error != null) {
+          failures.add((name, friendlyImportError(error)));
+        }
         if (mounted) {
           setState(() => _batchProgress =
               '${error != null ? '✗ ' : ''}$done/$total $name');
         }
       });
       await _reload();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(tipBar(
-            Text(failedNames.isEmpty
-                ? '批量导入完成（$okCount 个文件）'
-                : '批量导入完成：成功 $okCount，失败 ${failedNames.length}'
-                    '（${failedNames.join('、')}）')));
-      }
+    } catch (e) {
+      batchError = friendlyImportError(e.toString());
     } finally {
       if (mounted) {
         setState(() {
@@ -299,6 +299,48 @@ class _ScoresPageState extends State<ScoresPage> {
         });
       }
     }
+    if (!mounted) return;
+    if (batchError != null) {
+      _tip('批量导入失败：$batchError');
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(tipBar(
+        Text(failures.isEmpty
+            ? '批量导入完成（$okCount 个文件）'
+            : '批量导入完成：成功 $okCount，失败 ${failures.length}')));
+    // 摘要 SnackBar 很快消失：额外弹出可滚动清单逐条显示失败原因。
+    if (failures.isNotEmpty) await _showImportFailures(failures);
+  }
+
+  Future<void> _showImportFailures(List<(String, String)> failures) {
+    final pal = context.palette;
+    return showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('导入失败（${failures.length} 个文件）'),
+        content: SizedBox(
+          width: 460,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(ctx).height * 0.5),
+            child: ListView.separated(
+              shrinkWrap: true,
+              itemCount: failures.length,
+              separatorBuilder: (_, _) => Divider(height: 14, color: pal.border),
+              itemBuilder: (_, i) => Text(
+                  '${failures[i].$1}：${failures[i].$2}',
+                  style: TextStyle(fontSize: 13, color: pal.ink, height: 1.4)),
+            ),
+          ),
+        ),
+        actions: [
+          FilledButton(
+              key: const Key('import-failures-close'),
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('知道了')),
+        ],
+      ),
+    );
   }
 
   Future<void> _importFolder() async {
@@ -344,7 +386,7 @@ class _ScoresPageState extends State<ScoresPage> {
     // 拖拽调整顺序，预填自然排序）。
     final confirmed = await showDialog<List<File>>(
       context: context,
-      builder: (ctx) => _ImageOrderDialog(files: images),
+      builder: (ctx) => ImageOrderDialog(files: images),
     );
     if (confirmed == null || confirmed.isEmpty || !mounted) return;
     final title = await _askTitle(p.basename(dirPath));
@@ -467,7 +509,7 @@ class _ScoresPageState extends State<ScoresPage> {
     }
     final confirmed = await showDialog<List<File>>(
       context: context,
-      builder: (ctx) => _ImageOrderDialog(files: ordered),
+      builder: (ctx) => ImageOrderDialog(files: ordered),
     );
     if (confirmed == null || confirmed.isEmpty || !mounted) return;
     final firstDir = p.dirname(confirmed.first.path);
@@ -968,9 +1010,11 @@ class _ScoresPageState extends State<ScoresPage> {
                               onPressed: repo == null || _busy ? null : _importFile,
                               child: const Text(
                                   '导入文件（gtp/gp3/gp4/gp5/gpx/PDF/图片）')),
-                          MenuItemButton(
-                              onPressed: repo == null || _busy ? null : _importFolder,
-                              child: const Text('导入文件夹（多图合成多页）')),
+                          // iPad 不支持选文件夹：iOS 隐藏该入口，直接多选图片合并。
+                          if (!Platform.isIOS)
+                            MenuItemButton(
+                                onPressed: repo == null || _busy ? null : _importFolder,
+                                child: const Text('导入文件夹（多图合成多页）')),
                           // iOS 场景（2026-11-06 用户需求）：文件选择器选不了
                           // 文件夹，多选图片合并为一个曲谱 + 导入前拖拽排序。
                           MenuItemButton(
@@ -2599,6 +2643,37 @@ class _ScoresPageState extends State<ScoresPage> {
   }
 }
 
+/// 批量导入失败原因翻成人话（原始 error 来自 importFiles 的 e.toString()）。
+String friendlyImportError(String raw) {
+  final lower = raw.toLowerCase();
+  if (lower.contains('password') ||
+      lower.contains('encrypt') ||
+      raw.contains('加密') ||
+      raw.contains('口令') ||
+      raw.contains('密码')) {
+    return 'PDF 已加密或需要口令，无法导入';
+  }
+  final page = RegExp(r'PDF 第 (\d+) 页渲染失败').firstMatch(raw);
+  if (page != null) return 'PDF 第 ${page.group(1)} 页渲染失败';
+  if (lower.contains('enospc') ||
+      lower.contains('no space') ||
+      raw.contains('磁盘空间不足')) {
+    return '磁盘空间不足';
+  }
+  if (lower.contains('filenotfound') ||
+      lower.contains('cannot find') ||
+      lower.contains('no such file') ||
+      lower.contains('os error 2') ||
+      lower.contains('os error 5') ||
+      lower.contains('accessdenied') ||
+      lower.contains('permission') ||
+      lower.contains('无法打开') ||
+      lower.contains('不存在')) {
+    return '文件无法读取（可能已被移动、删除或没有权限）';
+  }
+  return raw;
+}
+
 /// 列表扁平项：组头（字母+计数）或曲谱行——单一 ListView 混排两种高度。
 class _ListItem {
   const _ListItem.header(this.header, this.headerCount) : score = null;
@@ -2609,96 +2684,4 @@ class _ListItem {
   final int headerCount;
   final Score? score;
   bool get isHeader => header != null;
-}
-
-/// 图片排序对话框（2026-11-06 批量导入图片合并）：ReorderableListView
-/// 拖拽调整顺序（预填自然排序），缩略图 + 文件名；返回确认后的顺序，
-/// 取消返回 null。
-class _ImageOrderDialog extends StatefulWidget {
-  const _ImageOrderDialog({required this.files});
-  final List<File> files;
-
-  @override
-  State<_ImageOrderDialog> createState() => _ImageOrderDialogState();
-}
-
-class _ImageOrderDialogState extends State<_ImageOrderDialog> {
-  late final List<File> _files = List.of(widget.files);
-
-  @override
-  Widget build(BuildContext context) {
-    // 命名注意：path 包 import 为 p，palette 不得占用同名局部变量。
-    final pal = context.palette;
-    return AlertDialog(
-      title: const Text('调整图片顺序'),
-      content: SizedBox(
-        width: 420,
-        height: 420,
-        child: ReorderableListView.builder(
-          itemCount: _files.length,
-          // Flutter 3.47：onReorderItem 的 newIndex 已自动调整（无需
-          // 手动 newIndex--，旧 onReorder 已弃用）。
-          onReorderItem: (oldIndex, newIndex) {
-            setState(() {
-              final f = _files.removeAt(oldIndex);
-              _files.insert(newIndex, f);
-            });
-          },
-          itemBuilder: (ctx, i) {
-            final f = _files[i];
-            // 2026-11-07 用户反馈：去掉上/下移按钮（与序号重叠且拖拽
-            // 通道已覆盖——ReorderableListView 按住行直接拖）；序号挪到
-            // leading 数字徽章。
-            return ListTile(
-              key: ValueKey(f.path),
-              leading: SizedBox(
-                width: 74, // 序号徽章 24 + 间距 6 + 缩略图 44
-                child: Row(children: [
-                  Container(
-                      width: 24,
-                      height: 24,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                          color: pal.panel,
-                          shape: BoxShape.circle,
-                          border: Border.all(color: pal.border)),
-                      child: Text('${i + 1}',
-                          style: TextStyle(
-                              fontSize: 11,
-                              color: pal.ink,
-                              fontFeatures: const [
-                                FontFeature.tabularFigures()
-                              ]))),
-                  const SizedBox(width: 6),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(4),
-                    child: Image.file(f,
-                        width: 44,
-                        height: 44,
-                        fit: BoxFit.cover,
-                        cacheWidth: 88,
-                        errorBuilder: (_, _, _) =>
-                            Icon(Icons.broken_image_outlined,
-                                size: 24, color: pal.muted)),
-                  ),
-                ]),
-              ),
-              title: Text(p.basename(f.path),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 13, color: pal.ink)),
-            );
-          },
-        ),
-      ),
-      actions: [
-        TextButton(
-            onPressed: () => Navigator.pop(context, null),
-            child: const Text('取消')),
-        FilledButton(
-            onPressed: () => Navigator.pop(context, _files),
-            child: Text('以此顺序导入（${_files.length} 张）')),
-      ],
-    );
-  }
 }

@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:record/record.dart';
 
+import 'ios_audio_session.dart';
+
 /// 一条干录草稿的信息（文件、时长毫秒、采样率）。
 class AbRecording {
   AbRecording(this.file, this.durationMs, this.sampleRate);
@@ -96,6 +98,7 @@ class AbRecorder {
     }
     _file = file;
     _sink = sink;
+    noteRecorderStarted();
     _bytes = 0;
     _sub = raw.listen((chunk) {
       _bytes += chunk.lengthInBytes;
@@ -128,6 +131,7 @@ class AbRecorder {
     try {
       await _rec.stop();
     } catch (_) {}
+    await _afterRecStop();
     final dataLen = _bytes;
     await _backfill(file, dataLen);
     return AbRecording(file, (dataLen / (_rate * 2) * 1000).round(), _rate);
@@ -148,10 +152,19 @@ class AbRecorder {
     try {
       await _rec.stop();
     } catch (_) {}
+    await _afterRecStop();
     try {
       await file.delete();
     } catch (_) {}
     _errors.add(e);
+  }
+
+  /// 采集停掉之后：录音插件会把共享音频会话停掉，曲谱可能还在播，重新激活。
+  Future<void> _afterRecStop() async {
+    noteRecorderStopped();
+    try {
+      await activateAudioSession();
+    } catch (_) {}
   }
 
   /// 回填 WAV 头：RIFF 块总长（偏移 4）与 data 块长（偏移 40）。

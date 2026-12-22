@@ -154,7 +154,7 @@ class ScoreRepository {
       if (isGtp) {
         // GTP 精确导入（设计 §13.3）：解析即入库，confidence 全 null
         // （确定性数据无 AI 置信度）；无页图（谱面就是数据本身）。
-        final bytes = await source.readAsBytes();
+        final bytes = await saved.readAsBytes();
         // 魔数路由（158 曲库实测 46 个 gp3/gp4 扩展名 + 73 个 .gtp 扩展
         // 名是错标的）：版本串判 GP1/2、GP3/4、GP5（错标自愈——.gtp 实为
         // GP3/4 走 gp34 通道）；BCFZ/zip 头判 gpx 容器。
@@ -177,14 +177,15 @@ class ScoreRepository {
       await (_db.update(_db.scores)..where((s) => s.id.equals(id)))
           .write(ScoresCompanion(sourcePath: Value(rel)));
       if (isPdf) {
-        await files.savePagePngs(id, await rasterizer.renderPages(source));
+        // 已落盘的副本：iOS 选择器给的是临时目录路径，耗时久可能被系统清理。
+        await files.savePagePngs(id, await rasterizer.renderPages(saved));
         // PDF 首页文字离线预填（V1.4 规格 3.3 第 2 条）：先读文字层，
         // 文字层为空 / 认不出（转曲、扫描件）再用系统 OCR 兜底。
         // 识别不到、读取失败都静默留空，不影响导入本身。
-        await _prefillSheetMeta(id, pdfSource: source);
+        await _prefillSheetMeta(id, pdfSource: saved);
       } else {
         await files.savePagePngs(
-            id, [await normalizeImage(await source.readAsBytes())]);
+            id, [await normalizeImage(await saved.readAsBytes())]);
         // 图片谱同样自动预填（2026-12-15 用户定：图片谱与 PDF 一致，
         // 只走 OCR；识别不到不填）。
         await _prefillSheetMeta(id);
@@ -492,6 +493,64 @@ class ScoreRepository {
       await (_db.delete(_db.scores)..where((s) => s.id.equals(id))).go();
       await files.delete(id);
       rethrow;
+    }
+  }
+
+  /// 重排页图顺序：`newOrder` 为现有页图下标的新排列（0 基）。
+  /// 两段式替换：先写临时文件、原页图改名为备份，新页图全部就位后才删
+  /// 备份；任一步失败都回滚，避免中途失败丢掉原页图。
+  /// 单页 / 无页图直接返回；非法页序抛 [ArgumentError]。
+  Future<void> reorderPages(int scoreId, List<int> newOrder) async {
+    final pages = files.pagePngs(scoreId);
+    if (pages.length <= 1) return;
+    if (newOrder.length != pages.length) {
+      throw ArgumentError('页序长度不匹配: ${newOrder.length} != ${pages.length}');
+    }
+    final seen = <int>{};
+    for (final i in newOrder) {
+      if (i < 0 || i >= pages.length || !seen.add(i)) {
+        throw ArgumentError('无效的页序: $newOrder');
+      }
+    }
+    final data = [for (final f in pages) await f.readAsBytes()];
+    final dir = pages.first.parent;
+    String pageName(int i) => 'page-${(i + 1).toString().padLeft(3, '0')}.png';
+    // 临时名与备份名都不以 page- 开头，避免被 pagePngs 扫到。
+    final tmps = <File>[];
+    final baks = <File>[];
+    try {
+      for (var i = 0; i < newOrder.length; i++) {
+        final tmp = File(p.join(dir.path, '.reorder-$i.tmp'));
+        await tmp.writeAsBytes(data[newOrder[i]], flush: true);
+        tmps.add(tmp);
+      }
+      for (var i = 0; i < pages.length; i++) {
+        final bak = File(p.join(dir.path, '.reorder-bak-$i.tmp'));
+        await pages[i].rename(bak.path);
+        baks.add(bak);
+      }
+      for (var i = 0; i < tmps.length; i++) {
+        await tmps[i].rename(p.join(dir.path, pageName(i)));
+      }
+    } catch (_) {
+      // 回滚：删掉已就位的新页图，备份改回原名，剩余临时文件清掉。
+      for (var i = 0; i < baks.length; i++) {
+        try {
+          if (pages[i].existsSync()) await pages[i].delete();
+          await baks[i].rename(pages[i].path);
+        } catch (_) {}
+      }
+      for (final t in tmps) {
+        try {
+          if (t.existsSync()) t.deleteSync();
+        } catch (_) {}
+      }
+      rethrow;
+    }
+    for (final b in baks) {
+      try {
+        await b.delete();
+      } catch (_) {}
     }
   }
 

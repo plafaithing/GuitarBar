@@ -1,11 +1,13 @@
 // 主界面外壳（2026-12-11 全局界面统一）：宽屏侧栏底部的练习计时卡、
 // 窄屏底栏的三个页签、窄屏顶栏的练习计时按钮。
+import 'dart:async' show unawaited;
 import 'dart:io';
 
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:guitarbar/audio/mic_pitch_stream.dart';
 import 'package:guitarbar/data/database.dart';
 import 'package:guitarbar/state/practice_timer.dart';
 import 'package:guitarbar/state/theme_settings.dart';
@@ -20,6 +22,31 @@ import 'font_setup.dart';
 /// 本机有微软雅黑时加载它：360 宽的用例要用真实字体的宽度来排版（测试
 /// 默认字体每个字占一个方块，页面会被撑得溢出）。字体文件不存在时跳过
 /// 那条用例。
+final _wasapiChannel = const EventChannel('guitarbar/wasapi_capture');
+
+/// 假 WASAPI 通道：一打开就回格式，用来数开/停次数。
+class _FakeWasapi extends MockStreamHandler {
+  int listens = 0;
+  int cancels = 0;
+
+  @override
+  void onListen(Object? arguments, MockStreamHandlerEventSink events) {
+    listens++;
+    events.success(const {
+      'type': 'format',
+      'sampleRate': 48000,
+      'channels': 1,
+      'format': 'float32',
+      'raw': true,
+    });
+  }
+
+  @override
+  void onCancel(Object? arguments) {
+    cancels++;
+  }
+}
+
 final _hasRealFont = File(r'C:\Windows\Fonts\msyh.ttc').existsSync();
 
 void main() {
@@ -74,7 +101,70 @@ void main() {
   Future<void> unmount(WidgetTester tester) async {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 5));
+    // 调音器页销毁时会停麦克风；平台通道回包要在真实事件循环里跑完，
+    // 否则 AudioRecorder 的信号量会卡在后面的用例里。
+    for (var i = 0; i < 5; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 2)));
+      await tester.pump();
+    }
   }
+
+  // 放最前面：麦克风单例（AudioRecorder 的信号量）在测试环境里只有首个
+  // 用例能可靠跑通平台通道调用，后面的用例拿到的 listDevices/stop 会挂起。
+  testWidgets('切到工具箱页签停止麦克风，切回调音器恢复采集', (tester) async {
+    final m =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    // 录音权限放行；采集走假 WASAPI 通道（测试里不碰真设备）。
+    m.setMockMethodCallHandler(
+        const MethodChannel('com.llfbandit.record/messages'),
+        (call) async => call.method == 'hasPermission' ? true : null);
+    final wasapi = _FakeWasapi();
+    m.setMockStreamHandler(_wasapiChannel, wasapi);
+    addTearDown(() {
+      m.setMockStreamHandler(_wasapiChannel, null);
+      MicPitchStream.I.recordStreamForTest = null;
+    });
+    await pumpRoot(tester, const Size(1150, 780));
+    Future<void> waitCapture(bool on) async {
+      for (var i = 0; i < 30 && (MicPitchStream.I.captureMode.isNotEmpty) != on; i++) {
+        // 停采集要等平台通道的 cancel 回包，fake async 里要放真实事件循环。
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    try {
+      await waitCapture(true);
+      expect(MicPitchStream.I.captureMode, 'wasapi-raw', reason: '调音器页签采集开启');
+      expect(wasapi.listens, 1);
+
+      // 切到工具箱：麦克风停止。
+      await tester.tap(find.text('工具箱').first);
+      await tester.pump();
+      await waitCapture(false);
+      expect(MicPitchStream.I.captureMode, isEmpty, reason: '离开调音器页签应停止采集');
+      expect(wasapi.cancels, 1);
+
+      // 切回调音器：此前是开的状态，自动恢复采集。
+      await tester.tap(find.text('调音器').first);
+      await tester.pump();
+      await waitCapture(true);
+      expect(MicPitchStream.I.captureMode, 'wasapi-raw',
+          reason: '回到调音器页签应恢复采集');
+      expect(wasapi.listens, 2);
+    } finally {
+      // 收尾：把麦克风停干净，避免影响后续用例（fake async 要搭配真实事件循环）。
+      unawaited(MicPitchStream.I.stop());
+      for (var i = 0; i < 10 && MicPitchStream.I.captureMode.isNotEmpty; i++) {
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await unmount(tester);
+    }
+  });
 
   testWidgets('宽屏侧栏底部的练习计时卡：一键开始和停止；不足 30 秒不计入打卡并提示', (tester) async {
     await pumpRoot(tester, const Size(1150, 780));

@@ -55,6 +55,22 @@ class FakeRasterizer implements PdfRasterizer {
   }
 }
 
+/// PdfRasterizer 替身：记录 renderPages 收到的路径（验证导入改用落盘副本）。
+class RecordingRasterizer implements PdfRasterizer {
+  String? seenPath;
+  @override
+  final double dpi = 200;
+
+  @override
+  Future<List<Uint8List>> renderPages(File pdf) async {
+    seenPath = pdf.path;
+    return [Uint8List.fromList([1])];
+  }
+
+  @override
+  Future<String?> firstPageText(File pdf) async => null;
+}
+
 /// PdfRasterizer 的测试替身：renderPages 直接抛错（触发导入失败清理路径）。
 class ThrowingRasterizer implements PdfRasterizer {
   @override
@@ -509,5 +525,63 @@ void main() {
     final f4 = File('${sub.path}/c.png')..writeAsBytesSync(tinyPng());
     final r4 = await repo.importScore(title: '名', source: f4);
     expect(r4.title, '名 (1)');
+  });
+
+  // —— 页序重排（合并/PDF 导入后的补救排序）——
+
+  Future<int> seedPages(List<int> bytes) async {
+    final id = await db.into(db.scores).insert(ScoresCompanion.insert(
+        title: '多页谱', sourceType: 'image', sourcePath: ''));
+    final dir = Directory(p.join(tmp.path, '$id'))..createSync(recursive: true);
+    for (var i = 0; i < bytes.length; i++) {
+      File(p.join(dir.path,
+              'page-${(i + 1).toString().padLeft(3, '0')}.png'))
+          .writeAsBytesSync([bytes[i]]);
+    }
+    return id;
+  }
+
+  test('reorderPages：3 页按新顺序重写，文件名编号保持连续', () async {
+    final id = await seedPages([1, 2, 3]);
+    await repo.reorderPages(id, [2, 0, 1]);
+    final pages = repo.files.pagePngs(id);
+    expect(pages.map((f) => p.basename(f.path)),
+        ['page-001.png', 'page-002.png', 'page-003.png']);
+    expect(pages.map((f) => f.readAsBytesSync().single), [3, 1, 2]);
+    // 同一目录下没有残留的临时文件。
+    expect(Directory(p.join(tmp.path, '$id')).listSync().length, 3);
+  });
+
+  test('reorderPages：单页 / 空页不报错', () async {
+    final single = await seedPages([7]);
+    await repo.reorderPages(single, [0]);
+    expect(repo.files.pagePngs(single).single.readAsBytesSync(), [7]);
+    // 无页图的曲谱（如刚建行 / GTP 无页图）直接返回。
+    final empty = await db.into(db.scores).insert(ScoresCompanion.insert(
+        title: '空谱', sourceType: 'gtp', sourcePath: ''));
+    await repo.reorderPages(empty, []);
+    expect(repo.files.pagePngs(empty), isEmpty);
+  });
+
+  test('reorderPages：非法页序抛错且原页图完整、不留临时文件', () async {
+    final id = await seedPages([1, 2, 3]);
+    await expectLater(repo.reorderPages(id, [0, 0, 1]), throwsArgumentError);
+    await expectLater(repo.reorderPages(id, [0, 1]), throwsArgumentError);
+    await expectLater(repo.reorderPages(id, [0, 1, 3]), throwsArgumentError);
+    final pages = repo.files.pagePngs(id);
+    expect(pages.map((f) => f.readAsBytesSync().single), [1, 2, 3]);
+    expect(Directory(p.join(tmp.path, '$id')).listSync().length, 3);
+  });
+
+  test('导入 PDF/图片使用已落盘的副本，而非选择器原始路径', () async {
+    final raster = RecordingRasterizer();
+    final r = ScoreRepository(db, ScoreFiles(tmp), rasterizer: raster);
+    final pdf = File('${tmp.path}/orig.pdf')..writeAsBytesSync([1, 2, 3]);
+    final row = await r.importScore(title: '副本', source: pdf);
+    expect(raster.seenPath, isNotNull);
+    expect(raster.seenPath, isNot(pdf.path));
+    expect(p.basename(raster.seenPath!), 'source.pdf');
+    expect(p.isWithin(tmp.path, raster.seenPath!), isTrue);
+    expect(repo.files.pagePngs(row.id).length, 1);
   });
 }

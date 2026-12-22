@@ -260,6 +260,88 @@ void main() {
     expect(find.text('2 / 2'), findsOneWidget);
   });
 
+  testWidgets('触屏横滑循环：末页左滑回首页、首页右滑到末页', (tester) async {
+    final dir = _makePages(2);
+    await _pumpViewer(tester, SourceViewer(pagePngs: _files(dir, 2)));
+    Future<void> swipe(double dx) async {
+      final g = await tester
+          .startGesture(tester.getCenter(find.byType(SourceViewer)));
+      await tester.pump();
+      await g.moveBy(Offset(dx / 2, 0));
+      await tester.pump();
+      await g.moveBy(Offset(dx / 2, 0));
+      await tester.pump();
+      await g.up();
+      await tester.pumpAndSettle();
+    }
+
+    bool hintShown() => tester
+            .widget<AnimatedOpacity>(find.ancestor(
+                of: find.text('已回到第一页'),
+                matching: find.byType(AnimatedOpacity)))
+            .opacity ==
+        1;
+    expect(find.text('1 / 2'), findsOneWidget);
+    // 左滑到末页，再左滑 → 循环回首页（末→首）。
+    await swipe(-500);
+    expect(find.text('2 / 2'), findsOneWidget);
+    await swipe(-500);
+    expect(find.text('1 / 2'), findsOneWidget);
+    expect(hintShown(), isTrue, reason: '循环回绕须有轻提醒');
+    await tester.pump(const Duration(seconds: 2));
+    // 首页右滑 → 循环到末页（首→末）。
+    await swipe(500);
+    expect(find.text('2 / 2'), findsOneWidget);
+    expect(hintShown(), isTrue);
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  testWidgets('单页不循环：触屏横滑不翻页、不触发回绕提醒', (tester) async {
+    final dir = _makePages(1);
+    await _pumpViewer(tester, SourceViewer(pagePngs: _files(dir, 1)));
+    final controller =
+        tester.widget<PageView>(find.byType(PageView)).controller!;
+    final before = controller.page!;
+    final g = await tester
+        .startGesture(tester.getCenter(find.byType(SourceViewer)));
+    await tester.pump();
+    await g.moveBy(const Offset(-250, 0));
+    await tester.pump();
+    await g.moveBy(const Offset(-250, 0));
+    await tester.pump();
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(controller.page, closeTo(before, 0.001), reason: '单页横滑不移动');
+    expect(
+        tester
+            .widget<AnimatedOpacity>(find.ancestor(
+                of: find.text('已回到第一页'),
+                matching: find.byType(AnimatedOpacity)))
+            .opacity,
+        0,
+        reason: '单页不触发循环提醒');
+  });
+
+  testWidgets('页模式缩放态单指拖动是平移，不触发翻页/循环', (tester) async {
+    final dir = _makePages(2);
+    await _pumpViewer(tester, SourceViewer(pagePngs: _files(dir, 2)));
+    await _wheel(tester, const Offset(0, -120), ctrl: true);
+    await tester.pumpAndSettle();
+    final t0 = _matrix(tester).getTranslation();
+    final g = await tester
+        .startGesture(tester.getCenter(find.byType(SourceViewer)));
+    await tester.pump();
+    await g.moveBy(const Offset(-250, 0));
+    await tester.pump();
+    await g.moveBy(const Offset(-250, 0));
+    await tester.pump();
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(find.text('1 / 2'), findsOneWidget, reason: '缩放态拖动不翻页');
+    expect(_matrix(tester).getTranslation().x, lessThan(t0.x),
+        reason: '缩放态拖动应平移内容');
+  });
+
   testWidgets('文本模式：全文展示、无翻页、复制按钮写剪贴板', (tester) async {
     String? clipboard;
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -425,6 +507,56 @@ void main() {
       }
       await tester.pumpAndSettle();
       expect(state.position.pixels, lessThan(600), reason: '多页到底回顶');
+    });
+
+    testWidgets('多页竖看：触屏到底继续上滑回顶部（触屏循环）', (tester) async {
+      await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 3)));
+      await settleImages(tester);
+      await toScrollMode(tester);
+      final state = tester.state<ScrollableState>(find.byType(Scrollable));
+      state.position.jumpTo(state.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(state.position.maxScrollExtent, greaterThan(600));
+      final g = await tester.startGesture(
+          tester.getCenter(find.byType(ListView)));
+      await tester.pump();
+      await g.moveBy(const Offset(0, -200));
+      await tester.pump();
+      await g.moveBy(const Offset(0, -200));
+      await tester.pump();
+      await g.up();
+      await tester.pumpAndSettle();
+      expect(state.position.pixels, lessThan(600), reason: '多页触屏到底回顶');
+      expect(
+          tester
+              .widget<AnimatedOpacity>(find.ancestor(
+                  of: find.text('已回到第一页'),
+                  matching: find.byType(AnimatedOpacity)))
+              .opacity,
+          1,
+          reason: '回顶显示轻提醒');
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('竖看缩放态单指上滑是平移，不触发循环回顶', (tester) async {
+      await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 3)));
+      await settleImages(tester);
+      await toScrollMode(tester);
+      await _wheel(tester, const Offset(0, -120), ctrl: true);
+      await settleImages(tester);
+      final state = tester.state<ScrollableState>(find.byType(Scrollable));
+      state.position.jumpTo(state.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      final g = await tester.startGesture(
+          tester.getCenter(find.byType(ListView)));
+      await tester.pump();
+      await g.moveBy(const Offset(0, -200));
+      await tester.pump();
+      await g.moveBy(const Offset(0, -200));
+      await tester.pump();
+      await g.up();
+      await tester.pumpAndSettle();
+      expect(find.text('110%'), findsOneWidget);
     });
 
     testWidgets('Ctrl+滚轮：真的放大画面，且不带动纵向滚动', (tester) async {

@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/material.dart';
 
 import '../data/database.dart';
@@ -21,6 +23,12 @@ class ThemeSettingsState extends ChangeNotifier {
   /// （音符 + 打点），不影响节拍器页、调音器参考音与系统音量。默认 1。
   double scoreVolume = 1.0;
 
+  /// 界面缩放档位（100% / 115% / 130%）：iPad 上原界面偏小，默认 115%；
+  /// 桌面默认 100%（行为不变）。
+  static const List<double> uiScaleOptions = [1.0, 1.15, 1.3];
+  static double get defaultUiScale => Platform.isIOS ? 1.15 : 1.0;
+  double uiScale = defaultUiScale;
+
   Future<void> load() async {
     final row = await (_db.select(_db.settings)
             ..where((t) => t.key.equals('themeMode')))
@@ -43,6 +51,22 @@ class ThemeSettingsState extends ChangeNotifier {
           ..where((t) => t.key.equals('scoreVolume')))
         .getSingleOrNull();
     scoreVolume = (double.tryParse(vol?.value ?? '') ?? 1.0).clamp(0.0, 1.0).toDouble();
+    final scaleRow = await (_db.select(_db.settings)
+          ..where((t) => t.key.equals('uiScale')))
+        .getSingleOrNull();
+    final storedScale = double.tryParse(scaleRow?.value ?? '');
+    uiScale = storedScale != null &&
+            storedScale >= uiScaleOptions.first &&
+            storedScale <= uiScaleOptions.last
+        ? storedScale
+        : defaultUiScale;
+    notifyListeners();
+  }
+
+  Future<void> setUiScale(double v) async {
+    uiScale = v.clamp(uiScaleOptions.first, uiScaleOptions.last).toDouble();
+    await _db.into(_db.settings).insertOnConflictUpdate(
+        SettingsCompanion.insert(key: 'uiScale', value: uiScale.toString()));
     notifyListeners();
   }
 

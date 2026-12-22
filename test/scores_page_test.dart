@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:drift/drift.dart' show Value;
@@ -10,6 +11,7 @@ import 'package:guitarbar/core/score/score_files.dart';
 import 'package:guitarbar/core/score/score_repository.dart';
 import 'package:guitarbar/data/database.dart';
 import 'package:guitarbar/state/tuning_state.dart';
+import 'package:guitarbar/ui/scores/image_order_dialog.dart';
 import 'package:guitarbar/ui/scores/scores_page.dart';
 import 'package:guitarbar/ui/theme.dart';
 import 'package:path/path.dart' as p;
@@ -1146,5 +1148,57 @@ void main() {
     expect(find.text('合集: 全部'), findsOneWidget);
     expect(find.text('甲曲'), findsOneWidget);
     expect(find.text('乙曲'), findsOneWidget);
+  });
+
+  testWidgets('图片排序对话框：点击缩略图弹出预览，可切换上一张/下一张并关闭',
+      (tester) async {
+    final (_, tmp) = makeEnv();
+    final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4'
+        '2mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
+    final a = File(p.join(tmp.path, 'a.png'))..writeAsBytesSync(png);
+    final b = File(p.join(tmp.path, 'b.png'))..writeAsBytesSync(png);
+    await tester.pumpWidget(MaterialApp(
+      theme: GuitarBarTheme.light(),
+      home: Scaffold(
+        body: Builder(
+          builder: (ctx) => TextButton(
+            onPressed: () => showDialog<List<File>>(
+                context: ctx,
+                builder: (_) => ImageOrderDialog(files: [a, b])),
+            child: const Text('打开排序'),
+          ),
+        ),
+      ),
+    ));
+    await tester.tap(find.text('打开排序'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('image-order-thumb-0')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('image-preview-close')), findsOneWidget);
+    expect(find.textContaining('1 / 2'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('image-preview-next')));
+    await tester.pump();
+    expect(find.textContaining('2 / 2'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('image-preview-close')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('image-preview-close')), findsNothing);
+    expect(find.text('调整图片顺序'), findsOneWidget);
+  });
+
+  test('批量导入失败原因翻译成人话', () {
+    expect(friendlyImportError('PdfException: Password required'), contains('加密'));
+    expect(friendlyImportError('Bad state: PDF 第 3 页渲染失败'),
+        'PDF 第 3 页渲染失败');
+    expect(
+        friendlyImportError('FileSystemException: Cannot open file, path = x '
+            '(OS Error: The system cannot find the file specified., errno = 2)'),
+        contains('无法读取'));
+    expect(friendlyImportError('OSError: No space left on device, errno = 28'),
+        contains('磁盘空间不足'));
+    expect(friendlyImportError('boom'), 'boom');
   });
 }

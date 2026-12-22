@@ -54,12 +54,17 @@ class TunerPage extends StatefulWidget {
   /// 动，圆的左右位置仍然只表示偏低 / 偏高。Duration.zero = 不流动。
   final Duration gridFlow;
 
+  /// 调音器页签是否处于当前可见页签（根页常驻保活，切页不会销毁本页）。
+  /// 离开页签时只停麦克风采集、保留用户的开关意愿，回来时再恢复。
+  final bool active;
+
   const TunerPage({
     super.key,
     this.pitchStream,
     this.nowMs,
     this.openSoundSettings,
     this.gridFlow = const Duration(seconds: 3),
+    this.active = true,
   });
   @override
   State<TunerPage> createState() => _TunerPageState();
@@ -196,58 +201,104 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     super.dispose();
   }
 
-  Future<void> _toggleMic() async {
-    if (_micOn) {
-      await _sub?.cancel();
-      _sub = null;
+  @override
+  void didUpdateWidget(covariant TunerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active == widget.active) return;
+    if (widget.pitchStream != null) return; // 测试注入的假流不归页签管
+    unawaited(_enqueueMic(_syncMicWithTab));
+  }
+
+  /// 麦克风启停串行队列：启动/停止都是异步的，页签切换与连点开关并发执行
+  /// 会让状态错乱（界面显示关麦而采集仍在跑）。
+  Future<void> _micQueue = Future<void>.value();
+
+  Future<void> _enqueueMic(Future<void> Function() op) {
+    final next = _micQueue.then((_) => op());
+    _micQueue = next.catchError((Object _) {});
+    return next;
+  }
+
+  /// 按当前页签与用户意愿对齐采集状态（队列里执行，状态取执行时的那一刻）。
+  Future<void> _syncMicWithTab() async {
+    if (!widget.active) {
+      // 离开页签只停采集，_micOn 保留（记住用户想开着，回来再恢复）。
+      if (_sub != null) await _releaseMic();
+    } else if (_micOn && _sub == null) {
+      await _startMic();
+    }
+  }
+
+  Future<void> _releaseMic() async {
+    final sub = _sub;
+    _sub = null;
+    // 先退订再停流：停流会关闭音高流触发 onDone，先把监听退掉，
+    // 避免 onDone 把 _micOn 误置为 false（离开页签不算用户关麦）。
+    await sub?.cancel();
+    try {
       await MicPitchStream.I.stop();
-      _micOn = false;
-      _resetTracking();
-    } else {
-      try {
-        MicPitchStream.I.currentDeviceName = _deviceDisplayName(_selectedDeviceId);
-        final stream = await MicPitchStream.I.start(
-            deviceId: _selectedDeviceId.isEmpty ? null : _selectedDeviceId);
-        // 等设备打开的这段时间里页面可能已经关掉：没人再监听这个流，
-        // 当场关掉麦克风。
-        if (!mounted) {
+    } catch (_) {}
+    _resetTracking();
+  }
+
+  Future<void> _toggleMic() => _enqueueMic(() async {
+        if (_micOn) {
+          _micOn = false;
+          await _releaseMic();
+        } else {
+          await _startMic();
+        }
+        if (mounted) setState(() {});
+      });
+
+  Future<void> _startMic() async {
+    _micOn = true;
+    try {
+      MicPitchStream.I.currentDeviceName = _deviceDisplayName(_selectedDeviceId);
+      final stream = await MicPitchStream.I.start(
+          deviceId: _selectedDeviceId.isEmpty ? null : _selectedDeviceId);
+      // 等设备打开的这段时间里页面可能已经关掉或切走了：没人再监听这个流，
+      // 当场关掉麦克风（超时后切回页签会按 _micOn 重新打开）。
+      if (!mounted || !widget.active) {
+        try {
           await MicPitchStream.I.stop();
-          return;
-        }
-        _sub = stream.listen(
-          _onPitch,
-          // 错误契约（见 MicPitchStream）：错误原样转发、结束时收到 done。
-          onError: (Object _) {
-            _resetTracking();
-            if (mounted) setState(() {});
-          },
-          onDone: () {
-            if (mounted) setState(() => _micOn = false);
-            _resetTracking();
-          },
-        );
-        _micOn = true;
-        _lastError = null; // 重开成功，清掉上次的错误
-        _clock
-          ..reset()
-          ..start();
-      } on StateError catch (e) {
-        _lastError = e.message;
-        if (mounted) {
-          setState(() {});
-          ScaffoldMessenger.of(context)
-              .showSnackBar(tipBar(Text(e.message)));
-        }
-      } on Exception catch (e) {
-        // 打开设备失败（权限/设备被占用/虚拟声卡异常等，多为 PlatformException）：
-        // 错误存入诊断行常驻显示，不让异常静默飞走。
-        _lastError = e.toString();
-        if (mounted) {
-          setState(() {});
-          ScaffoldMessenger.of(context).showSnackBar(tipBar(
-              Text('麦克风打开失败: $e'),
-              duration: const Duration(seconds: 5)));
-        }
+        } catch (_) {}
+        return;
+      }
+      _sub = stream.listen(
+        _onPitch,
+        // 错误契约（见 MicPitchStream）：错误原样转发、结束时收到 done。
+        onError: (Object _) {
+          _resetTracking();
+          if (mounted) setState(() {});
+        },
+        onDone: () {
+          if (mounted) setState(() => _micOn = false);
+          _resetTracking();
+        },
+      );
+      _lastError = null; // 重开成功，清掉上次的错误
+      _clock
+        ..reset()
+        ..start();
+    } on StateError catch (e) {
+      _micOn = false;
+      _lastError = e.message;
+      if (mounted) {
+        setState(() {});
+        ScaffoldMessenger.of(context)
+            .showSnackBar(tipBar(Text(e.message)));
+      }
+    } on Exception catch (e) {
+      // 打开设备失败（权限/设备被占用/虚拟声卡异常等，多为 PlatformException）：
+      // 错误存入诊断行常驻显示，不让异常静默飞走。
+      _micOn = false;
+      _lastError = e.toString();
+      if (mounted) {
+        setState(() {});
+        ScaffoldMessenger.of(context).showSnackBar(tipBar(
+            Text('麦克风打开失败: $e'),
+            duration: const Duration(seconds: 5)));
       }
     }
     if (mounted) setState(() {});
@@ -269,7 +320,13 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     });
     // T2：打开软件即自动开始调音（持久化设备/系统默认；切换设备走
     // _onDeviceChanged 的 stop→重开，无需再动）。
-    if (mounted && !_micOn) await _toggleMic();
+    if (!mounted || _micOn) return;
+    if (!widget.active) {
+      // 还没回到调音器页：只记下"用户想开着"，回来时再打开。
+      _micOn = true;
+      return;
+    }
+    await _toggleMic();
   }
 
   /// 切换输入设备：立即持久化；若在监听则先停再用新设备重开。
@@ -280,14 +337,17 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     await db.into(db.settings).insertOnConflictUpdate(
         SettingsCompanion.insert(key: 'micDeviceId', value: deviceId));
     if (!mounted || !_micOn) return;
-    await _sub?.cancel();
-    _sub = null;
-    await MicPitchStream.I.stop();
-    if (!mounted) return;
-    _micOn = false;
-    _resetTracking();
-    setState(() {});
-    await _toggleMic();
+    await _enqueueMic(() async {
+      if (!mounted || !_micOn || !widget.active) return;
+      await _sub?.cancel();
+      _sub = null;
+      await MicPitchStream.I.stop();
+      if (!mounted) return;
+      _micOn = false;
+      _resetTracking();
+      setState(() {});
+      await _startMic();
+    });
   }
 
   /// 声音刚起来就被掐断的情况反复出现（起音后 3 个窗口之内就归于静音），

@@ -190,7 +190,7 @@ class _RootPageState extends State<RootPage>
                 opacity: i == _tab ? 1.0 : 0.0,
                 duration: _fadeDuration,
                 child: i == 0
-                    ? const TunerPage()
+                    ? TunerPage(active: _tab == 0)
                     : i == 2
                         ? const ProfilePage()
                         : const ToolboxPage(),

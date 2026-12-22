@@ -246,6 +246,12 @@ class SourceViewerState extends State<SourceViewer>
   void _beginDrag(Offset pos, Duration timeStamp) {
     if (_isScrollMode && !_zoomed) return;
     if (!_isTextMode && !_zoomed && !_isScrollMode) {
+      // 单页不循环：不让触摸拖动在无限 PageView 上滑动（单页禁止来回滚动）。
+      if (_pageCount <= 1) {
+        _pageDragStartOffset = null;
+        _pageDragStartPos = null;
+        return;
+      }
       final pos0 = _controller.position;
       _pageDragStartOffset = pos0.hasContentDimensions ? pos0.pixels : null;
       _pageDragStartPos = pos;
@@ -283,9 +289,34 @@ class SourceViewerState extends State<SourceViewer>
 
   void _onPointerMove(PointerMoveEvent e) {
     if (!_pointers.containsKey(e.pointer)) return; // 鼠标悬停（无按下）不追踪
+    final prev = _pointers[e.pointer]!;
     _pointers[e.pointer] = e.localPosition;
     final vp = _viewport;
     if (vp == Size.zero) return;
+
+    // 竖看触屏到底继续上滑 → 累积回顶（iOS 弹性物理不发 OverscrollNotification，
+    // 且桌面滚轮走 _onPointerSignal，这里只处理单指触摸、未缩放态）。
+    if (_isScrollMode &&
+        !_zoomed &&
+        _pointers.length == 1 &&
+        _pageCount > 1 &&
+        e.kind == PointerDeviceKind.touch &&
+        _scroll.hasClients) {
+      final pos = _scroll.position;
+      final upward = prev.dy - e.localPosition.dy;
+      if (pos.hasContentDimensions &&
+          pos.pixels >= pos.maxScrollExtent - 1 &&
+          upward > 0) {
+        _loopAccum += upward;
+        if (_loopAccum >= _loopOverscroll) {
+          _loopAccum = 0;
+          _scroll.jumpTo(0);
+          _showLoopHint();
+        }
+      } else if (upward <= 0) {
+        _loopAccum = 0;
+      }
+    }
 
     if (_pinchStartMatrix != null && _pointers.length >= 2) {
       // 捏合：起始 focal 的内容点跟随当前指间（缩放+平移一并完成）
@@ -368,6 +399,7 @@ class SourceViewerState extends State<SourceViewer>
     }
     if (_pointers.isNotEmpty) return;
     // 全部抬起
+    if (_isScrollMode) _loopAccum = 0;
     _panStartMatrix = null;
     _panStartPos = null;
     _scrollDragStart = null;
@@ -753,12 +785,13 @@ class SourceViewerState extends State<SourceViewer>
                 onTap: _onSingleTap,
                 child: NotificationListener<ScrollNotification>(
                 onNotification: (n) {
-                  // 竖看到底后继续向下滚（ListBody 边界内 overscroll 通知）
-                  // → 累积回顶（滚轮与触控拖动统一走此通道）。单页不循环
-                  //（2026-12-15 用户定）。
+                  // 竖看到底后继续滚（边界内 overscroll 通知）→ 累积回顶。
+                  // 滚轮路径走这里；触摸拖动在 _onPointerMove 里自己累积
+                  //（弹性物理不发此通知），避免双计。单页不循环。
                   if (n is OverscrollNotification &&
                       n.overscroll > 0 &&
-                      _pageCount > 1) {
+                      _pageCount > 1 &&
+                      _pointers.isEmpty) {
                     _loopAccum += n.overscroll;
                     if (_loopAccum >= _loopOverscroll) {
                       _loopAccum = 0;

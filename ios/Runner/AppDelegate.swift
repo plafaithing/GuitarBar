@@ -3,11 +3,13 @@ import UIKit
 import PhotosUI
 import Vision
 import UniformTypeIdentifiers
+import AVFoundation
 
 // 阶段二原生能力（2026-12-22 用户定：全部写在本文件，不新建 Swift 文件、
 // 不手改 pbxproj）：
 //   guitarbar/ocr           available / recognize / recognizeLayout（Apple Vision）
 //   guitarbar/photo_picker  pickImages（PHPickerViewController，无需相册权限）
+//   guitarbar/audio_session activate（AVAudioSession，见下方注释）
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var photoPickResult: FlutterResult?
@@ -33,6 +35,34 @@ import UniformTypeIdentifiers
       .setMethodCallHandler { [weak self] call, result in
         self?.handlePhotoPicker(call, result)
       }
+    FlutterMethodChannel(name: "guitarbar/audio_session", binaryMessenger: messenger)
+      .setMethodCallHandler { call, result in
+        AppDelegate.handleAudioSession(call, result)
+      }
+  }
+
+  // MARK: - 音频会话（AVAudioSession）
+
+  /// 播放引擎把音频会话完全交给 App（不配类别、不激活），App 不配就全程无声
+  /// 且不报错；录音插件停止时还会把共享会话停掉。所以起播前由 Dart 显式调用
+  /// activate：没有采集在跑时配成播放类别并激活；采集进行中（recording=true）
+  /// 只激活、不改类别，避免打断麦克风。
+  private static func handleAudioSession(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    guard call.method == "activate" else {
+      result(FlutterMethodNotImplemented)
+      return
+    }
+    let recording = (call.arguments as? [String: Any])?["recording"] as? Bool ?? false
+    let session = AVAudioSession.sharedInstance()
+    do {
+      if !recording {
+        try session.setCategory(.playback, mode: .default, options: [])
+      }
+      try session.setActive(true)
+      result(nil)
+    } catch {
+      result(FlutterError(code: "audio_session", message: error.localizedDescription, details: nil))
+    }
   }
 
   // MARK: - OCR（Vision）
