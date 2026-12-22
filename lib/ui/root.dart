@@ -9,6 +9,7 @@ import 'package:window_manager/window_manager.dart';
 
 import '../core/hard_exit.dart';
 import '../core/watchdog.dart';
+import '../audio/mic_pitch_stream.dart';
 import '../data/database.dart';
 import '../state/practice_timer.dart';
 import '../state/tuning_jump.dart';
@@ -27,7 +28,8 @@ class RootPage extends StatefulWidget {
   State<RootPage> createState() => _RootPageState();
 }
 
-class _RootPageState extends State<RootPage> with WindowListener {
+class _RootPageState extends State<RootPage>
+    with WindowListener, WidgetsBindingObserver {
   int _tab = 0;
   // 侧栏收起状态持久化到 settings 表（key: sidebarCollapsed，'1'/'0'）。
   bool _collapsed = false;
@@ -51,12 +53,31 @@ class _RootPageState extends State<RootPage> with WindowListener {
   @override
   void initState() {
     super.initState();
-    windowManager.addListener(this);
+    WidgetsBinding.instance.addObserver(this);
+    // 桌面窗口事件监听仅桌面端注册（iOS/iPadOS 没有 window_manager 窗口）。
+    if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
+      windowManager.addListener(this);
+    }
     _loadCollapsed();
     // 调弦直达：曲谱详情页发起会话（它会 pop 回主界面）→ 切到调音器页签。
     // 详情页 pop 与切页签之间隔一帧（pop 动画进行中页签先变会闪）。
     _jump = context.read<TuningJump>();
     _jump.addListener(_onJumpChanged);
+  }
+
+  /// 移动端切后台 / 锁屏 / 被系统回收：打卡落库（自动保存不丢时长）并
+  /// 释放调音器麦克风（避免后台占用）。桌面端窗口最小化/失焦不会触发
+  /// 这些状态，Windows 行为不变。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.paused &&
+        state != AppLifecycleState.hidden &&
+        state != AppLifecycleState.detached) {
+      return;
+    }
+    unawaited(PracticeTimer.I.stop(note: PracticeTimer.autoSaveNote)
+        .catchError((Object _) {}));
+    unawaited(MicPitchStream.I.stop().catchError((Object _) {}));
   }
 
   void _onJumpChanged() {
@@ -71,8 +92,11 @@ class _RootPageState extends State<RootPage> with WindowListener {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _jump.removeListener(_onJumpChanged);
-    windowManager.removeListener(this);
+    if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
+      windowManager.removeListener(this);
+    }
     super.dispose();
   }
 

@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show Process, ProcessStartMode;
+import 'dart:io' show Platform, Process, ProcessStartMode;
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -294,6 +294,8 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   /// 多半是系统的麦克风降噪或音频增强在处理琴声：提示用户去关掉。
   /// 已经在用原始信号通道时不提示（那条通道本来就绕过了系统处理）。
   void _checkMicInterference() {
+    // Windows 专属引导（系统麦克风降噪/音频增强提示）：其他平台无此问题。
+    if (!Platform.isWindows) return;
     if (_micHintDismissed || _showMicHint) return;
     final mic = MicPitchStream.I;
     if (mic.shortWakes >= 3 && mic.captureMode != 'wasapi-raw') {
@@ -304,6 +306,7 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   /// 打开系统的"声音"面板并直达"录制"页（参数 ,,1），让用户去关掉麦克风
   /// 的音频增强。打不开时静默（提示条本身还留着，不影响调音）。
   void _openSoundSettings() {
+    if (!Platform.isWindows) return;
     final injected = widget.openSoundSettings;
     if (injected != null) {
       injected();

@@ -1,4 +1,5 @@
 import 'dart:ffi' as ffi;
+import 'dart:io' show Platform, exit;
 
 /// 强制终止进程（2026-11-04 关闭卡死实锤修复）。
 ///
@@ -25,7 +26,10 @@ void _init() {
 }
 
 /// 无条件立即终止当前进程（exit code 0）。不返回。
+/// Windows 走 kernel32.TerminateProcess；其他平台（无 kernel32，也不存在
+/// 上述 DLL 钩子挂死问题）直接标准 exit(0)。
 void hardExit() {
+  if (!Platform.isWindows) exit(0);
   _init();
   _terminate!(_getCurrentProcess!(), 0);
 }

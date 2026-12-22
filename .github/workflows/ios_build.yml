@@ -1,0 +1,55 @@
+name: iOS Unsigned Build
+
+# 方案 A：Windows 开发机 + GitHub Actions macos-latest 云端出无签名 .ipa。
+# 产物 GuitarBar-iOS-unsigned.ipa 可在 Windows 用 Sideloadly / AltStore
+# 配合免费 Apple ID 签装到 iPad Pro（7 天需重签，覆盖安装不丢数据）。
+on:
+  # 手动一键构建（省 Actions 配额）。
+  workflow_dispatch:
+  # 打版本标签时自动出包。
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.8'
+          channel: stable
+          cache: true
+
+      - name: Show Flutter version
+        run: flutter --version
+
+      # 工程保持 flutter create 模板原样（不手改 pbxproj）；插件无 Package.swift
+      # 时工具自动回退 CocoaPods（ios/Podfile 已入库）。
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Build iOS (release, no codesign)
+        run: flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          rm -f GuitarBar-iOS-unsigned.ipa
+          zip -r -q GuitarBar-iOS-unsigned.ipa Payload
+          ls -lh GuitarBar-iOS-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GuitarBar-iOS-unsigned
+          path: GuitarBar-iOS-unsigned.ipa
+          if-no-files-found: error
