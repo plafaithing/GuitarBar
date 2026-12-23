@@ -17,7 +17,6 @@ import 'package:guitarbar/audio/sample_player.dart';
 import 'package:guitarbar/audio/play_metronome.dart';
 import 'package:guitarbar/audio/score_player.dart';
 import 'package:guitarbar/audio/sound_engine.dart';
-import 'package:guitarbar/core/music/note.dart';
 import 'package:guitarbar/core/score/practice_state.dart';
 import 'package:guitarbar/core/score/score_files.dart';
 import 'package:guitarbar/core/score/score_ir.dart';
@@ -2252,13 +2251,11 @@ void main() {
     await tester.tap(find.text('新建'));
     await tester.pumpAndSettle();
     // 编辑器：命名；默认音高与 Standard 相同会被查重拦下，
-    // 把 6 弦（最上一行下拉）E2 改成 F2。最上一行保证在滚动视口内。
+    // 新建时默认选中 6 弦，点音名键盘 F 把 E2 改成 F2。
     // .last：参数卡里还有一个 BPM 输入框，编辑器叠在最上层。
     await tester.enterText(find.byType(TextField).last, '我的调弦');
     await tester.pump();
-    await tester.tap(find.byType(DropdownButtonFormField<Note>).first);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('F2').last);
+    await tester.tap(find.byKey(const ValueKey('piano-F')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
@@ -2268,6 +2265,43 @@ void main() {
     expect(row.tuning, 'F2,A2,D3,G3,B3,E4');
     expect(tuning.custom.map((t) => t.name), contains('我的调弦'));
     expect(find.text('我的调弦'), findsOneWidget);
+  });
+
+  testWidgets('参数卡调弦面板：从曲谱详情新建后取消，无副作用', (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    final tmp = Directory.systemTemp.createTempSync('scoredetail');
+    final tuning = TuningState(db);
+    await tuning.load();
+    addTearDown(() {
+      tmp.deleteSync(recursive: true);
+      db.close();
+    });
+    final id = await insertPdfRow(db, tmp);
+    await pumpDetail(tester, db, tmp, id, tuning: tuning);
+    await tester.pumpAndSettle();
+    final before =
+        (await (db.select(db.scores)..where((s) => s.id.equals(id))).getSingle())
+            .tuning;
+    await tester.tap(find.byKey(const Key('pill-tuning')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('meta-tuning-dd')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('新建'));
+    await tester.pumpAndSettle();
+    // 改了名称和第 6 弦，然后取消。
+    await tester.enterText(find.byType(TextField).last, '临时调弦');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('piano-F')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    // 编辑器已关；没有新增自定义调弦，曲谱调弦没被改。
+    expect(find.text('新建调弦'), findsNothing);
+    expect(find.text('临时调弦'), findsNothing);
+    expect(tuning.custom, isEmpty);
+    final row =
+        await (db.select(db.scores)..where((s) => s.id.equals(id))).getSingle();
+    expect(row.tuning, before);
   });
 
   testWidgets('参数卡"去调音器照着调"：PDF 曲谱调弦带入调音器会话', (tester) async {

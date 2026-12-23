@@ -6,7 +6,6 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:guitarbar/core/music/note.dart';
 import 'package:guitarbar/core/score/score_files.dart';
 import 'package:guitarbar/core/score/score_ir.dart';
 import 'package:guitarbar/core/score/score_repository.dart';
@@ -262,18 +261,10 @@ void main() {
     await tester.tap(find.byTooltip('新建自定义调弦'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), '我手动存的');
-    // 默认 E2 A2 D3 G3 B3 E4：最后一行（1 弦）E4 → F#4 即与暂存一致。
-    final dropdowns = find.byType(DropdownButtonFormField<Note>);
-    await tester.ensureVisible(dropdowns.at(5));
+    // 默认 E2 A2 D3 G3 B3 E4：选中 1 弦把 E4 改成 F#4 即与暂存一致。
+    await tester.tap(find.byKey(const ValueKey('string-1')));
     await tester.pumpAndSettle();
-    await tester.tap(dropdowns.at(5));
-    await tester.pumpAndSettle();
-    var guard = 0;
-    while (find.text('F#4').evaluate().isEmpty && guard++ < 12) {
-      await tester.drag(find.byType(Scrollable).last, const Offset(0, -180));
-      await tester.pumpAndSettle();
-    }
-    await tester.tap(find.text('F#4').last);
+    await tester.tap(find.byKey(const ValueKey('piano-F#')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
@@ -415,28 +406,17 @@ void main() {
     expect(find.text('给它换个名字'), findsOneWidget,
         reason: '编辑态 hint（复核发现的文案错位）');
 
-    // 改 3 根弦（每行一个下拉）：第 1 行 D2→E2、第 5 行 A3→B3、第 6 行 D4→F#4。
-    final dropdowns = find.byType(DropdownButtonFormField<Note>);
-    Future<void> pick(int row, String name) async {
-      // 编辑器在 Dialog 的滚动区内：先把目标行滚进可视区再点。
-      await tester.ensureVisible(dropdowns.at(row));
+    // 改 3 根弦（音名键盘逐弦输入）：第 1 弦 D4→F#4、第 2 弦 A3→B3、
+    // 第 6 弦 D2→E2。
+    Future<void> pick(int stringNumber, String keyId) async {
+      await tester.tap(find.byKey(ValueKey('string-$stringNumber')));
       await tester.pumpAndSettle();
-      await tester.tap(dropdowns.at(row));
-      await tester.pumpAndSettle();
-      // 下拉菜单（音高 MIDI 28~88 共 61 项）只渲染可视项：目标不在
-      // 可视区时在菜单里滚动直到它出现。
-      var guard = 0;
-      while (find.text(name).evaluate().isEmpty && guard++ < 12) {
-        await tester.drag(
-            find.byType(Scrollable).last, const Offset(0, -180));
-        await tester.pumpAndSettle();
-      }
-      await tester.tap(find.text(name).last);
+      await tester.tap(find.byKey(ValueKey('piano-$keyId')));
       await tester.pumpAndSettle();
     }
-    await pick(0, 'E2');
-    await pick(4, 'B3');
-    await pick(5, 'F#4');
+    await pick(1, 'F#');
+    await pick(2, 'B');
+    await pick(6, 'E');
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
 
