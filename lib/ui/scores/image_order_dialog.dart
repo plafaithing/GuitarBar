@@ -5,8 +5,9 @@ import 'package:path/path.dart' as p;
 
 import '../theme.dart';
 
-/// 图片/页面排序对话框：ReorderableListView 拖拽调整顺序，缩略图可点开
-/// 大图预览（左右切换）；返回确认后的顺序，取消返回 null。
+/// 图片排序对话框：按住行拖拽调整顺序（与 Windows 导入时的排序对话框
+/// 同一套方案，2026-11-07 用户定：不要上/下移按钮），点缩略图弹大图预览
+/// （左右切换）；返回确认后的顺序，取消返回 null。
 class ImageOrderDialog extends StatefulWidget {
   const ImageOrderDialog({
     super.key,
@@ -29,13 +30,6 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
         context: context,
         builder: (_) => _ImagePreviewDialog(files: _files, initialIndex: index),
       );
-
-  void _move(int from, int to) {
-    setState(() {
-      final f = _files.removeAt(from);
-      _files.insert(to, f);
-    });
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -81,8 +75,9 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
                   const SizedBox(width: 6),
                   GestureDetector(
                     key: ValueKey('image-order-thumb-$i'),
+                    // 只留点按预览：长按留给整行拖拽（触屏默认长按起拖），
+                    // 否则缩略图会把拖拽手势抢走。
                     onTap: () => _preview(i),
-                    onLongPress: () => _preview(i),
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(4),
                       child: Image.file(f,
@@ -102,23 +97,6 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 13, color: pal.ink)),
-              // 触屏上长按拖拽容易被缩略图的预览手势抢走，给显式的调序按钮。
-              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                IconButton(
-                    key: ValueKey('image-order-up-$i'),
-                    tooltip: '上移',
-                    icon: Icon(Icons.keyboard_arrow_up, color: pal.ink),
-                    onPressed: i > 0 ? () => _move(i, i - 1) : null),
-                IconButton(
-                    key: ValueKey('image-order-down-$i'),
-                    tooltip: '下移',
-                    icon: Icon(Icons.keyboard_arrow_down, color: pal.ink),
-                    onPressed:
-                        i < _files.length - 1 ? () => _move(i, i + 1) : null),
-                // 桌面端默认拖拽柄叠在条目右端（宽 24、距边 8），让出位置
-                // 免得盖住「下移」的命中区。
-                const SizedBox(width: 16),
-              ]),
             );
           },
         ),

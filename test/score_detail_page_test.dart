@@ -1979,7 +1979,7 @@ void main() {
     expect(find.byKey(const Key('immersive-play-ball')), findsOneWidget);
   });
 
-  testWidgets('沉浸圆球：拖动跟随并停在原位，拖出屏幕夹在可见范围；拖动不展开、轻点展开',
+  testWidgets('沉浸圆球：只在底部横向拖，向内过 22% 行程换到对侧角，否则弹回；拖动不展开、轻点展开',
       (tester) async {
     final db = AppDatabase(NativeDatabase.memory());
     addTearDown(db.close);
@@ -1991,48 +1991,48 @@ void main() {
     expect(r0.right, closeTo(800 - 16, 0.5));
     expect(r0.bottom, closeTo(600 - 16, 0.5));
 
-    // 触摸拖动：跟随移动并停在原位，不展开播放条。
+    // 触摸拖动：竖直方向不动；横向没拖够（< 22% 行程）弹回原角，不展开。
     final g = await tester.startGesture(r0.center);
-    await g.moveBy(const Offset(-200, -150));
+    await g.moveBy(const Offset(-60, -150));
     await tester.pump();
+    final mid = tester.getRect(ball);
+    expect(mid.center.dx, closeTo(r0.center.dx - 60, 1.0));
+    expect(mid.center.dy, closeTo(r0.center.dy, 1.0), reason: '只横向移动');
     await g.up();
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('playbar-rec')), findsNothing,
         reason: '拖动不误触展开');
-    expect(find.byKey(const Key('immersive-play-ball')), findsOneWidget);
-    final r1 = tester.getRect(ball);
-    expect(r1.center.dx, closeTo(r0.center.dx - 200, 1.0));
-    expect(r1.center.dy, closeTo(r0.center.dy - 150, 1.0));
+    expect(tester.getRect(ball).right, closeTo(800 - 16, 0.5));
 
-    // 拖出屏幕：夹在安全边距内。
-    final g2 = await tester.startGesture(r1.center);
-    await g2.moveBy(const Offset(-2000, -2000));
+    // 向内拖过 22% 行程 → 换到左下角。
+    final g2 = await tester.startGesture(tester.getCenter(ball));
+    await g2.moveBy(const Offset(-200, 0));
     await tester.pump();
     await g2.up();
     await tester.pumpAndSettle();
     final r2 = tester.getRect(ball);
     expect(r2.left, closeTo(16, 0.5));
-    expect(r2.top, closeTo(16, 0.5));
+    expect(r2.bottom, closeTo(600 - 16, 0.5));
 
-    // 轻点仍展开；展开后播放条回到正常停靠位（右下）。
+    // 轻点仍展开；展开后播放条停在新的角（左下）。
     await tester.tap(ball);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('playbar-rec')), findsOneWidget);
     expect(
-      tester.getRect(find.byKey(const Key('playbar-island'))).right,
-      closeTo(800 - 16, 0.5),
+      tester.getRect(find.byKey(const Key('playbar-island'))).left,
+      closeTo(16, 0.5),
     );
 
-    // 外推收起：圆球保留在拖到的位置（左上）。
-    await tester.drag(find.byIcon(Icons.drag_indicator), const Offset(80, 0));
+    // 外推收起：圆球回到左下角。
+    await tester.drag(find.byIcon(Icons.drag_indicator), const Offset(-80, 0));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('immersive-play-ball')), findsOneWidget);
     final r3 = tester.getRect(ball);
     expect(r3.left, closeTo(16, 0.5));
-    expect(r3.top, closeTo(16, 0.5));
+    expect(r3.bottom, closeTo(600 - 16, 0.5));
   });
 
-  testWidgets('沉浸圆球：鼠标拖动同样生效且不展开；鼠标轻点仍展开',
+  testWidgets('沉浸圆球：鼠标拖动同样横向换角且不展开；鼠标轻点仍展开',
       (tester) async {
     final db = AppDatabase(NativeDatabase.memory());
     addTearDown(db.close);
@@ -2040,15 +2040,14 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
     await tester.pumpAndSettle();
     final ball = find.byKey(const Key('immersive-play-ball'));
-    final r0 = tester.getRect(ball);
-    await tester.drag(ball, const Offset(-120, -100),
+    await tester.drag(ball, const Offset(-200, -100),
         kind: PointerDeviceKind.mouse);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('playbar-rec')), findsNothing,
         reason: '鼠标拖动不误触展开');
     final r1 = tester.getRect(ball);
-    expect(r1.center.dx, closeTo(r0.center.dx - 120, 1.0));
-    expect(r1.center.dy, closeTo(r0.center.dy - 100, 1.0));
+    expect(r1.left, closeTo(16, 0.5));
+    expect(r1.bottom, closeTo(600 - 16, 0.5));
     // 鼠标按下微抖 4px 仍算点击。
     final click = await tester.startGesture(tester.getCenter(ball),
         kind: PointerDeviceKind.mouse);

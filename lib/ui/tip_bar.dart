@@ -168,7 +168,6 @@ class _TipCapsuleState extends State<_TipCapsule>
               decoration: BoxDecoration(
                 color: pal.panel,
                 borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: pal.border),
               ),
               child: DefaultTextStyle.merge(
                 style: TextStyle(color: pal.ink, fontSize: 14),

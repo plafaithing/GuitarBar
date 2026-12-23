@@ -50,7 +50,8 @@ String? _parseTuning(String window, Map<String, String> knownTunings) {
     for (final e in knownTunings.entries) e.key.trim(): e.value,
   };
   final preset = _matchPreset(window, knownTunings);
-  final six = _matchSixNotes(window);
+  // 先按原文匹配（保持原有行为）；原文认不到时才展开连写串再试。
+  final six = _matchSixNotes(window) ?? _matchSixNotes(_expandGluedSix(window));
   // 优先级（2026-12-14 走查缺陷 6b）：带八度/括号的显式六音串最具体；
   // 其余情况预设名压过裸六字母序列（正文顺带出现的音名序列不抢明确
   // 标注的预设名）；只认到裸序列（有语境词佐证）时最后兜底。
@@ -361,6 +362,28 @@ bool _presetContextOk(String window, int start, int end, int gap) {
   return null;
 }
 
+/// 连写六音串展开：iPad 的 Vision 会把调弦音名连写、♯ 认成 `*`
+/// （2026-12-23 真机实测："Tuning （6-1） DAD F*BD Capo 3"）。把靠近调弦
+/// 语境词的连写串展开成空格分隔的写法，再走原有的六音串匹配。
+/// 只认大写音名、整段恰好 6 个音——连写没有分隔，误判风险高于空格写法，
+/// 所以必须靠近语境词。
+String _expandGluedSix(String window) {
+  final re = RegExp(
+      '(?<![A-Za-z0-9])([A-G][#♯＃*b♭]?\\d?(?:[ \\t,/]*[A-G][#♯＃*b♭]?\\d?){5})'
+      '(?![A-Za-z0-9])');
+  return window.replaceAllMapped(re, (m) {
+    if (_ctxGap(window, m.start, m.end) > _ctxNearLimit) return m.group(0)!;
+    return RegExp('[A-G][#♯＃*b♭]?\\d?')
+        .allMatches(m.group(1)!)
+        .map((x) => x
+            .group(0)!
+            .replaceAll('♯', '#')
+            .replaceAll('＃', '#')
+            .replaceAll('*', '#'))
+        .join(' ');
+  });
+}
+
 /// 缺八度的最低音弦的八度：不高于标准最低音 E2（midi 40），取 ≤40 的
 /// 最大候选（返回八度号）。
 int _lowestOctaveFor(int pc) => (40 - (40 - pc) % 12) ~/ 12 - 1;
@@ -464,16 +487,17 @@ int? _parseCapo(String window) {
 
 // "BPM 96" / "BPM: 96" / "Tempo 108" / "♩=96" / "♩ = 96" / "q = 96"。
 // ♩ 是四分音符符号 U+2669；字母 q 需要前面不是别的字母（防止 "Torq=96"）。
+// • 是 iPad 的 Vision 把 ♩ 认成的符号（2026-12-23「陽」实测 "•= 76"）。
 final _bpmRe = RegExp(
     '(?<![A-Za-z])(?:bpm|tempo)(?![A-Za-z])[ \\t]*[:：]?[ \\t]*(\\d+)'
-    '|(?<![A-Za-z])[q♩][ \\t]*=[ \\t]*(\\d+)',
+    '|(?<![A-Za-z])[q♩•][ \\t]*=[ \\t]*(\\d+)',
     caseSensitive: false);
 
 // OCR 把 ♩ 符号认丢后的整行 "= 76"（2026-12-15「陽」实测：系统 OCR
 // 输出单独一行 "= 76"，符号本身不出现）。整行只有可选音符字母 + 等号 +
 // 数字才算——谱面里的指法/和弦行不会是这个形状。
 final _bpmEqLineRe = RegExp(
-    r'^[ \t]*[♩qJjQ]?[ \t]*[=＝][ \t]*(\d{1,3})[ \t]*$',
+    r'^[ \t]*[♩qJjQ•]?[ \t]*[=＝][ \t]*(\d{1,3})[ \t]*$',
     multiLine: true);
 
 // 速度表情词：制谱软件常写 "Freely ♩=75"。OCR 可能把 "♩ =" 整个认丢

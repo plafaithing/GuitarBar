@@ -162,6 +162,39 @@ void main() {
     });
   });
 
+  group('连写六音串（2026-12-23 iPad Vision 实测）', () {
+    test('Tuning （6-1） DAD F*BD Capo 3：连写 + * 当升号', () {
+      // iPad 上 Vision 的原始输出：音名连写、♯ 认成 *、♩ 认成 •。
+      final m = parsePdfMeta(
+          '陽\nComposed & transcribed by Yemin Wang\n'
+          'Tuning （6-1） DAD F*BD Capo 3\n•= 76\nAA1',
+          knownTunings: knownTunings);
+      expect(m?.tuning, 'D2,A2,D3,F#3,B3,D4');
+      expect(m?.capo, 3);
+      expect(m?.bpm, 76);
+    });
+
+    test('整段连写也认', () {
+      expect(
+          parsePdfMeta('Tuning: DADF#BD', knownTunings: knownTunings)?.tuning,
+          'D2,A2,D3,F#3,B3,D4');
+    });
+
+    test('离语境词远的连写词不认（防误判）', () {
+      expect(
+          parsePdfMeta('Tuning: nothing here\nThe word FACADE is far away',
+                  knownTunings: knownTunings)
+              ?.tuning,
+          isNull);
+    });
+
+    test('不是恰好 6 个音的连写不认', () {
+      expect(
+          parsePdfMeta('Tuning: DADF#BDE', knownTunings: knownTunings)?.tuning,
+          isNull);
+    });
+  });
+
   group('变调夹', () {
     test('Capo 2', () {
       expect(parsePdfMeta('Capo 2', knownTunings: knownTunings)?.capo, 2);

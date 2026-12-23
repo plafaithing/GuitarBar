@@ -251,30 +251,44 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
   /// 展开为正常播放条；点岛身"收起"钮或退出沉浸回到圆球。
   bool _immersiveBarExpanded = false;
 
-  /// 沉浸态圆球拖动后的位置（相对页面 body 左上角；null = 默认停靠角）。
-  /// 本次运行内记忆：展开再收起仍回到拖到的位置。
-  Offset? _ballPos;
+  /// 沉浸态圆球拖拽中的水平位移（相对停靠位，右为正；不拖时为 0）。
+  /// 圆球与播放条同一套拖拽逻辑（2026-12-23 用户定）：只在底部横向移动，
+  /// 松手吸到左下 / 右下角，不留中间位置。
+  double _ballDx = 0;
+  bool _ballDragging = false;
   static const double _ballSize = 48;
   static const double _ballMargin = 16;
 
-  Offset _clampBallPos(Offset pos, Size size, EdgeInsets pad) {
-    final minX = _ballMargin + pad.left;
-    final maxX =
-        math.max(minX, size.width - _ballSize - _ballMargin - pad.right);
-    final minY = _ballMargin + pad.top;
-    final maxY =
-        math.max(minY, size.height - _ballSize - _ballMargin - pad.bottom);
-    return Offset(pos.dx.clamp(minX, maxX), pos.dy.clamp(minY, maxY));
+  /// 圆球在两个停靠角之间的总行程。
+  double _ballTravel(Size size, EdgeInsets pad) {
+    final left = _ballMargin + pad.left;
+    final right = size.width - _ballSize - _ballMargin - pad.right;
+    return math.max(1.0, right - left);
   }
 
   Offset _ballPosition(Size size, EdgeInsets pad) {
-    final stored = _ballPos;
-    if (stored != null) return _clampBallPos(stored, size, pad);
-    final left = _corner == PlayBarCorner.left
-        ? _ballMargin
-        : size.width - _ballSize - _ballMargin;
-    return _clampBallPos(
-        Offset(left, size.height - _ballSize - _ballMargin), size, pad);
+    final left = _ballMargin + pad.left;
+    final x =
+        _corner == PlayBarCorner.left ? left : left + _ballTravel(size, pad);
+    return Offset(
+        x + _ballDx, size.height - _ballSize - _ballMargin - pad.bottom);
+  }
+
+  /// 圆球松手：向内拖过 22% 行程或甩速 >350 换到对侧，否则弹回原侧
+  /// （与播放条岛身同一套判定）。
+  void _onBallDragEnd(DragEndDetails d, Size size, EdgeInsets pad) {
+    final right = _corner == PlayBarCorner.right;
+    final inward = right ? -_ballDx : _ballDx;
+    final inVel =
+        right ? -(d.primaryVelocity ?? 0) : (d.primaryVelocity ?? 0);
+    final switchSide = inward > 0.22 * _ballTravel(size, pad) || inVel > 350;
+    setState(() {
+      _ballDragging = false;
+      _ballDx = 0;
+    });
+    if (switchSide) {
+      _setCorner(right ? PlayBarCorner.left : PlayBarCorner.right);
+    }
   }
 
   /// 鼠标悬停 / 按住拖拽播放条浮层（PlayBar 上报）：期间暂停自动缩回。
@@ -3108,7 +3122,8 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
           // PDF/图片谱顶栏胶囊（V1.4 3.3 第 1 条）：调弦+Capo 与 BPM
           // 节拍器开关，放在"打开链接/编辑备注"图标左侧；GTP 谱不加。
           if (_row != null && _isSheetSource) ...[
-            if ((_pages?.length ?? 0) >= 2) ...[
+            // 页面排序只对图片谱：PDF 不需要调序（2026-12-23 用户定）。
+            if (_row?.sourceType == 'image' && (_pages?.length ?? 0) >= 2) ...[
               IconButton(
                   key: const Key('detail-reorder-pages'),
                   tooltip: '页面排序',
@@ -3353,7 +3368,11 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
                                 return SizedBox.fromSize(
                                   size: size,
                                   child: Stack(children: [
-                                    Positioned(
+                                    AnimatedPositioned(
+                                      duration: _ballDragging
+                                          ? Duration.zero
+                                          : const Duration(milliseconds: 220),
+                                      curve: Curves.easeOutCubic,
                                       left: pos.dx,
                                       top: pos.dy,
                                       child: _immersivePlayBall(size, pad),
@@ -3558,13 +3577,13 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
                 () => _BallDragRecognizer(),
                 (g) => g
                   ..dragStartBehavior = DragStartBehavior.down
-                  ..onStart = ((_) => setState(
-                      () => _ballPos = _ballPosition(size, pad)))
+                  ..onStart = ((_) => setState(() => _ballDragging = true))
                   ..onUpdate = ((d) {
-                    final cur = _ballPosition(size, pad);
-                    setState(() => _ballPos =
-                        _clampBallPos(cur + d.delta, size, pad));
-                  }),
+                    final max = _ballTravel(size, pad);
+                    setState(
+                        () => _ballDx = (_ballDx + d.delta.dx).clamp(-max, max));
+                  })
+                  ..onEnd = ((d) => _onBallDragEnd(d, size, pad)),
               ),
               TapGestureRecognizer:
                   GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
