@@ -115,6 +115,19 @@ void main() {
     expect(find.text('出错了'), findsNothing);
   });
 
+  testWidgets('胶囊文字不继承 MaterialApp 的兜底样式（加粗 + 黄色双下划线）',
+      (tester) async {
+    await tester.pumpWidget(app());
+    await tester.tap(find.text('短句'));
+    await tester.pumpAndSettle();
+    final style =
+        DefaultTextStyle.of(tester.element(find.text('已保存'))).style;
+    expect(style.decoration, isNull, reason: '不应带下划线');
+    expect(style.fontWeight, isNull, reason: '不应加粗');
+    expect(style.fontFamily, isNull, reason: '不应是等宽字体');
+    expect(style.color, isNot(const Color(0xD0FF0000)), reason: '不应是兜底红');
+  });
+
   testWidgets('没有顶栏时落在状态栏下方', (tester) async {
     await tester.pumpWidget(app(withAppBar: false));
     await tester.tap(find.text('短句'));

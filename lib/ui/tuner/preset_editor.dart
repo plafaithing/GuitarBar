@@ -101,11 +101,23 @@ class PresetEditor extends StatefulWidget {
 }
 
 class _PresetEditorState extends State<PresetEditor> {
-  static final List<Note> _allNotes = [for (var m = 28; m <= 88; m++) Note(m)];
+  // 标准调弦各弦（6 弦 → 1 弦）的 midi：E2 A2 D3 G3 B3 E4。
+  static const _stdMidi = [40, 45, 50, 55, 59, 64];
 
   late final TextEditingController _name;
   late final List<Note> _picked;
   String? _nameError;
+
+  /// 每根弦的可选音高：标准调弦同一根弦的 −6 ~ +5 个半音（每种音名恰好
+  /// 一个），与"没写八度时取离标准调弦最近的同音名、一样近取低"同一条
+  /// 口径（2026-12-23 用户定：各弦可选项有范围且不同）。已有调弦的音高
+  /// 超出范围时保留原值可选，免得编辑时被悄悄改掉。
+  List<Note> _optionsFor(int i) {
+    final lo = _stdMidi[i] - 6;
+    final out = [for (var m = lo; m < lo + 12; m++) Note(m)];
+    if (!out.contains(_picked[i])) out.add(_picked[i]);
+    return out;
+  }
 
   @override
   void initState() {
@@ -358,7 +370,7 @@ class _PresetEditorState extends State<PresetEditor> {
               FontFeature.tabularFigures()
             ]),
             items: [
-              for (final n in _allNotes)
+              for (final n in _optionsFor(i))
                 DropdownMenuItem(value: n, child: Text(n.name)),
             ],
             onChanged: (n) => setState(() {

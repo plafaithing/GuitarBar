@@ -552,16 +552,26 @@ class _ScoresPageState extends State<ScoresPage> {
                 itemCount: paths.length,
                 separatorBuilder: (_, _) => const SizedBox(height: 10),
                 itemBuilder: (_, i) => Row(children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(4),
-                    child: Image.file(File(paths[i]),
-                        width: 44,
-                        height: 44,
-                        fit: BoxFit.cover,
-                        cacheWidth: 88,
-                        errorBuilder: (_, _, _) => Icon(
-                            Icons.broken_image_outlined,
-                            color: pal.muted)),
+                  // 缩略图太小认不出是哪张：点一下弹大图预览（可左右切换）。
+                  GestureDetector(
+                    key: ValueKey('image-title-thumb-$i'),
+                    onTap: () => showDialog<void>(
+                      context: ctx,
+                      builder: (_) => ImagePreviewDialog(
+                          files: [for (final pth in paths) File(pth)],
+                          initialIndex: i),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: Image.file(File(paths[i]),
+                          width: 56,
+                          height: 56,
+                          fit: BoxFit.cover,
+                          cacheWidth: 112,
+                          errorBuilder: (_, _, _) => Icon(
+                              Icons.broken_image_outlined,
+                              color: pal.muted)),
+                    ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(

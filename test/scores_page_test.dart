@@ -7,6 +7,7 @@ import 'package:flutter/gestures.dart' show PointerDeviceKind, kSecondaryButton;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:guitarbar/main.dart' show applyUiScale;
 import 'package:guitarbar/core/score/score_files.dart';
 import 'package:guitarbar/core/score/score_repository.dart';
 import 'package:guitarbar/data/database.dart';
@@ -1236,6 +1237,53 @@ void main() {
     await tester.tap(find.text('以此顺序导入（2 张）'));
     await tester.pumpAndSettle();
     expect(result, [b, a]);
+  });
+
+  testWidgets('界面缩放 115% 下拖拽：替身与未拖动的行横向对齐（不错位）',
+      (tester) async {
+    // iPad 默认 115%：框架的拖拽替身把"指针全局坐标"与"列表项本地坐标"
+    // 直接相减，缩放下替身会整体偏出（2026-12-23 真机截图：右移约 120pt）。
+    tester.view.physicalSize = const Size(1038, 760);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final (_, tmp) = makeEnv();
+    final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4'
+        '2mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
+    final files = [
+      for (final n in ['a', 'b', 'c'])
+        File(p.join(tmp.path, '$n.png'))..writeAsBytesSync(png)
+    ];
+    await tester.pumpWidget(MaterialApp(
+      theme: GuitarBarTheme.light(),
+      builder: (context, child) => applyUiScale(context, child, 1.15),
+      home: Scaffold(
+        body: Builder(
+          builder: (ctx) => TextButton(
+            onPressed: () => showDialog<void>(
+                context: ctx, builder: (_) => ImageOrderDialog(files: files)),
+            child: const Text('打开排序'),
+          ),
+        ),
+      ),
+    ));
+    await tester.tap(find.text('打开排序'));
+    await tester.pumpAndSettle();
+
+    final g = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey('image-order-handle-0'))));
+    for (var i = 0; i < 3; i++) {
+      await g.moveBy(const Offset(0, 20));
+      await tester.pump();
+    }
+    // 被拖的那一行（替身）与未拖动的行横向对齐。
+    final dragged =
+        tester.getRect(find.byKey(const ValueKey('image-order-thumb-0')).last);
+    final other = tester.getRect(find.byKey(const ValueKey('image-order-thumb-2')));
+    expect(dragged.left, closeTo(other.left, 1.0));
+    await g.up();
+    await tester.pumpAndSettle();
   });
 
   test('批量导入失败原因翻译成人话', () {

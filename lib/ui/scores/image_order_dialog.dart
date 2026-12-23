@@ -25,9 +25,64 @@ class ImageOrderDialog extends StatefulWidget {
 class _ImageOrderDialogState extends State<ImageOrderDialog> {
   late final List<File> _files = List.of(widget.files);
 
+  /// 拖拽中的指针位置（全局；横向取按下时的值——竖向列表的替身本来就不
+  /// 跟横向移动）；松手置空。
+  final ValueNotifier<Offset?> _pointer = ValueNotifier<Offset?>(null);
+  double _downX = 0;
+  double _dragScale = 1.0;
+  Offset _overlayOrigin = Offset.zero;
+
+  @override
+  void dispose() {
+    _pointer.dispose();
+    super.dispose();
+  }
+
+  void _onHandleDown(PointerDownEvent e) {
+    final box = context.findRenderObject() as RenderBox?;
+    _dragScale = box?.getTransformTo(null).getMaxScaleOnAxis() ?? 1.0;
+    final overlayBox =
+        Overlay.of(context).context.findRenderObject() as RenderBox?;
+    _overlayOrigin = overlayBox?.localToGlobal(Offset.zero) ?? Offset.zero;
+    _downX = e.position.dx;
+    _pointer.value = e.position;
+  }
+
+  /// 拖拽替身的位置补偿。框架用"指针全局坐标 − 列表项本地坐标
+  /// （globalToLocal 的结果）"定位替身，界面缩放（Transform.scale）下两者
+  /// 单位不同，替身整体偏出 (1 − 1/缩放) × 指针位置（2026-12-23 真机截图：
+  /// 整行右移约 120pt）。这里按同一公式反向平移回去；100% 时不动。
+  /// 外层保留框架默认的 Material 抬升（自定义 proxyDecorator 会顶掉它，
+  /// 替身里的 ListTile 没有 Material 祖先会报错）。
+  Widget _proxy(Widget child, int index, Animation<double> animation) {
+    Widget result = child;
+    if (_dragScale != 1.0) {
+      result = ValueListenableBuilder<Offset?>(
+        valueListenable: _pointer,
+        builder: (_, pos, _) {
+          if (pos == null) return child;
+          final k = 1 - 1 / _dragScale;
+          return Transform.translate(
+            offset: Offset(-k * (_downX - _overlayOrigin.dx),
+                -k * (pos.dy - _overlayOrigin.dy)),
+            child: child,
+          );
+        },
+      );
+    }
+    return AnimatedBuilder(
+      animation: animation,
+      builder: (_, c) => Material(
+        elevation: 6 * Curves.easeInOut.transform(animation.value),
+        child: c,
+      ),
+      child: result,
+    );
+  }
+
   Future<void> _preview(int index) => showDialog<void>(
         context: context,
-        builder: (_) => _ImagePreviewDialog(files: _files, initialIndex: index),
+        builder: (_) => ImagePreviewDialog(files: _files, initialIndex: index),
       );
 
   @override
@@ -44,6 +99,7 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
           // 不用默认拖拽柄（桌面是整行可拖、触屏是长按整行，两端不一致）：
           // 行右侧放一枚显式拖拽柄，按住它上下拖，所有设备同一套。
           buildDefaultDragHandles: false,
+          proxyDecorator: _proxy,
           // Flutter 3.47：onReorderItem 的 newIndex 已自动调整（无需
           // 手动 newIndex--，旧 onReorder 已弃用）。
           onReorderItem: (oldIndex, newIndex) {
@@ -98,12 +154,19 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 13, color: pal.ink)),
-              trailing: ReorderableDragStartListener(
-                key: ValueKey('image-order-handle-$i'),
-                index: i,
-                child: Padding(
-                  padding: const EdgeInsets.all(10),
-                  child: Icon(Icons.drag_indicator, color: pal.muted),
+              trailing: Listener(
+                onPointerDown: _onHandleDown,
+                onPointerMove: (e) =>
+                    _pointer.value = Offset(_downX, e.position.dy),
+                onPointerUp: (_) => _pointer.value = null,
+                onPointerCancel: (_) => _pointer.value = null,
+                child: ReorderableDragStartListener(
+                  key: ValueKey('image-order-handle-$i'),
+                  index: i,
+                  child: Padding(
+                    padding: const EdgeInsets.all(10),
+                    child: Icon(Icons.drag_indicator, color: pal.muted),
+                  ),
                 ),
               ),
             );
@@ -122,17 +185,18 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
   }
 }
 
-/// 排序对话框内的大图预览：左右切换上一张 / 下一张，右上角关闭。
-class _ImagePreviewDialog extends StatefulWidget {
-  const _ImagePreviewDialog({required this.files, required this.initialIndex});
+/// 大图预览：左右切换上一张 / 下一张，右上角关闭（排序对话框与图片命名
+/// 对话框共用）。
+class ImagePreviewDialog extends StatefulWidget {
+  const ImagePreviewDialog({super.key, required this.files, required this.initialIndex});
   final List<File> files;
   final int initialIndex;
 
   @override
-  State<_ImagePreviewDialog> createState() => _ImagePreviewDialogState();
+  State<ImagePreviewDialog> createState() => _ImagePreviewDialogState();
 }
 
-class _ImagePreviewDialogState extends State<_ImagePreviewDialog> {
+class _ImagePreviewDialogState extends State<ImagePreviewDialog> {
   late int _index = widget.initialIndex;
 
   @override

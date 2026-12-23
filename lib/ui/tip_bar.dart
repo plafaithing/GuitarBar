@@ -165,10 +165,12 @@ class _TipCapsuleState extends State<_TipCapsule>
               constraints:
                   BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width - 32),
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              // 只要文字：不要描边和底色（压在谱面上时它们的上下边缘看起来
-              // 就是两条线）。深色主题下给一圈暗晕，落在浅色谱面（柔光 /
-              // 原色档）上也能读；深色页面上看不出来。
-              child: DefaultTextStyle.merge(
+              // 只要文字：不要描边和底色。用 DefaultTextStyle 而不是 merge——
+              // MaterialApp 在根 Overlay 之上包了一层兜底样式（加粗、等宽
+              // 字体、黄色双下划线），merge 会把它继承进来（2026-12-23 真机
+              // 截图核对）。深色主题下给一圈暗晕，落在浅色谱面（柔光 / 原色
+              // 档）上也能读；深色页面上看不出来。
+              child: DefaultTextStyle(
                 style: TextStyle(
                   color: pal.ink,
                   fontSize: 14,
