@@ -170,8 +170,9 @@ class _ScoresPageState extends State<ScoresPage> {
 
   List<XTypeGroup> _scoreTypeGroups() => Platform.isIOS
       ? const [
+          // iOS 的"导入文件"只收 GTP/PDF：图片走照片 App（2026-12-23 用户定）。
           XTypeGroup(
-              label: '乐谱文件（GTP/PDF/图片）',
+              label: '乐谱文件（GTP/PDF）',
               uniformTypeIdentifiers: ['public.data'])
         ]
       : const [
@@ -228,7 +229,13 @@ class _ScoresPageState extends State<ScoresPage> {
     // 多选批量导入（2026-11-03 走查三件套）：单文件继续走原流程。
     final picked =
         await _pickFiles(_scoreTypeGroups(), initialDirectory: initialDir);
-    final files = _keepExts(picked, _scoreExts, '曲谱格式');
+    // iOS：图片走照片 App，这里只收 GTP/PDF。
+    final exts = Platform.isIOS
+        ? _scoreExts
+            .where((e) => !ScoreRepository.imageExts.contains(e))
+            .toList()
+        : _scoreExts;
+    final files = _keepExts(picked, exts, '曲谱格式');
     if (files.isEmpty || !mounted) return;
     // 目录记忆：取第一个文件所在文件夹（多选跨目录时以首个为准）。
     final firstDir = p.dirname(files.first.path);
@@ -438,37 +445,37 @@ class _ScoresPageState extends State<ScoresPage> {
     }
   }
 
-  /// iOS：单张图片导入为一份曲谱（曲名 OCR 预填，识别不出由用户填）。
-  Future<void> _importSingleImage() async {
+  /// iOS：从照片 App 选图片，**一张图一份曲谱**（可多选，2026-12-23 用户
+  /// 定：单张入口也要能批量）。曲名逐张 OCR 预填，识别不出的由用户在命名
+  /// 对话框里补。
+  Future<void> _importImagesAsScores() async {
     final repo = _repo;
     if (repo == null || _busy) return;
-    final photos = await pickImagesFromPhotos(multiple: false);
-    final String path;
+    final photos = await pickImagesFromPhotos(multiple: true);
+    final List<String> paths;
     if (photos != null) {
       if (photos.isEmpty || !mounted) return;
-      path = photos.first;
+      paths = photos;
     } else {
       final picked = await _pickFiles(_imageTypeGroups());
       final files = _keepExts(picked, ScoreRepository.imageExts, '图片格式');
       if (files.isEmpty || !mounted) return;
-      path = files.first.path;
+      paths = [for (final f in files) f.path];
     }
-    final suggested = await _ocrTitle(File(path));
-    if (!mounted) return;
-    if (suggested == null) _tip('未识别出曲名，请填写');
-    final title = await _askTitle(suggested ?? '');
-    if (title == null || title.trim().isEmpty || !mounted) return;
+    // 逐张识别曲名（每张一两秒）：识别期间给等待提示，按钮置灰。
     setState(() {
       _busy = true;
-      _batchProgress = '正在导入「${title.trim()}」…';
+      _batchProgress = '正在识别曲名…';
     });
+    final suggested = <String>[];
     try {
-      final score =
-          await repo.importScore(title: title.trim(), source: File(path));
-      await _reload();
-      await _showPrefillHint(repo, score.id);
-    } catch (e) {
-      _tip('导入失败：$e');
+      for (var i = 0; i < paths.length; i++) {
+        if (mounted) {
+          setState(() =>
+              _batchProgress = '正在识别曲名 ${i + 1}/${paths.length}…');
+        }
+        suggested.add(await _ocrTitle(File(paths[i])) ?? '');
+      }
     } finally {
       if (mounted) {
         setState(() {
@@ -477,6 +484,112 @@ class _ScoresPageState extends State<ScoresPage> {
         });
       }
     }
+    if (!mounted) return;
+    final titles = await _askImageTitles(paths, suggested);
+    if (titles == null || !mounted) return;
+    setState(() => _busy = true);
+    final failures = <(String, String)>[];
+    var okCount = 0;
+    try {
+      for (var i = 0; i < titles.length; i++) {
+        final title = titles[i].trim();
+        final name = p.basename(paths[i]);
+        if (title.isEmpty) {
+          failures.add((name, '未填写曲名'));
+          continue;
+        }
+        if (mounted) setState(() => _batchProgress = '正在导入「$title」…');
+        try {
+          final score =
+              await repo.importScore(title: title, source: File(paths[i]));
+          okCount++;
+          // 识别结果提示只在一张时给（多张逐条弹太吵）。
+          if (titles.length == 1) await _showPrefillHint(repo, score.id);
+        } catch (e) {
+          failures.add((name, friendlyImportError(e.toString())));
+        }
+      }
+      await _reload();
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _batchProgress = null;
+        });
+      }
+    }
+    if (!mounted) return;
+    // 单张且成功：上面已给识别结果提示，不再叠一条摘要。
+    if (titles.length == 1 && failures.isEmpty) return;
+    showTip(context,
+        Text(failures.isEmpty
+            ? '导入完成（$okCount 张图片）'
+            : '导入完成：成功 $okCount，失败 ${failures.length}'));
+    if (failures.isNotEmpty) await _showImportFailures(failures);
+  }
+
+  /// 一张图一份曲谱的命名确认：每行一张缩略图 + 曲名输入框（OCR 预填，
+  /// 识别不出的留空并提示）。取消返回 null。
+  Future<List<String>?> _askImageTitles(
+      List<String> paths, List<String> suggested) {
+    final pal = context.palette;
+    return showDialog<List<String>>(
+      context: context,
+      builder: (ctx) {
+        final ctrls = [
+          for (var i = 0; i < paths.length; i++)
+            TextEditingController(text: suggested[i])
+        ];
+        return AlertDialog(
+          title: Text('导入图片（${paths.length} 张）'),
+          content: SizedBox(
+            width: 460,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(ctx).height * 0.5),
+              child: ListView.separated(
+                shrinkWrap: true,
+                itemCount: paths.length,
+                separatorBuilder: (_, _) => const SizedBox(height: 10),
+                itemBuilder: (_, i) => Row(children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: Image.file(File(paths[i]),
+                        width: 44,
+                        height: 44,
+                        fit: BoxFit.cover,
+                        cacheWidth: 88,
+                        errorBuilder: (_, _, _) => Icon(
+                            Icons.broken_image_outlined,
+                            color: pal.muted)),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: TextField(
+                      key: ValueKey('image-title-$i'),
+                      controller: ctrls[i],
+                      decoration: InputDecoration(
+                        labelText: '曲名',
+                        hintText:
+                            suggested[i].isEmpty ? '未识别出曲名，请填写' : null,
+                      ),
+                    ),
+                  ),
+                ]),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+            FilledButton(
+                onPressed: () =>
+                    Navigator.pop(ctx, [for (final c in ctrls) c.text]),
+                child: Text('导入 ${paths.length} 张')),
+          ],
+        );
+      },
+    );
   }
 
   /// 批量导入图片合并为一个曲谱（2026-11-06 用户需求）。iOS 走照片 App
@@ -1004,8 +1117,9 @@ class _ScoresPageState extends State<ScoresPage> {
                         menuChildren: [
                           MenuItemButton(
                               onPressed: repo == null || _busy ? null : _importFile,
-                              child: const Text(
-                                  '导入文件（gtp/gp3/gp4/gp5/gpx/PDF/图片）')),
+                              child: Text(Platform.isIOS
+                                  ? '导入文件（gtp/gp3/gp4/gp5/gpx/PDF）'
+                                  : '导入文件（gtp/gp3/gp4/gp5/gpx/PDF/图片）')),
                           // iPad 不支持选文件夹：iOS 隐藏该入口，直接多选图片合并。
                           if (!Platform.isIOS)
                             MenuItemButton(
@@ -1016,13 +1130,14 @@ class _ScoresPageState extends State<ScoresPage> {
                           MenuItemButton(
                               onPressed: repo == null || _busy ? null : _importImageBatch,
                               child: const Text('批量导入图片（合并为一个曲谱）')),
-                          // iOS：照片 App 选单张，曲名 OCR 预填。
+                          // iOS：照片 App 选图，一张图一份曲谱（可多选），
+                          // 曲名 OCR 预填。
                           if (Platform.isIOS)
                             MenuItemButton(
                                 onPressed: repo == null || _busy
                                     ? null
-                                    : _importSingleImage,
-                                child: const Text('导入图片（单张，OCR 命名）')),
+                                    : _importImagesAsScores,
+                                child: const Text('导入图片（一张图一份曲谱）')),
                         ],
                         builder: (ctx, controller, child) => FilledButton.icon(
                           onPressed: _busy

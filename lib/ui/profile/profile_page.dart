@@ -813,17 +813,14 @@ class _ProfilePageState extends State<ProfilePage> {
   /// 与实时小样预览 + 是否允许曲谱页独立调节。
   Widget _darkScoreSettings(GuitarBarPalette p, ThemeSettingsState theme) {
     final pct = (theme.darkScoreSoftBrightness * 100).round();
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('暗色谱面默认效果',
-            style: TextStyle(
-                fontSize: 16, fontWeight: FontWeight.w500, color: p.ink)),
-        const SizedBox(height: 2),
-        Text('所有未单独覆盖（或关闭曲谱页调节开关）的 PDF/图片统一按此显示',
-            style: TextStyle(fontSize: 12, color: p.muted)),
-        const SizedBox(height: 8),
-        SingleChildScrollView(
+    return _CollapsibleSection(
+      id: 'dark-score',
+      title: '暗色谱面效果',
+      subtitle: '所有未单独覆盖（或关闭曲谱页调节开关）的 PDF/图片统一按此显示',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: SegmentedButton<DarkScoreTone>(
             key: const Key('dark-score-tone-seg'),
@@ -894,7 +891,8 @@ class _ProfilePageState extends State<ProfilePage> {
             onChanged: theme.setAllowPerScoreDarkTone,
           ),
         ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -918,28 +916,25 @@ class _ProfilePageState extends State<ProfilePage> {
     final bindings = sc?.bindings ?? kDefaultScoreShortcuts;
     return _panel(
         p,
-        Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            Expanded(
-                child: Text('曲谱详情页快捷键',
-                    style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w500,
-                        color: p.ink))),
-            if (sc != null)
-              TextButton(
-                onPressed: sc.reset,
-                child: const Text('恢复默认'),
-              ),
-          ]),
-          const SizedBox(height: 2),
-          Text('点键帽改键；在曲谱页直接按键生效，输入框 / 对话框里不抢按键。'
+        _CollapsibleSection(
+          id: 'shortcuts',
+          title: '曲谱详情页快捷键',
+          subtitle: '点键帽改键；在曲谱页直接按键生效，输入框 / 对话框里不抢按键。'
               '绑定按设备各自保存。',
-              style: TextStyle(fontSize: 12, color: p.muted)),
-          const SizedBox(height: 12),
-          for (final a in ScoreShortcut.values)
-            _shortcutRow(p, a, bindings[a]!, sc),
-        ]));
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            if (sc != null)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: sc.reset,
+                  child: const Text('恢复默认'),
+                ),
+              ),
+            for (final a in ScoreShortcut.values)
+              _shortcutRow(p, a, bindings[a]!, sc),
+          ]),
+        ));
   }
 
   Widget _shortcutRow(GuitarBarPalette p, ScoreShortcut a,
@@ -1130,5 +1125,68 @@ class _CaptureKeyDialogState extends State<_CaptureKeyDialog> {
             onPressed: () => Navigator.pop(context), child: const Text('取消')),
       ],
     );
+  }
+}
+
+/// 默认折叠的设置分组：点标题行展开 / 收起（2026-12-23 用户定：暗色谱面
+/// 效果与曲谱详情快捷键在 iPad 上暂时用不上，先收起来）。
+class _CollapsibleSection extends StatefulWidget {
+  const _CollapsibleSection({
+    required this.id,
+    required this.title,
+    required this.subtitle,
+    required this.child,
+  });
+
+  final String id;
+  final String title;
+  final String subtitle;
+  final Widget child;
+
+  @override
+  State<_CollapsibleSection> createState() => _CollapsibleSectionState();
+}
+
+class _CollapsibleSectionState extends State<_CollapsibleSection> {
+  bool _open = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          key: Key('collapse-${widget.id}'),
+          borderRadius: BorderRadius.circular(10),
+          onTap: () => setState(() => _open = !_open),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Row(children: [
+              Expanded(
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(widget.title,
+                          style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w500,
+                              color: p.ink)),
+                      const SizedBox(height: 2),
+                      Text(widget.subtitle,
+                          style: TextStyle(fontSize: 12, color: p.muted)),
+                    ]),
+              ),
+              Icon(_open ? Icons.expand_less : Icons.expand_more,
+                  color: p.muted),
+            ]),
+          ),
+        ),
+      ),
+      if (_open) ...[
+        const SizedBox(height: 8),
+        widget.child,
+      ],
+    ]);
   }
 }

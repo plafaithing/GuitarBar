@@ -3,8 +3,7 @@ import 'dart:io';
 
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
-import 'package:flutter/gestures.dart'
-    show PointerDeviceKind, kLongPressTimeout, kPressTimeout, kSecondaryButton;
+import 'package:flutter/gestures.dart' show PointerDeviceKind, kSecondaryButton;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1190,7 +1189,7 @@ void main() {
     expect(find.text('调整图片顺序'), findsOneWidget);
   });
 
-  testWidgets('图片排序对话框：按住行拖拽调序（与 Windows 同一方案）',
+  testWidgets('图片排序对话框：按住行右侧拖拽柄上下拖调序（与 Windows 同一方案）',
       (tester) async {
     final (_, tmp) = makeEnv();
     final png = base64Decode(
@@ -1216,14 +1215,14 @@ void main() {
     ));
     await tester.tap(find.text('打开排序'));
     await tester.pumpAndSettle();
-    // 没有上/下移按钮：调序只靠拖拽。
+    // 没有上/下移按钮：调序靠行右侧的拖拽柄。
     expect(find.byIcon(Icons.keyboard_arrow_up), findsNothing);
     expect(find.byIcon(Icons.keyboard_arrow_down), findsNothing);
+    expect(find.byIcon(Icons.drag_indicator), findsNWidgets(2));
 
-    // 触屏默认长按起拖：按住第一行的文件名往下拖一行（分小步移动并逐帧
-    // 推进，单次大位移 + 一次 pump 不会触发重排）。
-    final g = await tester.startGesture(tester.getCenter(find.text('a.png')));
-    await tester.pump(kLongPressTimeout + kPressTimeout);
+    // 按住第一行的拖拽柄往下拖一行（分小步移动并逐帧推进）。
+    final g = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey('image-order-handle-0'))));
     for (var i = 0; i < 5; i++) {
       await g.moveBy(const Offset(0, 20));
       await tester.pump();

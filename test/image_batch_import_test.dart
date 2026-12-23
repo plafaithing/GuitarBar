@@ -40,7 +40,7 @@ Uint8List sizedPng(int n) {
 }
 
 void main() {
-  testWidgets('批量导入图片合并：上移调整顺序后入库页序正确', (tester) async {
+  testWidgets('批量导入图片合并：拖拽柄上移调整顺序', (tester) async {
     final db = AppDatabase(NativeDatabase.memory());
     final tmp = Directory.systemTemp.createTempSync('imgbatch');
     addTearDown(() {
@@ -73,19 +73,15 @@ void main() {
     await tester.tap(find.text('批量导入图片（合并为一个曲谱）'));
     await tester.pumpAndSettle();
 
-    // 排序对话框：拖拽第 3 张（c）上移一行（2026-11-07：上/下移按钮
-    // 已删，排序走拖拽——longPressDrag 触发 ReorderableListView），
-    // 然后取消（合成入库页序由下方 repo 层用例覆盖）。
+    // 排序对话框：按住第 3 张（c）行右侧的拖拽柄上移一行，然后取消
+    // （合成入库页序由下方 repo 层用例覆盖）。
     final beforeY = tester.getTopLeft(find.text('c.png')).dy;
-    // 长按启动 ReorderableListView 拖拽（touch 语义：down 后超长按
-    // deadline 再移动）。
-    final gesture =
-        await tester.startGesture(tester.getCenter(find.text('c.png')));
-    await tester.pump(const Duration(milliseconds: 600));
-    await gesture.moveBy(const Offset(0, -72));
-    await tester.pump();
-    await gesture.moveBy(const Offset(0, -36));
-    await tester.pumpAndSettle();
+    final gesture = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey('image-order-handle-2'))));
+    for (var i = 0; i < 5; i++) {
+      await gesture.moveBy(const Offset(0, -20));
+      await tester.pump();
+    }
     await gesture.up();
     await tester.pumpAndSettle();
     final afterY = tester.getTopLeft(find.text('c.png')).dy;

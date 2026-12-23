@@ -60,6 +60,10 @@ void main() {
     await tester.scrollUntilVisible(find.text('曲谱详情页快捷键'), 200,
         scrollable: find.byType(Scrollable).first);
     expect(find.text('曲谱详情页快捷键'), findsOneWidget);
+    // 默认折叠：点标题行展开后才看到各动作。
+    expect(find.text('播放 / 暂停'), findsNothing);
+    await tester.tap(find.byKey(const Key('collapse-shortcuts')));
+    await tester.pumpAndSettle();
     expect(find.text('播放 / 暂停'), findsOneWidget);
     expect(find.text('沉浸全屏（播放条收成小圆球，点球展开）'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -85,8 +89,12 @@ void main() {
         home: const Scaffold(body: ProfilePage()))));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    await tester.scrollUntilVisible(find.byKey(const Key('shortcut-key-play')),
-        200, scrollable: find.byType(Scrollable).first);
+    await tester.scrollUntilVisible(find.text('曲谱详情页快捷键'), 200,
+        scrollable: find.byType(Scrollable).first);
+    await tester.tap(find.byKey(const Key('collapse-shortcuts')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('shortcut-key-play')));
+    await tester.pump();
     // 点 play 键帽 → 捕获对话框 → 按 P 改键。
     await tester.tap(find.byKey(const Key('shortcut-key-play')));
     await tester.pumpAndSettle();
@@ -350,7 +358,7 @@ void main() {
         home: const Scaffold(body: ProfilePage()))));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('暗色谱面默认效果'), findsNothing);
+    expect(find.text('暗色谱面效果'), findsNothing);
     expect(find.text('暖黑反色'), findsNothing);
     expect(find.text('允许在曲谱页独立调节'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -374,7 +382,14 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
-    expect(find.text('暗色谱面默认效果'), findsOneWidget);
+    // 默认折叠：只有标题行；点开后才渲染设置项。
+    expect(find.text('暗色谱面效果'), findsOneWidget);
+    expect(find.text('暖黑反色'), findsNothing);
+    await tester.ensureVisible(find.byKey(const Key('collapse-dark-score')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('collapse-dark-score')));
+    await tester.pumpAndSettle();
+
     expect(find.text('暖黑反色'), findsOneWidget);
     expect(find.text('柔光暗纸'), findsOneWidget);
     expect(find.text('原色'), findsOneWidget);

@@ -5,9 +5,8 @@ import 'package:path/path.dart' as p;
 
 import '../theme.dart';
 
-/// 图片排序对话框：按住行拖拽调整顺序（与 Windows 导入时的排序对话框
-/// 同一套方案，2026-11-07 用户定：不要上/下移按钮），点缩略图弹大图预览
-/// （左右切换）；返回确认后的顺序，取消返回 null。
+/// 图片排序对话框：按住行右侧的拖拽柄上下拖调整顺序（与 Windows 同一
+/// 方案），点缩略图弹大图预览（左右切换）；返回确认后的顺序，取消返回 null。
 class ImageOrderDialog extends StatefulWidget {
   const ImageOrderDialog({
     super.key,
@@ -42,6 +41,9 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
         height: 440,
         child: ReorderableListView.builder(
           itemCount: _files.length,
+          // 不用默认拖拽柄（桌面是整行可拖、触屏是长按整行，两端不一致）：
+          // 行右侧放一枚显式拖拽柄，按住它上下拖，所有设备同一套。
+          buildDefaultDragHandles: false,
           // Flutter 3.47：onReorderItem 的 newIndex 已自动调整（无需
           // 手动 newIndex--，旧 onReorder 已弃用）。
           onReorderItem: (oldIndex, newIndex) {
@@ -75,8 +77,7 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
                   const SizedBox(width: 6),
                   GestureDetector(
                     key: ValueKey('image-order-thumb-$i'),
-                    // 只留点按预览：长按留给整行拖拽（触屏默认长按起拖），
-                    // 否则缩略图会把拖拽手势抢走。
+                    // 点按预览大图。
                     onTap: () => _preview(i),
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(4),
@@ -97,6 +98,14 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 13, color: pal.ink)),
+              trailing: ReorderableDragStartListener(
+                key: ValueKey('image-order-handle-$i'),
+                index: i,
+                child: Padding(
+                  padding: const EdgeInsets.all(10),
+                  child: Icon(Icons.drag_indicator, color: pal.muted),
+                ),
+              ),
             );
           },
         ),

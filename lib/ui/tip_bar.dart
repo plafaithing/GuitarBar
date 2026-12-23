@@ -165,12 +165,21 @@ class _TipCapsuleState extends State<_TipCapsule>
               constraints:
                   BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width - 32),
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              decoration: BoxDecoration(
-                color: pal.panel,
-                borderRadius: BorderRadius.circular(999),
-              ),
+              // 只要文字：不要描边和底色（压在谱面上时它们的上下边缘看起来
+              // 就是两条线）。深色主题下给一圈暗晕，落在浅色谱面（柔光 /
+              // 原色档）上也能读；深色页面上看不出来。
               child: DefaultTextStyle.merge(
-                style: TextStyle(color: pal.ink, fontSize: 14),
+                style: TextStyle(
+                  color: pal.ink,
+                  fontSize: 14,
+                  shadows: identical(pal, darkPalette)
+                      ? [
+                          Shadow(
+                              color: Colors.black.withValues(alpha: 0.6),
+                              blurRadius: 6)
+                        ]
+                      : null,
+                ),
                 child: widget.data.content,
               ),
             ),
