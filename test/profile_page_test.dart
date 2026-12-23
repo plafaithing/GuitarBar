@@ -3,6 +3,7 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:guitarbar/core/score/dark_score_tone.dart';
 import 'package:guitarbar/data/database.dart';
 import 'package:guitarbar/state/practice_timer.dart';
 import 'package:guitarbar/state/shortcut_settings.dart';
@@ -330,6 +331,87 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.byType(Slider), findsNothing);
     expect(find.textContaining('曲谱播放音量'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 10));
+  });
+
+  testWidgets('浅色模式不渲染暗色谱面护眼设置区', (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    await tester.pumpWidget(MultiProvider(providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+    ], child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: const Scaffold(body: ProfilePage()))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('暗色谱面默认效果'), findsNothing);
+    expect(find.text('暖黑反色'), findsNothing);
+    expect(find.text('允许在曲谱页独立调节'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 10));
+  });
+
+  testWidgets('深色模式：暗色谱面设置可切默认效果、调滑块、开关单曲独立调节',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    await tester.pumpWidget(MultiProvider(providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+    ], child: MaterialApp(
+        theme: GuitarBarTheme.dark(),
+        home: const Scaffold(body: ProfilePage()))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('暗色谱面默认效果'), findsOneWidget);
+    expect(find.text('暖黑反色'), findsOneWidget);
+    expect(find.text('柔光暗纸'), findsOneWidget);
+    expect(find.text('原色'), findsOneWidget);
+    expect(find.text('68%'), findsOneWidget);
+    expect(find.text('允许在曲谱页独立调节'), findsOneWidget);
+    expect(
+        find.text('开启后可在 PDF/图片右下角按曲谱单独调整效果与柔光亮度；关闭则统一按全局默认显示'),
+        findsOneWidget);
+
+    // 切默认效果 → 柔光暗纸。
+    await tester.ensureVisible(find.text('柔光暗纸'));
+    await tester.pump();
+    await tester.tap(find.text('柔光暗纸'));
+    await tester.pump();
+    expect(theme.darkScoreTone, DarkScoreTone.soft);
+
+    // 拖滑块 → 亮度下降并更新百分比文案。
+    final slider = find.byKey(const Key('dark-soft-brightness-slider'));
+    await tester.ensureVisible(slider);
+    await tester.pump();
+    final before = theme.darkScoreSoftBrightness;
+    await tester.drag(slider, const Offset(-80, 0));
+    await tester.pump();
+    expect(theme.darkScoreSoftBrightness, lessThan(before));
+    expect(find.text('${(theme.darkScoreSoftBrightness * 100).round()}%'),
+        findsOneWidget);
+
+    // 关掉「允许在曲谱页独立调节」。
+    final sw = find.descendant(
+        of: find.byKey(const Key('allow-per-score-dark-tone')),
+        matching: find.byType(Switch));
+    await tester.ensureVisible(sw);
+    await tester.pump();
+    await tester.tap(sw);
+    await tester.pump();
+    expect(theme.allowPerScoreDarkTone, isFalse);
+
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 10));
   });

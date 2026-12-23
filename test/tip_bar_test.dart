@@ -1,50 +1,124 @@
-// 底部提示条（2026-12-09 用户需求："支持点击关闭，当前停留时间有点久"）。
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:guitarbar/ui/theme.dart';
 import 'package:guitarbar/ui/tip_bar.dart';
 
 void main() {
-  Future<void> show(WidgetTester tester) async {
-    await tester.pumpWidget(MaterialApp(
+  Widget app({bool withAppBar = true}) => MaterialApp(
+        theme: GuitarBarTheme.light(),
         home: Scaffold(
-            body: Builder(
-                builder: (context) => TextButton(
-                    onPressed: () => ScaffoldMessenger.of(context)
-                        .showSnackBar(tipBar(Text('提示内容'))),
-                    child: const Text('显示'))))));
-    await tester.tap(find.text('显示'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300)); // 入场动画结束
-  }
+          appBar: withAppBar ? AppBar(title: const Text('顶栏')) : null,
+          body: Builder(
+            builder: (ctx) => Column(children: [
+              TextButton(
+                onPressed: () => showTip(ctx, const Text('已保存')),
+                child: const Text('短句'),
+              ),
+              TextButton(
+                onPressed: () => showTip(
+                    ctx, const Text('这是一句比较长的提示文字用来测试时长')),
+                child: const Text('长句'),
+              ),
+              TextButton(
+                onPressed: () => showTip(ctx, const Text('出错了'),
+                    duration: const Duration(seconds: 5)),
+                child: const Text('指定时长'),
+              ),
+            ]),
+          ),
+        ),
+      );
 
-  testWidgets('默认 2 秒后自动消失', (tester) async {
-    await show(tester);
-    expect(find.text('提示内容'), findsOneWidget);
-    await tester.pump(const Duration(seconds: 2));
+  testWidgets('从顶部滑入，停在顶栏下方、屏幕内水平居中', (tester) async {
+    await tester.pumpWidget(app());
+    await tester.tap(find.text('短句'));
+    await tester.pump(); // 动画第一帧：还在屏幕顶边之外
+    expect(tester.getRect(find.text('已保存')).bottom, lessThan(0));
+
     await tester.pumpAndSettle();
-    expect(find.text('提示内容'), findsNothing);
+    final appBarBottom = tester.getRect(find.byType(AppBar)).bottom;
+    final r = tester.getRect(find.text('已保存'));
+    expect(r.top, greaterThanOrEqualTo(appBarBottom));
+    final width = tester.getSize(find.byType(Scaffold)).width;
+    expect(r.bottom, lessThan(tester.getSize(find.byType(Scaffold)).height));
+    expect(r.center.dx, closeTo(width / 2, 1));
   });
 
-  testWidgets('点一下提示条立即关闭', (tester) async {
-    await show(tester);
-    await tester.tap(find.text('提示内容'));
+  testWidgets('有安全区（状态栏 24px）时落在顶栏实际下沿之下', (tester) async {
+    // 像素比设 1：view.padding 是物理像素，默认 3.0 时逻辑值只有 8。
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.padding = const FakeViewPadding(top: 24);
+    tester.view.viewPadding = const FakeViewPadding(top: 24);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewPadding);
+    await tester.pumpWidget(app());
+    await tester.tap(find.text('短句'));
     await tester.pumpAndSettle();
-    expect(find.text('提示内容'), findsNothing);
+    expect(tester.getRect(find.byType(AppBar)).bottom, 72); // 24 + 48
+    expect(tester.getRect(find.text('已保存')).top,
+        greaterThanOrEqualTo(tester.getRect(find.byType(AppBar)).bottom));
   });
 
-  testWidgets('显式指定的停留时间照常生效', (tester) async {
-    await tester.pumpWidget(MaterialApp(
-        home: Scaffold(
-            body: Builder(
-                builder: (context) => TextButton(
-                    onPressed: () => ScaffoldMessenger.of(context)
-                        .showSnackBar(tipBar(Text('提示内容'),
-                            duration: const Duration(seconds: 5))),
-                    child: const Text('显示'))))));
-    await tester.tap(find.text('显示'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+  testWidgets('短句停留 1 秒后收回顶部', (tester) async {
+    await tester.pumpWidget(app());
+    await tester.tap(find.text('短句'));
+    await tester.pumpAndSettle(); // 约 0.22 秒
+    await tester.pump(const Duration(milliseconds: 700)); // 约 0.92 秒
+    expect(find.text('已保存'), findsOneWidget);
+
+    await tester.pump(const Duration(milliseconds: 200)); // 过 1 秒，开始收回
+    await tester.pumpAndSettle();
+    expect(find.text('已保存'), findsNothing);
+  });
+
+  testWidgets('点击胶囊立即消失', (tester) async {
+    await tester.pumpWidget(app());
+    await tester.tap(find.text('短句'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('已保存'));
+    await tester.pumpAndSettle();
+    expect(find.text('已保存'), findsNothing);
+  });
+
+  testWidgets('新提示顶掉旧提示', (tester) async {
+    await tester.pumpWidget(app());
+    await tester.tap(find.text('短句'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('指定时长'));
+    await tester.pumpAndSettle();
+    expect(find.text('已保存'), findsNothing);
+    expect(find.text('出错了'), findsOneWidget);
+  });
+
+  testWidgets('长句按字数延长停留（30 字约 2.8 秒）', (tester) async {
+    await tester.pumpWidget(app());
+    await tester.tap(find.text('长句'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 2000));
+    expect(find.text('这是一句比较长的提示文字用来测试时长'), findsOneWidget);
+
+    await tester.pump(const Duration(milliseconds: 1000));
+    await tester.pumpAndSettle();
+    expect(find.text('这是一句比较长的提示文字用来测试时长'), findsNothing);
+  });
+
+  testWidgets('指定时长按传入的来', (tester) async {
+    await tester.pumpWidget(app());
+    await tester.tap(find.text('指定时长'));
+    await tester.pumpAndSettle();
     await tester.pump(const Duration(seconds: 3));
-    expect(find.text('提示内容'), findsOneWidget, reason: '5 秒的提示在 3 秒时仍应显示');
+    expect(find.text('出错了'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(find.text('出错了'), findsNothing);
+  });
+
+  testWidgets('没有顶栏时落在状态栏下方', (tester) async {
+    await tester.pumpWidget(app(withAppBar: false));
+    await tester.tap(find.text('短句'));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(find.text('已保存')).top, greaterThanOrEqualTo(0));
   });
 }

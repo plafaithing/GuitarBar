@@ -2,6 +2,7 @@ import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 
+import '../core/score/dark_score_tone.dart';
 import '../data/database.dart';
 
 /// 主题模式状态：从 settings 表加载/持久化，驱动 MaterialApp.themeMode。
@@ -28,6 +29,15 @@ class ThemeSettingsState extends ChangeNotifier {
   static const List<double> uiScaleOptions = [1.0, 1.15, 1.3];
   static double get defaultUiScale => Platform.isIOS ? 1.15 : 1.0;
   double uiScale = defaultUiScale;
+
+  /// 深色模式下 PDF / 图片曲谱的全局默认护眼档位（默认暖黑反色）。
+  DarkScoreTone darkScoreTone = DarkScoreTone.invert;
+
+  /// 柔光默认亮度（0.48..0.86，默认 0.68）。
+  double darkScoreSoftBrightness = darkSoftBrightnessDefault;
+
+  /// 是否允许曲谱页单曲独立调节（默认开；关闭不清除已存单曲偏好）。
+  bool allowPerScoreDarkTone = true;
 
   Future<void> load() async {
     final row = await (_db.select(_db.settings)
@@ -60,7 +70,50 @@ class ThemeSettingsState extends ChangeNotifier {
             storedScale <= uiScaleOptions.last
         ? storedScale
         : defaultUiScale;
+    final toneRow = await (_db.select(_db.settings)
+          ..where((t) => t.key.equals('darkScoreTone')))
+        .getSingleOrNull();
+    darkScoreTone =
+        DarkScoreTone.tryParse(toneRow?.value) ?? DarkScoreTone.invert;
+    final softRow = await (_db.select(_db.settings)
+          ..where((t) => t.key.equals('darkScoreSoftBrightness')))
+        .getSingleOrNull();
+    final storedSoft = double.tryParse(softRow?.value ?? '');
+    darkScoreSoftBrightness = storedSoft != null &&
+            storedSoft >= darkSoftBrightnessMin &&
+            storedSoft <= darkSoftBrightnessMax
+        ? storedSoft
+        : darkSoftBrightnessDefault;
+    final allowRow = await (_db.select(_db.settings)
+          ..where((t) => t.key.equals('allowPerScoreDarkTone')))
+        .getSingleOrNull();
+    // 缺省 = 开（只有存了 '0' 才算关）。
+    allowPerScoreDarkTone = allowRow?.value != '0';
     notifyListeners();
+  }
+
+  Future<void> setDarkScoreTone(DarkScoreTone v) async {
+    darkScoreTone = v;
+    notifyListeners();
+    await _db.into(_db.settings).insertOnConflictUpdate(
+        SettingsCompanion.insert(key: 'darkScoreTone', value: v.storage));
+  }
+
+  Future<void> setDarkScoreSoftBrightness(double v) async {
+    darkScoreSoftBrightness = v
+        .clamp(darkSoftBrightnessMin, darkSoftBrightnessMax)
+        .toDouble();
+    notifyListeners();
+    await _db.into(_db.settings).insertOnConflictUpdate(SettingsCompanion.insert(
+        key: 'darkScoreSoftBrightness',
+        value: darkScoreSoftBrightness.toStringAsFixed(3)));
+  }
+
+  Future<void> setAllowPerScoreDarkTone(bool on) async {
+    allowPerScoreDarkTone = on;
+    notifyListeners();
+    await _db.into(_db.settings).insertOnConflictUpdate(SettingsCompanion.insert(
+        key: 'allowPerScoreDarkTone', value: on ? '1' : '0'));
   }
 
   Future<void> setUiScale(double v) async {

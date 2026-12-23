@@ -10,6 +10,7 @@ import '../../data/database.dart';
 import '../gbar_background.dart';
 import '../../ui/gbar_dropdown.dart';
 import '../../ui/theme.dart';
+import '../../ui/tip_bar.dart';
 
 class MetronomePage extends StatefulWidget {
   const MetronomePage({super.key});
@@ -109,8 +110,7 @@ class _MetronomePageState extends State<MetronomePage> {
     } catch (e) {
       // 设备起不来必须可见，不能停在"看起来在播、实际无声"。
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('启动失败：$e')));
+        showTip(context, Text('启动失败：$e'));
       }
     }
     if (mounted) setState(() {});

@@ -1189,6 +1189,57 @@ void main() {
     expect(find.text('调整图片顺序'), findsOneWidget);
   });
 
+  testWidgets('图片排序对话框：上移/下移按钮调序，首尾按钮置灰',
+      (tester) async {
+    final (_, tmp) = makeEnv();
+    final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4'
+        '2mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
+    final a = File(p.join(tmp.path, 'a.png'))..writeAsBytesSync(png);
+    final b = File(p.join(tmp.path, 'b.png'))..writeAsBytesSync(png);
+    List<File>? result;
+    await tester.pumpWidget(MaterialApp(
+      theme: GuitarBarTheme.light(),
+      home: Scaffold(
+        body: Builder(
+          builder: (ctx) => TextButton(
+            onPressed: () async {
+              result = await showDialog<List<File>>(
+                  context: ctx,
+                  builder: (_) => ImageOrderDialog(files: [a, b]));
+            },
+            child: const Text('打开排序'),
+          ),
+        ),
+      ),
+    ));
+    await tester.tap(find.text('打开排序'));
+    await tester.pumpAndSettle();
+
+    // 首项的上移、末项的下移不可用。
+    expect(
+        tester.widget<IconButton>(find.byKey(const ValueKey('image-order-up-0')))
+            .onPressed,
+        isNull);
+    expect(
+        tester
+            .widget<IconButton>(
+                find.byKey(const ValueKey('image-order-down-1')))
+            .onPressed,
+        isNull);
+
+    await tester.tap(find.byKey(const ValueKey('image-order-down-0')));
+    await tester.pumpAndSettle();
+    expect(find.text('a.png'), findsOneWidget);
+    final first = tester.getTopLeft(find.text('a.png')).dy;
+    final second = tester.getTopLeft(find.text('b.png')).dy;
+    expect(second, lessThan(first), reason: 'b 应排到 a 前面');
+
+    await tester.tap(find.text('以此顺序导入（2 张）'));
+    await tester.pumpAndSettle();
+    expect(result, [b, a]);
+  });
+
   test('批量导入失败原因翻译成人话', () {
     expect(friendlyImportError('PdfException: Password required'), contains('加密'));
     expect(friendlyImportError('Bad state: PDF 第 3 页渲染失败'),

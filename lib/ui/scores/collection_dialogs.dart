@@ -4,6 +4,7 @@ import '../../core/score/score_repository.dart';
 import '../../data/database.dart';
 import '../../state/tuning_state.dart';
 import '../theme.dart';
+import '../tip_bar.dart';
 import 'score_filter.dart';
 
 // 曲谱合集弹窗（2026-12-16 规格 2.2–2.4）：新建合集 / 单曲管理所属合集 /
@@ -878,8 +879,7 @@ class _AddScoresDialogState extends State<_AddScoresDialog> {
       // round2 1.5：写入失败恢复可点，不永久禁用。
       if (!mounted) return;
       setState(() => _saving = false);
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('添加失败：$e')));
+      showTip(context, Text('添加失败：$e'));
     }
   }
 

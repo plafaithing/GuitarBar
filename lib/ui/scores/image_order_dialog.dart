@@ -30,6 +30,13 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
         builder: (_) => _ImagePreviewDialog(files: _files, initialIndex: index),
       );
 
+  void _move(int from, int to) {
+    setState(() {
+      final f = _files.removeAt(from);
+      _files.insert(to, f);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     // 命名注意：path 包 import 为 p，palette 不得占用同名局部变量。
@@ -95,6 +102,23 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 13, color: pal.ink)),
+              // 触屏上长按拖拽容易被缩略图的预览手势抢走，给显式的调序按钮。
+              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                IconButton(
+                    key: ValueKey('image-order-up-$i'),
+                    tooltip: '上移',
+                    icon: Icon(Icons.keyboard_arrow_up, color: pal.ink),
+                    onPressed: i > 0 ? () => _move(i, i - 1) : null),
+                IconButton(
+                    key: ValueKey('image-order-down-$i'),
+                    tooltip: '下移',
+                    icon: Icon(Icons.keyboard_arrow_down, color: pal.ink),
+                    onPressed:
+                        i < _files.length - 1 ? () => _move(i, i + 1) : null),
+                // 桌面端默认拖拽柄叠在条目右端（宽 24、距边 8），让出位置
+                // 免得盖住「下移」的命中区。
+                const SizedBox(width: 16),
+              ]),
             );
           },
         ),

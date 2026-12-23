@@ -6,6 +6,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:guitarbar/core/score/dark_score_tone.dart';
 import 'package:guitarbar/ui/scores/source_viewer.dart';
 import 'package:guitarbar/ui/theme.dart';
 import 'package:image/image.dart' as img;
@@ -32,9 +33,12 @@ List<File> _files(Directory dir, int n) => [
             'page-${i.toString().padLeft(3, '0')}.png')
     ];
 
-Future<void> _pumpViewer(WidgetTester tester, SourceViewer viewer) async {
-  await tester.pumpWidget(
-      MaterialApp(theme: GuitarBarTheme.light(), home: Scaffold(body: viewer)));
+Future<void> _pumpViewer(WidgetTester tester, SourceViewer viewer,
+    {TargetPlatform? platform}) async {
+  final theme = GuitarBarTheme.light();
+  await tester.pumpWidget(MaterialApp(
+      theme: platform == null ? theme : theme.copyWith(platform: platform),
+      home: Scaffold(body: viewer)));
   await tester.pumpAndSettle();
 }
 
@@ -538,6 +542,73 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
     });
 
+    testWidgets('竖看 iOS 弹性物理：触屏到底继续上拉回顶部（真机多帧小步）',
+        (tester) async {
+      await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 3)),
+          platform: TargetPlatform.iOS);
+      await settleImages(tester);
+      await toScrollMode(tester);
+      final state = tester.state<ScrollableState>(find.byType(Scrollable));
+      expect(state.position.physics, isA<BouncingScrollPhysics>());
+      state.position.jumpTo(state.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      final g = await tester.startGesture(
+          tester.getCenter(find.byType(ListView)));
+      await tester.pump();
+      // 真机触摸是几十个小步事件：弹性物理越界时 pixels 会越过 max，
+      // 每个小步都会发 ScrollUpdateNotification（测试/桌面 Clamping 不越界
+      // 不发），曾把累积每帧清零导致真机永不回顶。
+      for (var i = 0; i < 40; i++) {
+        await g.moveBy(const Offset(0, -9));
+        await tester.pump(const Duration(milliseconds: 16));
+        if (state.position.pixels < 600) break;
+      }
+      await g.up();
+      await tester.pumpAndSettle();
+      expect(state.position.pixels, lessThan(600), reason: '多页触屏到底回顶');
+      expect(
+          tester
+              .widget<AnimatedOpacity>(find.ancestor(
+                  of: find.text('已回到第一页'),
+                  matching: find.byType(AnimatedOpacity)))
+              .opacity,
+          1,
+          reason: '回顶显示轻提醒');
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('竖看 iOS 弹性物理：触屏顶部继续下拉跳到最后一页', (tester) async {
+      await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 3)),
+          platform: TargetPlatform.iOS);
+      await settleImages(tester);
+      await toScrollMode(tester);
+      final state = tester.state<ScrollableState>(find.byType(Scrollable));
+      final max = state.position.maxScrollExtent;
+      expect(max, greaterThan(600));
+      final g = await tester.startGesture(
+          tester.getCenter(find.byType(ListView)));
+      await tester.pump();
+      for (var i = 0; i < 40; i++) {
+        await g.moveBy(const Offset(0, 9));
+        await tester.pump(const Duration(milliseconds: 16));
+        if (state.position.pixels > 600) break;
+      }
+      await g.up();
+      await tester.pumpAndSettle();
+      await settleImages(tester);
+      expect(state.position.pixels, greaterThan(state.position.maxScrollExtent - 100),
+          reason: '多页触屏顶部下拉到底');
+      expect(
+          tester
+              .widget<AnimatedOpacity>(find.ancestor(
+                  of: find.text('已到最后一页'),
+                  matching: find.byType(AnimatedOpacity)))
+              .opacity,
+          1,
+          reason: '回尾显示轻提醒');
+      await tester.pump(const Duration(seconds: 2));
+    });
+
     testWidgets('竖看缩放态单指上滑是平移，不触发循环回顶', (tester) async {
       await _pumpViewer(tester, SourceViewer(pagePngs: makeTallPages(tester, 3)));
       await settleImages(tester);
@@ -691,6 +762,171 @@ void main() {
       await settleImages(tester);
       expect(find.byIcon(Icons.restore), findsNothing);
       expect(itemWidth(tester), closeTo(w0, 0.5), reason: '列表宽回到原宽');
+    });
+  });
+
+  group('深色模式曲谱护眼滤色', () {
+    Future<void> pumpDark(WidgetTester tester, Widget viewer) async {
+      await tester.pumpWidget(MaterialApp(
+          theme: GuitarBarTheme.dark(), home: Scaffold(body: viewer)));
+      await tester.pumpAndSettle();
+    }
+
+    Finder toneToggle() =>
+        find.byKey(const ValueKey('viewer-dark-tone-toggle'));
+    Finder softTuneBtn() =>
+        find.byKey(const ValueKey('viewer-soft-brightness-btn'));
+    Finder filteredImages() => find.descendant(
+        of: find.byType(SourceViewer), matching: find.byType(ColorFiltered));
+
+    testWidgets('浅色模式、关闭单曲调节或文本模式不渲染护眼切换钮',
+        (tester) async {
+      final dir = _makePages(1);
+      // 浅色模式即使允许单曲调节也不显示。
+      await _pumpViewer(
+          tester,
+          SourceViewer(
+              pagePngs: _files(dir, 1), allowToneControl: true));
+      expect(toneToggle(), findsNothing);
+      expect(filteredImages(), findsNothing, reason: '浅色不套滤镜');
+
+      // 深色 + 全局开关关闭：入口隐藏。
+      await pumpDark(
+          tester,
+          SourceViewer(
+              pagePngs: _files(dir, 1), allowToneControl: false));
+      expect(toneToggle(), findsNothing);
+
+      // 深色 + 允许，但文本模式：入口也隐藏。
+      await pumpDark(
+          tester,
+          SourceViewer(
+              pagePngs: const [],
+              gpxSourceText: '<GPIF>text</GPIF>',
+              allowToneControl: true));
+      expect(toneToggle(), findsNothing);
+    });
+
+    testWidgets('深色 + 允许：反色→柔光→原色循环更新 ColorFiltered；柔光条无遮罩可恢复全局',
+        (tester) async {
+      final dir = _makePages(1);
+      var tone = DarkScoreTone.invert;
+      var brightness = darkSoftBrightnessDefault;
+      var resets = 0;
+      late StateSetter setHost;
+      await tester.pumpWidget(MaterialApp(
+        theme: GuitarBarTheme.dark(),
+        home: Scaffold(
+          body: StatefulBuilder(builder: (ctx, setState) {
+            setHost = setState;
+            return SourceViewer(
+              pagePngs: _files(dir, 1),
+              darkTone: tone,
+              darkSoftBrightness: brightness,
+              allowToneControl: true,
+              onDarkToneChanged: (t) => setHost(() => tone = t),
+              onDarkSoftBrightnessChanged: (v) =>
+                  setHost(() => brightness = v),
+              onResetDarkTone: () => setHost(() {
+                resets++;
+                tone = DarkScoreTone.invert;
+                brightness = darkSoftBrightnessDefault;
+              }),
+            );
+          }),
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      expect(toneToggle(), findsOneWidget);
+      expect(find.text('反色'), findsOneWidget);
+      expect(softTuneBtn(), findsNothing);
+      expect(filteredImages(), findsOneWidget);
+      expect(tester.widget<ColorFiltered>(filteredImages()).colorFilter,
+          ColorFilter.matrix(darkInvertColorMatrix));
+
+      // 反色 → 柔光：滤镜切到柔光暗纸，出现亮度微调入口。
+      await tester.tap(toneToggle());
+      await tester.pumpAndSettle();
+      expect(tone, DarkScoreTone.soft);
+      expect(find.text('柔光'), findsOneWidget);
+      expect(softTuneBtn(), findsOneWidget);
+      expect(tester.widget<ColorFiltered>(filteredImages()).colorFilter,
+          ColorFilter.matrix(darkSoftPaperColorMatrix(0.68)));
+
+      // 展开柔光条：无全局遮罩，拖滑条实时更新滤镜亮度。
+      final barriersBefore = find.byType(ModalBarrier).evaluate().length;
+      await tester.tap(softTuneBtn());
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('viewer-tone-reset')), findsOneWidget);
+      expect(find.byType(ModalBarrier).evaluate().length, barriersBefore,
+          reason: '浮动条不新增全局遮罩');
+      expect(find.byKey(const ValueKey('viewer-soft-brightness-slider')),
+          findsOneWidget);
+      await tester.drag(
+          find.byKey(const ValueKey('viewer-soft-brightness-slider')),
+          const Offset(-50, 0));
+      await tester.pumpAndSettle();
+      expect(brightness, lessThan(darkSoftBrightnessDefault));
+      expect(tester.widget<ColorFiltered>(filteredImages()).colorFilter,
+          ColorFilter.matrix(darkSoftPaperColorMatrix(brightness)));
+
+      // 恢复全局：回调触发并收起浮动条。
+      await tester.tap(find.byKey(const ValueKey('viewer-tone-reset')));
+      await tester.pumpAndSettle();
+      expect(resets, 1);
+      expect(find.byKey(const ValueKey('viewer-tone-reset')), findsNothing);
+      expect(tone, DarkScoreTone.invert);
+      expect(tester.widget<ColorFiltered>(filteredImages()).colorFilter,
+          ColorFilter.matrix(darkInvertColorMatrix));
+
+      // 柔光 → 原色：不套滤镜，亮度按钮隐藏。
+      await tester.tap(toneToggle());
+      await tester.pumpAndSettle();
+      expect(softTuneBtn(), findsOneWidget);
+      await tester.tap(toneToggle());
+      await tester.pumpAndSettle();
+      expect(tone, DarkScoreTone.raw);
+      expect(find.text('原色'), findsOneWidget);
+      expect(softTuneBtn(), findsNothing);
+      expect(filteredImages(), findsNothing);
+
+      // 原色 → 反色（循环回到起点）。
+      await tester.tap(toneToggle());
+      await tester.pumpAndSettle();
+      expect(tone, DarkScoreTone.invert);
+      expect(find.text('反色'), findsOneWidget);
+    });
+
+    testWidgets('点击谱面收起柔光亮度浮动条', (tester) async {
+      final dir = _makePages(1);
+      var tone = DarkScoreTone.soft;
+      var brightness = darkSoftBrightnessDefault;
+      await tester.pumpWidget(MaterialApp(
+        theme: GuitarBarTheme.dark(),
+        home: Scaffold(
+          body: StatefulBuilder(builder: (ctx, setState) {
+            return SourceViewer(
+              pagePngs: _files(dir, 1),
+              darkTone: tone,
+              darkSoftBrightness: brightness,
+              allowToneControl: true,
+              onDarkToneChanged: (t) => setState(() => tone = t),
+              onDarkSoftBrightnessChanged: (v) =>
+                  setState(() => brightness = v),
+            );
+          }),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(softTuneBtn());
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('viewer-tone-reset')), findsOneWidget);
+      await tester.tapAt(tester.getCenter(find.byType(SourceViewer)));
+      await tester.pump();
+      await tester.pump(kDoubleTapTimeout + const Duration(milliseconds: 50));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('viewer-tone-reset')), findsNothing);
     });
   });
 }

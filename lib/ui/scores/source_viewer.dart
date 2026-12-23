@@ -8,6 +8,7 @@ import 'package:flutter/rendering.dart'
     show RenderSliverMultiBoxAdaptor, SliverMultiBoxAdaptorParentData;
 import 'package:flutter/services.dart';
 
+import '../../core/score/dark_score_tone.dart';
 import '../theme.dart';
 import '../tip_bar.dart';
 
@@ -37,6 +38,12 @@ class SourceViewer extends StatefulWidget {
     required this.pagePngs,
     this.gpxSourceText,
     this.onToggleImmersive,
+    this.darkTone = DarkScoreTone.invert,
+    this.darkSoftBrightness = darkSoftBrightnessDefault,
+    this.allowToneControl = false,
+    this.onDarkToneChanged,
+    this.onDarkSoftBrightnessChanged,
+    this.onResetDarkTone,
   });
   final List<File> pagePngs;
 
@@ -45,6 +52,18 @@ class SourceViewer extends StatefulWidget {
 
   /// gpx 源文件文本（非空 = 文本查看模式：单页、无翻页控件）。
   final String? gpxSourceText;
+
+  /// 当前生效的深色护眼档位与柔光亮度（由页面计算后传入）。
+  final DarkScoreTone darkTone;
+  final double darkSoftBrightness;
+
+  /// 是否显示右下角单曲护眼调节入口（全局开关打开才为 true）。
+  final bool allowToneControl;
+
+  /// 单曲档位循环切换、柔光亮度拖动、恢复全局的回调。
+  final ValueChanged<DarkScoreTone>? onDarkToneChanged;
+  final ValueChanged<double>? onDarkSoftBrightnessChanged;
+  final VoidCallback? onResetDarkTone;
 
   /// 变换节点 key（widget 测试定位本组件的缩放矩阵用；框架树里还有
   /// 其他 Transform，find.byType 会误取）。
@@ -77,16 +96,22 @@ class SourceViewerState extends State<SourceViewer>
   Animation<Matrix4>? _matrixTween;
   int _index = 0;
   _ViewMode _mode = _ViewMode.paged; // 横看/竖看（随时切换）
+  bool _softOpen = false; // 柔光亮度浮动条展开态（无全局遮罩）
+  bool _dismissedSoftOnTap = false; // 这次按下只收浮动条，不再切沉浸态
   double _loopAccum = 0; // 竖看到底后继续滚动的累积量
   // 循环回绕轻提醒（2026-11-27 用户需求）：横看末页翻下一页回第一页、
   // 竖看滚到底回顶——左上角小胶囊 1s 自动消失（替代竖看旧 SnackBar：
   // 标准底栏横贯全宽观感过大、进出动画拖长显示）。
   bool _loopHint = false;
+  String _loopHintText = '已回到第一页';
   Timer? _loopHintTimer;
 
-  void _showLoopHint() {
+  void _showLoopHint([String text = '已回到第一页']) {
     _loopHintTimer?.cancel();
-    setState(() => _loopHint = true);
+    setState(() {
+      _loopHintText = text;
+      _loopHint = true;
+    });
     _loopHintTimer = Timer(const Duration(seconds: 1), () {
       if (mounted) setState(() => _loopHint = false);
     });
@@ -138,20 +163,8 @@ class SourceViewerState extends State<SourceViewer>
           setState(() => _matrix = _matrixTween!.value);
         }
       });
-    // 首图宽高比（竖看页高估算用；一次解析即够——页图同尺寸导出）。
-    if (widget.pagePngs.isNotEmpty) {
-      final stream =
-          Image.file(widget.pagePngs.first).image.resolve(const ImageConfiguration());
-      late final ImageStreamListener listener;
-      listener = ImageStreamListener((info, _) {
-        final w = info.image.width, h = info.image.height;
-        if (w > 0 && h > 0 && mounted) {
-          setState(() => _aspectCache = w / h);
-        }
-        stream.removeListener(listener);
-      });
-      stream.addListener(listener);
-    }
+    // 首图宽高比：未解码页的占位高度（各页解码后回填自己的比例）。
+    if (widget.pagePngs.isNotEmpty) _rememberAspect(0);
   }
 
   @override
@@ -161,6 +174,25 @@ class SourceViewerState extends State<SourceViewer>
     _scroll.dispose();
     _matrixAnim.dispose();
     super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(covariant SourceViewer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_softOpen &&
+        (widget.darkTone != DarkScoreTone.soft ||
+            !widget.allowToneControl)) {
+      _softOpen = false;
+    }
+  }
+
+  /// 统一页图渲染：深色模式且非原色时套 ColorFiltered（竖看 / 横看共用）。
+  Widget _renderPageImage(int i, {BoxFit fit = BoxFit.contain, bool dark = false}) {
+    final image = Image.file(widget.pagePngs[i], fit: fit);
+    if (!dark) return image;
+    final matrix = darkScoreMatrix(widget.darkTone, widget.darkSoftBrightness);
+    if (matrix == null) return image;
+    return ColorFiltered(colorFilter: ColorFilter.matrix(matrix), child: image);
   }
 
   // ---- 矩阵工具（p' = p·s + t 复合；translate 在前 scale 在后）----
@@ -274,6 +306,13 @@ class SourceViewerState extends State<SourceViewer>
 
   void _onPointerDown(PointerDownEvent e) {
     _matrixAnim.stop();
+    if (_softOpen) {
+      // 点谱面任意位置先收起柔光浮动条，且这次单击不切沉浸态。
+      _dismissedSoftOnTap = true;
+      setState(() => _softOpen = false);
+    } else {
+      _dismissedSoftOnTap = false;
+    }
     _pointers[e.pointer] = e.localPosition;
     if (_pointers.length == 2) {
       // 进入捏合：翻页/平移让位，快照指间与矩阵
@@ -294,8 +333,9 @@ class SourceViewerState extends State<SourceViewer>
     final vp = _viewport;
     if (vp == Size.zero) return;
 
-    // 竖看触屏到底继续上滑 → 累积回顶（iOS 弹性物理不发 OverscrollNotification，
-    // 且桌面滚轮走 _onPointerSignal，这里只处理单指触摸、未缩放态）。
+    // 竖看触屏越界继续拉 → 累积循环翻页（iOS 弹性物理不发
+    // OverscrollNotification，且桌面滚轮走 _onPointerSignal，这里只处理
+    // 单指触摸、未缩放态）。到底继续上拉回第一页；到顶继续下拉跳末页。
     if (_isScrollMode &&
         !_zoomed &&
         _pointers.length == 1 &&
@@ -303,18 +343,25 @@ class SourceViewerState extends State<SourceViewer>
         e.kind == PointerDeviceKind.touch &&
         _scroll.hasClients) {
       final pos = _scroll.position;
-      final upward = prev.dy - e.localPosition.dy;
-      if (pos.hasContentDimensions &&
-          pos.pixels >= pos.maxScrollExtent - 1 &&
-          upward > 0) {
-        _loopAccum += upward;
-        if (_loopAccum >= _loopOverscroll) {
+      final dy = e.localPosition.dy - prev.dy; // >0 手指下移
+      if (pos.hasContentDimensions) {
+        if (pos.pixels >= pos.maxScrollExtent - 1 && dy < 0) {
+          _loopAccum += -dy;
+          if (_loopAccum >= _loopOverscroll) {
+            _loopAccum = 0;
+            _scroll.jumpTo(pos.minScrollExtent);
+            _showLoopHint();
+          }
+        } else if (pos.pixels <= pos.minScrollExtent + 1 && dy > 0) {
+          _loopAccum += dy;
+          if (_loopAccum >= _loopOverscroll) {
+            _loopAccum = 0;
+            _scroll.jumpTo(pos.maxScrollExtent);
+            _showLoopHint('已到最后一页');
+          }
+        } else {
           _loopAccum = 0;
-          _scroll.jumpTo(0);
-          _showLoopHint();
         }
-      } else if (upward <= 0) {
-        _loopAccum = 0;
       }
     }
 
@@ -613,7 +660,27 @@ class SourceViewerState extends State<SourceViewer>
   /// 沉浸态切换（2026-11-30 用户需求"单击全屏"= **应用内全屏**：隐藏
   /// 顶部标题栏、谱面撑满——不是窗口最大化，首轮理解错已改）。页面层
   /// 持有沉浸态（AppBar 归它管），查看器只上报点击。
-  void _onSingleTap() => widget.onToggleImmersive?.call();
+  void _onSingleTap() {
+    if (_dismissedSoftOnTap) {
+      _dismissedSoftOnTap = false;
+      return;
+    }
+    widget.onToggleImmersive?.call();
+  }
+
+  /// 单曲档位循环：反色 → 柔光 → 原色 → 反色；切换时收起浮动条。
+  void _cycleDarkTone() {
+    final next = widget.darkTone.next;
+    if (_softOpen) setState(() => _softOpen = false);
+    widget.onDarkToneChanged?.call(next);
+  }
+
+  void _toggleSoftPopover() => setState(() => _softOpen = !_softOpen);
+
+  void _resetDarkTone() {
+    if (_softOpen) setState(() => _softOpen = false);
+    widget.onResetDarkTone?.call();
+  }
 
   // ---- 翻页（横看 · 无限循环）----
 
@@ -669,8 +736,7 @@ class SourceViewerState extends State<SourceViewer>
     if (text == null) return;
     await Clipboard.setData(ClipboardData(text: text));
     if (mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(tipBar(Text('已复制源文件全文')));
+      showTip(context, Text('已复制源文件全文'));
     }
   }
 
@@ -678,6 +744,7 @@ class SourceViewerState extends State<SourceViewer>
   /// 宽高比估算）。
   void _toggleMode() {
     setState(() {
+      _softOpen = false;
       // 横看矩阵的 ty 是纵向平移，对竖看无意义（纵向归 ListView 滚动）
       // ——切换模式时复位缩放，避免带着错误的平移进入另一模式。
       _matrixTween = null;
@@ -699,14 +766,49 @@ class SourceViewerState extends State<SourceViewer>
     });
   }
 
-  double? _aspectCache; // 首图宽高比（竖看页高估算）
+  final Map<int, double> _aspectCache = {}; // 每页宽高比（解码后回填）
+  final Set<int> _aspectRequested = {};
 
-  /// 竖看模式下单页渲染高度（视口宽 ÷ 首图宽高比；比例未载入时按视口高兜底）。
+  /// 解码后记下该页自己的宽高比（与 Image 共享同一次解码，不额外解码）。
+  void _rememberAspect(int i) {
+    if (_aspectRequested.contains(i)) return;
+    _aspectRequested.add(i);
+    final stream = Image.file(widget.pagePngs[i])
+        .image
+        .resolve(const ImageConfiguration());
+    late final ImageStreamListener listener;
+    listener = ImageStreamListener((info, _) {
+      final w = info.image.width, h = info.image.height;
+      if (w > 0 && h > 0 && mounted && _aspectCache[i] != w / h) {
+        // 命中缓存时回调是同步的，可能正处在 build 里：推到帧后再重建。
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) setState(() => _aspectCache[i] = w / h);
+        });
+      }
+      stream.removeListener(listener);
+    });
+    stream.addListener(listener);
+  }
+
+  /// 竖看列表项：按该页自己的宽高比定高；未解码的页先用首图比例占位
+  /// （避免高度为 0 导致跳到末页被夹短），解码后回填真实比例——混排不同
+  /// 尺寸的图片时不会画到相邻页或留下空白。
+  Widget _aspectItem(int i, bool dark) {
+    _rememberAspect(i);
+    final aspect = _aspectCache[i] ?? _aspectCache[0];
+    final image = _renderPageImage(i, fit: BoxFit.fitWidth, dark: dark);
+    return aspect == null
+        ? image
+        : AspectRatio(aspectRatio: aspect, child: image);
+  }
+
+  /// 竖看模式下单页渲染高度（视口宽 ÷ 当前页宽高比；比例未载入时按视口高兜底）。
   double get _pageHeight {
     final vp = _viewport;
     if (vp == Size.zero) return 400;
-    if (_aspectCache != null && _aspectCache! > 0) {
-      return vp.width / _aspectCache!;
+    final a = _aspectCache[_index] ?? _aspectCache[0];
+    if (a != null && a > 0) {
+      return vp.width / a;
     }
     return vp.height;
   }
@@ -763,6 +865,7 @@ class SourceViewerState extends State<SourceViewer>
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
+    final dark = identical(p, darkPalette);
     if (_isTextMode) return _buildTextMode(p);
     if (_pageCount == 0) {
       return Center(child: Text('没有页图', style: TextStyle(color: p.muted)));
@@ -799,7 +902,14 @@ class SourceViewerState extends State<SourceViewer>
                       _showLoopHint();
                     }
                   } else if (n is ScrollUpdateNotification) {
-                    _loopAccum = 0;
+                    // iOS 弹性物理越界时 pixels 越出范围、每个小步都发
+                    // ScrollUpdateNotification（Clamping 越界不改 pixels
+                    // 不发）；越界期间累积归 _onPointerMove 触屏越界分支管，
+                    // 不能清零，否则真机竖看循环永不触发。
+                    final m = n.metrics;
+                    final outOfRange = m.pixels > m.maxScrollExtent ||
+                        m.pixels < m.minScrollExtent;
+                    if (_pointers.isEmpty || !outOfRange) _loopAccum = 0;
                     _scheduleScrollPageCheck(); // 页号跟随滚动位置（12-09 用户反馈）
                   }
                   return false;
@@ -857,8 +967,7 @@ class SourceViewerState extends State<SourceViewer>
                                 onPointerSignal: _onItemPointerSignal,
                                 child: Padding(
                                   padding: const EdgeInsets.only(bottom: 6),
-                                  child: Image.file(widget.pagePngs[i],
-                                      fit: BoxFit.fitWidth),
+                                  child: _aspectItem(i, dark),
                                 ),
                               ),
                             ),
@@ -915,8 +1024,8 @@ class SourceViewerState extends State<SourceViewer>
                         key: SourceViewer.transformKey,
                         transform: _matrix,
                         child: Center(
-                            child: Image.file(widget.pagePngs[i],
-                                fit: BoxFit.contain)),
+                            child: _renderPageImage(i,
+                                fit: BoxFit.contain, dark: dark)),
                       ),
                     );
                   },
@@ -971,7 +1080,7 @@ class SourceViewerState extends State<SourceViewer>
               child: Row(mainAxisSize: MainAxisSize.min, children: [
                 Icon(Icons.replay, size: 13, color: p.ground),
                 const SizedBox(width: 5),
-                Text('已回到第一页',
+                Text(_loopHintText,
                     style: TextStyle(fontSize: 12, color: p.ground)),
               ]),
             ),
@@ -1067,7 +1176,44 @@ class SourceViewerState extends State<SourceViewer>
           ),
         ),
       ],
+      if (identical(p, darkPalette) &&
+          widget.allowToneControl &&
+          widget.gpxSourceText == null) ...[
+        if (zoom != null || multi) const _BarDivider(),
+        InkWell(
+          key: const ValueKey('viewer-dark-tone-toggle'),
+          onTap: _cycleDarkTone,
+          borderRadius: BorderRadius.circular(6),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.contrast, size: _barIcon, color: p.ink),
+              const SizedBox(width: 4),
+              Text(widget.darkTone.shortLabel,
+                  style: TextStyle(
+                      fontSize: _barFont,
+                      color: p.ink,
+                      fontFeatures: const [FontFeature.tabularFigures()])),
+            ]),
+          ),
+        ),
+        if (widget.darkTone == DarkScoreTone.soft)
+          InkWell(
+            key: const ValueKey('viewer-soft-brightness-btn'),
+            onTap: _toggleSoftPopover,
+            borderRadius: BorderRadius.circular(6),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+              child: Icon(Icons.tune, size: _barIcon, color: p.ink),
+            ),
+          ),
+      ],
     ];
+    final showSoftBar = identical(p, darkPalette) &&
+        widget.allowToneControl &&
+        widget.gpxSourceText == null &&
+        widget.darkTone == DarkScoreTone.soft &&
+        _softOpen;
     return Positioned(
       right: _barRight,
       bottom: _barBottom,
@@ -1087,19 +1233,88 @@ class SourceViewerState extends State<SourceViewer>
           _onPointerSignal(event.transformed(
               toRoot.clone()..invert()) as PointerSignalEvent);
         },
-        child: AnimatedSize(
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-          alignment: Alignment.bottomRight,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-            decoration: BoxDecoration(
-              color: p.panel,
-              borderRadius: BorderRadius.circular(10),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            if (showSoftBar)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: _softBrightnessPopover(p),
+              ),
+            AnimatedSize(
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.bottomRight,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                decoration: BoxDecoration(
+                  color: p.panel,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(mainAxisSize: MainAxisSize.min, children: children),
+              ),
             ),
-            child: Row(mainAxisSize: MainAxisSize.min, children: children),
-          ),
+          ],
         ),
+      ),
+    );
+  }
+
+  /// 单曲柔光亮度浮动条：无全局遮罩，贴胶囊正上方；拖滑条实时变亮/变暗。
+  Widget _softBrightnessPopover(GuitarBarPalette p) {
+    final pct = (widget.darkSoftBrightness * 100).round();
+    return Container(
+      width: 240,
+      padding: const EdgeInsets.fromLTRB(12, 8, 8, 6),
+      decoration: BoxDecoration(
+        color: p.panel,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: p.border),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            Expanded(
+              child: Text('本曲柔光亮度：$pct%',
+                  style: TextStyle(
+                      fontSize: 12,
+                      color: p.muted,
+                      fontFeatures: const [FontFeature.tabularFigures()])),
+            ),
+            InkWell(
+              key: const ValueKey('viewer-tone-reset'),
+              onTap: _resetDarkTone,
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                child: Text('恢复全局',
+                    style: TextStyle(fontSize: 12, color: p.dataHue)),
+              ),
+            ),
+          ]),
+          SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 3,
+              thumbShape:
+                  const RoundSliderThumbShape(enabledThumbRadius: 6),
+              overlayShape:
+                  const RoundSliderOverlayShape(overlayRadius: 14),
+            ),
+            child: Slider(
+              key: const ValueKey('viewer-soft-brightness-slider'),
+              value: widget.darkSoftBrightness
+                  .clamp(darkSoftBrightnessMin, darkSoftBrightnessMax)
+                  .toDouble(),
+              min: darkSoftBrightnessMin,
+              max: darkSoftBrightnessMax,
+              onChanged: (v) => widget.onDarkSoftBrightnessChanged?.call(v),
+            ),
+          ),
+        ],
       ),
     );
   }

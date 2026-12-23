@@ -131,7 +131,7 @@ class AbRecorder {
     try {
       await _rec.stop();
     } catch (_) {}
-    await _afterRecStop();
+    _afterRecStop();
     final dataLen = _bytes;
     await _backfill(file, dataLen);
     return AbRecording(file, (dataLen / (_rate * 2) * 1000).round(), _rate);
@@ -152,7 +152,7 @@ class AbRecorder {
     try {
       await _rec.stop();
     } catch (_) {}
-    await _afterRecStop();
+    _afterRecStop();
     try {
       await file.delete();
     } catch (_) {}
@@ -160,11 +160,12 @@ class AbRecorder {
   }
 
   /// 采集停掉之后：录音插件会把共享音频会话停掉，曲谱可能还在播，重新激活。
-  Future<void> _afterRecStop() async {
+  /// 非 iOS 平台是纯同步空操作，不给停止流程加任何等待。
+  void _afterRecStop() {
     noteRecorderStopped();
-    try {
-      await activateAudioSession();
-    } catch (_) {}
+    if (Platform.isIOS) {
+      unawaited(activateAudioSession().catchError((Object _) {}));
+    }
   }
 
   /// 回填 WAV 头：RIFF 块总长（偏移 4）与 data 块长（偏移 40）。

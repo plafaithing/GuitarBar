@@ -18,6 +18,7 @@ import 'gbar_background.dart';
 import 'profile/profile_page.dart';
 import 'theme.dart';
 import 'tip_bar.dart';
+import 'top_bar_scroll.dart';
 import 'toolbox/toolbox_page.dart';
 import 'tuner/tuner_page.dart';
 
@@ -49,6 +50,12 @@ class _RootPageState extends State<RootPage>
   static const Duration _fadeDuration = Duration(milliseconds: 150);
 
   late final TuningJump _jump;
+
+  /// 三个页签各自的定位键：点顶栏回顶部时只遍历当前页签的滚动视图。
+  final List<GlobalKey> _tabKeys = [GlobalKey(), GlobalKey(), GlobalKey()];
+
+  /// 点顶栏（非按钮处）回到当前页签顶部（iOS 点状态栏回顶的同款能力）。
+  void _scrollActiveTabToTop() => scrollSubtreeToTop(_tabKeys[_tab].currentContext);
 
   @override
   void initState() {
@@ -184,6 +191,7 @@ class _RootPageState extends State<RootPage>
       final body = Stack(children: [
         for (var i = 0; i < _titles.length; i++)
           Positioned.fill(
+            key: _tabKeys[i],
             child: IgnorePointer(
               ignoring: i != _tab,
               child: AnimatedOpacity(
@@ -233,11 +241,14 @@ class _RootPageState extends State<RootPage>
         // 截断成实色带。
         child: Scaffold(
           backgroundColor: Colors.transparent,
-          appBar: AppBar(
-            title: Text(_titles[_tab]),
-            // 顶栏的练习计时按钮：窄屏（有顶栏）下任何页签都能一键开始 /
-            // 停止；宽屏没有顶栏，计时在侧栏底部的计时卡上。
-            actions: const [_AppBarTimerButton()],
+          appBar: TappableAppBar(
+            onTap: _scrollActiveTabToTop,
+            child: AppBar(
+              title: Text(_titles[_tab]),
+              // 顶栏的练习计时按钮：窄屏（有顶栏）下任何页签都能一键开始 /
+              // 停止；宽屏没有顶栏，计时在侧栏底部的计时卡上。
+              actions: const [_AppBarTimerButton()],
+            ),
           ),
           body: body,
           bottomNavigationBar: Container(

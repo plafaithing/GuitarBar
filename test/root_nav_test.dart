@@ -187,12 +187,8 @@ void main() {
     await tester.tap(startButton);
     await tester.pump();
     expect(PracticeTimer.I.running, isFalse);
-    // 提示只在按下按钮的地方出一条（提示条）。
-    expect(
-        find.descendant(
-            of: find.byType(SnackBar),
-            matching: find.text('练习不足 30 秒，未计入打卡')),
-        findsOneWidget);
+    // 提示只在按下按钮的地方出一条（顶部胶囊）。
+    expect(find.text('练习不足 30 秒，未计入打卡'), findsOneWidget);
     expect(find.text('开始练习'), findsWidgets);
     expect(await db.select(db.practiceSessions).get(), isEmpty);
     await unmount(tester);
@@ -256,13 +252,8 @@ void main() {
       expect(PracticeTimer.I.running, isFalse);
       expect(find.descendant(of: button, matching: find.text(startLabel)),
           findsOneWidget);
-      // 提示只出一条（提示条），并且这次停止没有写进打卡。
+      // 提示只出一条（顶部胶囊），并且这次停止没有写进打卡。
       expect(find.text('练习不足 30 秒，未计入打卡'), findsOneWidget);
-      expect(
-          find.descendant(
-              of: find.byType(SnackBar),
-              matching: find.text('练习不足 30 秒，未计入打卡')),
-          findsOneWidget);
       expect(await db.select(db.practiceSessions).get(), isEmpty);
       await unmount(tester);
     });

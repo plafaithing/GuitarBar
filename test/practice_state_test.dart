@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:guitarbar/core/score/dark_score_tone.dart';
 import 'package:guitarbar/core/score/practice_state.dart';
 
 // 单曲练琴状态（practice_state.dart）：JSON 往返、宽容解析、
@@ -180,5 +181,62 @@ void main() {
     expect(state.removeRecording('recordings/没有.wav'), isFalse);
     expect(state.recordings.map((r) => r.file).toList(),
         ['recordings/r1.wav', 'recordings/r3.wav']);
+  });
+
+  test('深色滤色单曲覆盖：缺省 null，非法/越界回落 null，正常值 JSON 往返', () {
+    final empty = PracticeState();
+    expect(empty.darkTone, isNull);
+    expect(empty.darkSoftBrightness, isNull);
+    expect(PracticeState.fromJson(empty.toJson()).darkTone, isNull);
+
+    for (final bad in [
+      {'darkTone': 'sepia', 'darkSoftBrightness': 0.47},
+      {'darkTone': 2, 'darkSoftBrightness': 0.87},
+      {'darkTone': '', 'darkSoftBrightness': '0.68'},
+      {'darkTone': null, 'darkSoftBrightness': double.infinity},
+      {'darkTone': 'bad', 'darkSoftBrightness': double.nan},
+    ]) {
+      final s = PracticeState.fromJson(bad);
+      expect(s.darkTone, isNull, reason: '非法 darkTone 回落 null：$bad');
+      expect(s.darkSoftBrightness, isNull,
+          reason: '越界/非法 darkSoftBrightness 回落 null：$bad');
+    }
+
+    final state = PracticeState(darkTone: 'soft', darkSoftBrightness: 0.75);
+    final back = PracticeState.fromJson(state.toJson());
+    expect(back.darkTone, 'soft');
+    expect(back.darkSoftBrightness, 0.75);
+    // 边界值 0.48 / 0.86 合法。
+    expect(
+        PracticeState.fromJson({'darkSoftBrightness': 0.48})
+            .darkSoftBrightness,
+        0.48);
+    expect(
+        PracticeState.fromJson({'darkSoftBrightness': 0.86})
+            .darkSoftBrightness,
+        0.86);
+  });
+
+  test('护眼色彩矩阵：暖黑反色端点与柔光亮度夹持', () {
+    List<int> apply(List<double> m, int r, int g, int b) => [
+          (m[0] * r + m[1] * g + m[2] * b + m[4]).round(),
+          (m[5] * r + m[6] * g + m[7] * b + m[9]).round(),
+          (m[10] * r + m[11] * g + m[12] * b + m[14]).round(),
+        ];
+    expect(apply(darkInvertColorMatrix, 255, 255, 255), [28, 27, 24]);
+    expect(apply(darkInvertColorMatrix, 0, 0, 0), [223, 218, 208]);
+
+    final soft = darkSoftPaperColorMatrix(0.68);
+    expect(soft[0], closeTo(0.68, 1e-9));
+    expect(soft[6], closeTo(0.68 * 0.96, 1e-9));
+    expect(soft[12], closeTo(0.68 * 0.89, 1e-9));
+    expect(soft[18], 1);
+    // 越界夹持 0.48..0.86。
+    expect(darkSoftPaperColorMatrix(0.1)[0], closeTo(0.48, 1e-9));
+    expect(darkSoftPaperColorMatrix(0.1)[6], closeTo(0.48 * 0.96, 1e-9));
+    expect(darkSoftPaperColorMatrix(0.99)[0], closeTo(0.86, 1e-9));
+    expect(darkSoftPaperColorMatrix(0.99)[12], closeTo(0.86 * 0.89, 1e-9));
+    // 原色不套滤镜。
+    expect(darkScoreMatrix(DarkScoreTone.raw, 0.68), isNull);
   });
 }

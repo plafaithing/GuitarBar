@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/score/dark_score_tone.dart';
+import '../../core/score/ocr_text.dart';
 import '../../core/stats.dart';
 import '../../data/backup.dart';
 import '../../data/database.dart';
@@ -145,6 +147,12 @@ class _ProfilePageState extends State<ProfilePage> {
                     seg,
                   ]);
                 }),
+                // 深色模式 PDF/图片谱护眼滤色：仅深色下显示，浅色模式整组隐藏。
+                if (identical(p, darkPalette)) ...[
+                  const Divider(),
+                  const SizedBox(height: 4),
+                  _darkScoreSettings(p, theme),
+                ],
                 const Divider(),
                 const SizedBox(height: 4),
                 // 调试模式行（I2）：控制调音页诊断行显隐。
@@ -643,8 +651,7 @@ class _ProfilePageState extends State<ProfilePage> {
   Future<void> _makeUpSession() async {
     final minutes = int.tryParse(_minutesCtrl.text.trim());
     if (minutes == null || minutes <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          tipBar(Text('请先输入有效的补卡分钟数')));
+      showTip(context, Text('请先输入有效的补卡分钟数'));
       return;
     }
     final now = DateTime.now();
@@ -666,6 +673,29 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   // ---- 数据分组 ----
+
+  void _showOcrDiag() {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('OCR 诊断'),
+        content: SizedBox(
+          width: 520,
+          height: 360,
+          child: SingleChildScrollView(
+            child: SelectableText(
+              lastOcrText ?? '（本次运行还没有识别记录）',
+              style: TextStyle(fontSize: 13, color: ctx.palette.ink),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('关闭')),
+        ],
+      ),
+    );
+  }
 
   Widget _dataPanel(GuitarBarPalette p) {
     // 窄宽度下按钮行放不下（复核实测 360 宽溢出 23px）——上下排布；
@@ -699,8 +729,13 @@ class _ProfilePageState extends State<ProfilePage> {
             OutlinedButton(
                 onPressed: () => unawaited(_importZip()),
                 child: const Text('导入归档包')),
+            // 看最近一次页面识别引擎实际吐出的文字（排查"识别不出调弦"用）。
+            OutlinedButton(
+                onPressed: _showOcrDiag, child: const Text('OCR 诊断')),
           ]);
-      if (box.maxWidth < 500) {
+      // 阈值按 5 个按钮的总宽取：iPad 竖屏 + 界面缩放 130% 时面板内宽约
+      // 557px，放进 Row 会溢出（走查实测约 45px）。
+      if (box.maxWidth < 660) {
         return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -719,35 +754,32 @@ class _ProfilePageState extends State<ProfilePage> {
   Future<void> _exportData() async {
     final ok = await exportToFile(_db);
     if (mounted && ok) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(tipBar(Text('已导出')));
+      showTip(context, Text('已导出'));
     }
   }
 
   /// 导入 JSON 备份：backup.dart 契约——失败会抛异常（事务整体回滚，
   /// 数据库保持原状），此处 catch 并向用户提示失败原因；取消选择静默返回。
   Future<void> _importData() async {
-    final messenger = ScaffoldMessenger.of(context);
     try {
       final ok = await importFromFile(_db);
-      if (ok) {
-        messenger.showSnackBar(tipBar(Text('导入完成')));
+      if (ok && mounted) {
+        showTip(context, Text('导入完成'));
         // 导入替换练习记录表 → watch 流自动重发，统计/热力图同步刷新。
       }
     } catch (e) {
-      messenger.showSnackBar(tipBar(Text('导入失败: $e')));
+      if (mounted) showTip(context, Text('导入失败: $e'));
     }
   }
 
   Future<void> _exportZip() async {
-    final messenger = ScaffoldMessenger.of(context);
     try {
       final ok = await exportArchiveToFile(_db);
       if (mounted && ok) {
-        messenger.showSnackBar(tipBar(Text('已导出归档包')));
+        showTip(context, Text('已导出归档包'));
       }
     } catch (e) {
-      messenger.showSnackBar(tipBar(Text('导出失败: $e')));
+      if (mounted) showTip(context, Text('导出失败: $e'));
     }
   }
 
@@ -755,7 +787,6 @@ class _ProfilePageState extends State<ProfilePage> {
   /// 备份现有数据）。库连接是启动时一次性建立的，运行中的连接仍指向
   /// 旧文件——必须重启应用才生效，用对话框明示（不能只靠 snackbar 一闪）。
   Future<void> _importZip() async {
-    final messenger = ScaffoldMessenger.of(context);
     try {
       final ok = await importArchiveFromFile();
       if (!ok || !mounted) return;
@@ -772,11 +803,100 @@ class _ProfilePageState extends State<ProfilePage> {
         ),
       );
     } catch (e) {
-      messenger.showSnackBar(tipBar(Text('导入失败: $e')));
+      if (mounted) showTip(context, Text('导入失败: $e'));
     }
   }
 
   // ---- 公共 ----
+
+  /// 深色模式 PDF/图片谱护眼设置（仅深色下渲染）：默认效果 + 柔光亮度
+  /// 与实时小样预览 + 是否允许曲谱页独立调节。
+  Widget _darkScoreSettings(GuitarBarPalette p, ThemeSettingsState theme) {
+    final pct = (theme.darkScoreSoftBrightness * 100).round();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('暗色谱面默认效果',
+            style: TextStyle(
+                fontSize: 16, fontWeight: FontWeight.w500, color: p.ink)),
+        const SizedBox(height: 2),
+        Text('所有未单独覆盖（或关闭曲谱页调节开关）的 PDF/图片统一按此显示',
+            style: TextStyle(fontSize: 12, color: p.muted)),
+        const SizedBox(height: 8),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SegmentedButton<DarkScoreTone>(
+            key: const Key('dark-score-tone-seg'),
+            segments: [
+              for (final t in DarkScoreTone.values)
+                ButtonSegment(value: t, label: Text(t.fullLabel)),
+            ],
+            selected: {theme.darkScoreTone},
+            onSelectionChanged: (s) => theme.setDarkScoreTone(s.first),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Text('柔光默认亮度',
+                          style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w500,
+                              color: p.ink)),
+                      const Spacer(),
+                      Text('$pct%',
+                          style: TextStyle(
+                              fontSize: 13,
+                              color: p.dataHue,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures()
+                              ])),
+                    ],
+                  ),
+                  Slider(
+                    key: const Key('dark-soft-brightness-slider'),
+                    value: theme.darkScoreSoftBrightness
+                        .clamp(darkSoftBrightnessMin, darkSoftBrightnessMax)
+                        .toDouble(),
+                    min: darkSoftBrightnessMin,
+                    max: darkSoftBrightnessMax,
+                    divisions: 38,
+                    onChanged: (v) => theme.setDarkScoreSoftBrightness(v),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            _DarkScoreThumb(
+                tone: theme.darkScoreTone,
+                brightness: theme.darkScoreSoftBrightness),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Material(
+          type: MaterialType.transparency,
+          child: SwitchListTile(
+            key: const Key('allow-per-score-dark-tone'),
+            contentPadding: EdgeInsets.zero,
+            title: Text('允许在曲谱页独立调节',
+                style: TextStyle(
+                    fontSize: 16, fontWeight: FontWeight.w500, color: p.ink)),
+            subtitle: Text(
+                '开启后可在 PDF/图片右下角按曲谱单独调整效果与柔光亮度；关闭则统一按全局默认显示',
+                style: TextStyle(fontSize: 12, color: p.muted)),
+            value: theme.allowPerScoreDarkTone,
+            onChanged: theme.setAllowPerScoreDarkTone,
+          ),
+        ),
+      ],
+    );
+  }
 
   /// V2：面板融底色（ground 与页面背景同色，只剩 1px 边框勾轮廓）。
   /// 圆角统一 12（2026-12 规格书 1.3：容器/卡片/面板 12px）。
@@ -873,12 +993,90 @@ class _ProfilePageState extends State<ProfilePage> {
     final conflict = await sc.rebind(a, key);
     if (!mounted) return;
     if (conflict != null) {
-      ScaffoldMessenger.of(context).showSnackBar(tipBar(Text(
-          '「${scoreKeyLabel(key)}」已用于「${kScoreShortcutDesc[conflict]}」，未更改')));
+      showTip(context, Text(
+          '「${scoreKeyLabel(key)}」已用于「${kScoreShortcutDesc[conflict]}」，未更改'));
     }
   }
 
   String _mmss(int s) => '${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
+}
+
+/// 设置页迷你谱面小样：模拟白底黑字曲谱，随默认效果与亮度实时套滤镜。
+class _DarkScoreThumb extends StatelessWidget {
+  const _DarkScoreThumb({required this.tone, required this.brightness});
+  final DarkScoreTone tone;
+  final double brightness;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    Widget sample = const CustomPaint(
+      size: Size(84, 54),
+      painter: _DarkScoreSamplePainter(),
+    );
+    final matrix = darkScoreMatrix(tone, brightness);
+    if (matrix != null) {
+      sample =
+          ColorFiltered(colorFilter: ColorFilter.matrix(matrix), child: sample);
+    }
+    return Container(
+      width: 84,
+      height: 54,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: p.border),
+      ),
+      child: sample,
+    );
+  }
+}
+
+/// 小样画的是「白底黑字谱面」内容本身（滤镜输入），不是界面颜色。
+class _DarkScoreSamplePainter extends CustomPainter {
+  const _DarkScoreSamplePainter();
+
+  static const _paper = Color(0xFFFFFFFF);
+  static const _ink = Color(0xFF111111);
+  static const _line = Color(0xFF8A8A8A);
+  static const _red = Color(0xFFD13B3B);
+  static const _blue = Color(0xFF2563EB);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawRect(Offset.zero & size, Paint()..color = _paper);
+    final ink = Paint()..color = _ink;
+    final line = Paint()
+      ..color = _line
+      ..strokeWidth = 0.7;
+    final note = Paint()..color = _ink;
+    // 标题与调弦行。
+    canvas.drawRect(const Rect.fromLTWH(7, 6, 34, 3), ink);
+    canvas.drawRect(const Rect.fromLTWH(7, 11, 48, 1.5), line);
+    // 两行简化的六线谱 + 音符数字块。
+    for (var g = 0; g < 2; g++) {
+      final top = 19.0 + g * 17;
+      for (var s = 0; s < 4; s++) {
+        final y = top + s * 2.2;
+        canvas.drawLine(Offset(7, y), Offset(size.width - 7, y), line);
+      }
+      for (var n = 0; n < 4; n++) {
+        final x = 14.0 + n * 16 + g * 4;
+        final y = top + ((n + g) % 4) * 2.2 - 2;
+        canvas.drawRect(Rect.fromLTWH(x, y, 4, 4), note);
+      }
+    }
+    canvas.drawRect(
+        const Rect.fromLTWH(62, 27, 10, 1.5), Paint()..color = _blue);
+    canvas.drawCircle(Offset(48, 24), 3.5,
+        Paint()
+          ..color = _red
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1);
+  }
+
+  @override
+  bool shouldRepaint(covariant _DarkScoreSamplePainter oldDelegate) => false;
 }
 
 /// "按下新按键"捕获对话框：焦点自持，下一个非修饰键即结果；Esc 取消。

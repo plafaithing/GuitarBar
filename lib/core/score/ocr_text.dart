@@ -159,6 +159,10 @@ class WindowsOcrBackend implements OcrBackend {
   Future<List<OcrLine>?> recognizeLayout(Uint8List png) async => null;
 }
 
+/// 最近一次页面识别的原始文字（诊断用：个人中心「OCR 诊断」里看）。
+/// iPad 上识别不出调弦时，靠它看到识别引擎实际吐出的文字。
+String? lastOcrText;
+
 /// 页面图 → 文字。识别前把图放宽到约 [targetWidth]：
 /// 200 DPI 的谱面里 ♩=76 这类小标注直接识别不出来，放大 1.5 倍后稳定
 /// 识别（2026-12-15 用转曲 PDF 实测；「= 76」这行在原尺寸下整行丢失）。
@@ -169,10 +173,16 @@ Future<String?> recognizePageText(
   int targetWidth = 3700,
 }) async {
   try {
-    if (!await backend.isAvailable()) return null;
+    if (!await backend.isAvailable()) {
+      lastOcrText = '（本机 OCR 不可用）';
+      return null;
+    }
     final png = await Isolate.run(() => _prepared(pagePng, targetWidth));
-    return await backend.recognizePng(png);
+    final text = await backend.recognizePng(png);
+    lastOcrText = text ?? '（识别结果为空）';
+    return text;
   } catch (_) {
+    lastOcrText = '（识别过程出错）';
     return null;
   }
 }

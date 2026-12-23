@@ -391,7 +391,13 @@ class _PlayBarState extends State<PlayBar> with TickerProviderStateMixin {
                 constraints: BoxConstraints(
                   maxWidth: math.min(math.max(0.0, _laneW - 32), 360),
                 ),
-                child: w.recPanel!,
+                // 面板内部空白点按也要拦下：否则会穿透到下面的谱面，
+                // 被当成"点其他位置"把面板收掉。
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {},
+                  child: w.recPanel!,
+                ),
               ),
             );
         return SafeArea(

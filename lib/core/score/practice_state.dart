@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'dark_score_tone.dart';
+
 /// 单曲练琴状态（V1.4 规格 2.2）：随曲谱存 `scores.practiceStateJson`，
 /// 打开曲谱时恢复上次的倍速、AB 段、插针位置、书签与录音记录。
 /// 纯 Dart 模型，不依赖 Flutter。
@@ -41,6 +43,8 @@ class PracticeState {
     this.lastLoopA,
     this.lastLoopB,
     this.lastPosSeconds,
+    this.darkTone,
+    this.darkSoftBrightness,
     List<PracticeBookmark>? bookmarks,
     List<PracticeRecording>? recordings,
   })  : bookmarks = bookmarks ?? [],
@@ -57,6 +61,12 @@ class PracticeState {
   double? lastLoopB;
   double? lastPosSeconds;
 
+  /// 单曲深色滤色覆盖（'invert' | 'soft' | 'raw'；null = 跟随全局）。
+  String? darkTone;
+
+  /// 单曲柔光亮度覆盖（0.48..0.86；null = 跟随全局）。
+  double? darkSoftBrightness;
+
   final List<PracticeBookmark> bookmarks;
   final List<PracticeRecording> recordings;
 
@@ -65,6 +75,9 @@ class PracticeState {
         if (lastLoopA != null) 'lastLoopA': lastLoopA,
         if (lastLoopB != null) 'lastLoopB': lastLoopB,
         if (lastPosSeconds != null) 'lastPosSeconds': lastPosSeconds,
+        if (darkTone != null) 'darkTone': darkTone,
+        if (darkSoftBrightness != null)
+          'darkSoftBrightness': darkSoftBrightness,
         'bookmarks': [for (final b in bookmarks) b.toJson()],
         'recordings': [for (final r in recordings) r.toJson()],
       };
@@ -92,6 +105,14 @@ class PracticeState {
           : null,
       lastPosSeconds: _usable(decoded['lastPosSeconds'])
           ? _clampSeconds(decoded['lastPosSeconds'] as num)
+          : null,
+      darkTone: DarkScoreTone.tryParse(decoded['darkTone'])?.storage,
+      darkSoftBrightness: _usable(decoded['darkSoftBrightness']) &&
+              (decoded['darkSoftBrightness'] as num).toDouble() >=
+                  darkSoftBrightnessMin &&
+              (decoded['darkSoftBrightness'] as num).toDouble() <=
+                  darkSoftBrightnessMax
+          ? (decoded['darkSoftBrightness'] as num).toDouble()
           : null,
     );
     final bs = decoded['bookmarks'];

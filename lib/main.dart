@@ -65,6 +65,43 @@ Future<void> main() async {
   ], child: const GuitarBarApp()));
 }
 
+/// 界面缩放的应用框架（MaterialApp.builder）：按 [scale] 把内容逻辑尺寸
+/// 缩为 屏幕 ÷ scale，布局后整体放大回屏幕大小；100% 时原样返回。
+///
+/// 根视图给的是紧约束，SizedBox 直接被撑回真实尺寸再放大就会越界、把
+/// 底栏裁出屏幕——必须先用 Align 放松约束。安全区 / 键盘也按 ÷scale 折算，
+/// 乘回屏幕后与真实像素等大。
+Widget applyUiScale(BuildContext context, Widget? child, double scale) {
+  if (scale == 1.0 || child == null) {
+    return child ?? const SizedBox.shrink();
+  }
+  final mq = MediaQuery.of(context);
+  return LayoutBuilder(builder: (_, box) {
+    final w = box.maxWidth / scale;
+    final h = box.maxHeight / scale;
+    final data = mq.copyWith(
+      size: Size(w, h),
+      padding: mq.padding / scale,
+      viewPadding: mq.viewPadding / scale,
+      viewInsets: mq.viewInsets / scale,
+    );
+    return ClipRect(
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: Transform.scale(
+          scale: scale,
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: w,
+            height: h,
+            child: MediaQuery(data: data, child: child),
+          ),
+        ),
+      ),
+    );
+  });
+}
+
 class GuitarBarApp extends StatelessWidget {
   const GuitarBarApp({super.key});
 
@@ -80,31 +117,8 @@ class GuitarBarApp extends StatelessWidget {
               // 界面缩放：整体 Transform 放大 + 反向 SizedBox（逻辑宽高 =
               // 实际 ÷ 缩放），内容区等效变窄、字与控件一起变大，命中测试
               // 由 Transform 逆变换自动对齐。
-              builder: (context, child) {
-                final scale = theme.uiScale;
-                if (scale == 1.0 || child == null) {
-                  return child ?? const SizedBox.shrink();
-                }
-                return LayoutBuilder(builder: (_, box) {
-                  final w = box.maxWidth / scale;
-                  final h = box.maxHeight / scale;
-                  return ClipRect(
-                    child: Transform.scale(
-                      scale: scale,
-                      alignment: Alignment.topLeft,
-                      child: SizedBox(
-                        width: w,
-                        height: h,
-                        child: MediaQuery(
-                          data: MediaQuery.of(context)
-                              .copyWith(size: Size(w, h)),
-                          child: child,
-                        ),
-                      ),
-                    ),
-                  );
-                });
-              },
+              builder: (context, child) =>
+                  applyUiScale(context, child, theme.uiScale),
               home: const RootPage(),
             ),
       );

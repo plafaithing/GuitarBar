@@ -27,6 +27,7 @@ import '../../state/theme_settings.dart';
 import '../../state/shortcut_settings.dart';
 import '../../state/tuning_jump.dart';
 import '../../state/tuning_state.dart';
+import '../../core/score/dark_score_tone.dart';
 import '../../core/score/practice_state.dart';
 import '../../core/score/score_ir.dart';
 import '../../core/score/score_repository.dart';
@@ -35,6 +36,7 @@ import '../gbar_background.dart';
 import '../gbar_dropdown.dart';
 import '../theme.dart';
 import '../tip_bar.dart';
+import '../top_bar_scroll.dart';
 import 'ab_record_session.dart';
 import 'image_order_dialog.dart';
 import 'note_edit_sheet.dart';
@@ -235,6 +237,10 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
     if (_drawerOpen) setState(() => _drawerOpen = false);
   }
 
+  void _closeRecPanel() {
+    if (_recOpen) setState(() => _recOpen = false);
+  }
+
   /// 播放头拍位（ValueNotifier）：TabView 的播放头 painter repaint 直连。
   final ValueNotifier<double> _playheadBeat = ValueNotifier(0);
 
@@ -244,6 +250,32 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
   /// 沉浸态播放条展开态（2026-12-15 用户需求）：默认收成小圆球，点球
   /// 展开为正常播放条；点岛身"收起"钮或退出沉浸回到圆球。
   bool _immersiveBarExpanded = false;
+
+  /// 沉浸态圆球拖动后的位置（相对页面 body 左上角；null = 默认停靠角）。
+  /// 本次运行内记忆：展开再收起仍回到拖到的位置。
+  Offset? _ballPos;
+  static const double _ballSize = 48;
+  static const double _ballMargin = 16;
+
+  Offset _clampBallPos(Offset pos, Size size, EdgeInsets pad) {
+    final minX = _ballMargin + pad.left;
+    final maxX =
+        math.max(minX, size.width - _ballSize - _ballMargin - pad.right);
+    final minY = _ballMargin + pad.top;
+    final maxY =
+        math.max(minY, size.height - _ballSize - _ballMargin - pad.bottom);
+    return Offset(pos.dx.clamp(minX, maxX), pos.dy.clamp(minY, maxY));
+  }
+
+  Offset _ballPosition(Size size, EdgeInsets pad) {
+    final stored = _ballPos;
+    if (stored != null) return _clampBallPos(stored, size, pad);
+    final left = _corner == PlayBarCorner.left
+        ? _ballMargin
+        : size.width - _ballSize - _ballMargin;
+    return _clampBallPos(
+        Offset(left, size.height - _ballSize - _ballMargin), size, pad);
+  }
 
   /// 鼠标悬停 / 按住拖拽播放条浮层（PlayBar 上报）：期间暂停自动缩回。
   bool _barInteracting = false;
@@ -340,10 +372,8 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
   /// 渐进自动提速提示（播放器每档触发）。
   void _showAutoRate(double r) {
     if (mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(tipBar(Text('渐进提速至 ${r.toStringAsFixed(2)}x'),
-            duration: const Duration(seconds: 1)));
+      showTip(context, Text('渐进提速至 ${r.toStringAsFixed(2)}x'),
+          duration: const Duration(seconds: 1));
     }
   }
 
@@ -667,8 +697,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
         await _reload();
       } catch (e) {
         if (mounted) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(tipBar(Text('保存失败：$e')));
+          showTip(context, Text('保存失败：$e'));
         }
       }
     } finally {
@@ -687,13 +716,11 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
         await _repo!.updateIrJson(_currentScoreId, jsonEncode(next.toJson()));
         await _reload();
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-              tipBar(Text('小节已清空；音符补录将在后续版本提供')));
+          showTip(context, Text('小节已清空；音符补录将在后续版本提供'));
         }
       } catch (e) {
         if (mounted) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(tipBar(Text('保存失败：$e')));
+          showTip(context, Text('保存失败：$e'));
         }
       }
     } finally {
@@ -842,15 +869,14 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
         // 无从排查（用户实证）——原因一次性提示（缺失采样文件名等）。
         final reason = _samplePlayer.lastFailReason;
         if (mounted && reason != null) {
-          ScaffoldMessenger.of(context).showSnackBar(tipBar(
+          showTip(context,
               Text('采样音色不可用（$reason），已切换合成音色'),
-              duration: const Duration(seconds: 3)));
+              duration: const Duration(seconds: 3));
         }
         final rendered = renderScore(ir);
         if (rendered.seconds == 0) {
           if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-                tipBar(Text('这份谱还没有可演奏的音符')));
+            showTip(context, Text('这份谱还没有可演奏的音符'));
           }
           return;
         }
@@ -872,8 +898,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
       if (mounted) setState(() {});
     } catch (e) {
       if (mounted && gen == _switchGen) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('播放失败：$e')));
+        showTip(context, Text('播放失败：$e'));
       }
     } finally {
       if (mounted && gen == _switchGen) {
@@ -1076,11 +1101,61 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
 
   /// 半秒防抖：连续改动合并成一次写入。
   void _schedulePracticeSave() {
-    if (_practice == null || _repo == null || _ir == null) return;
+    if (_practice == null || _repo == null) return;
     _practiceTimer?.cancel();
     _practiceTimer = Timer(const Duration(milliseconds: 500), () {
       unawaited(_savePracticeNow());
     });
+  }
+
+  /// 当前生效的深色护眼档位与柔光亮度：浅色强制原色；深色关全局开关时
+  /// 忽略单曲覆盖（不清除已存值）；开启时单曲值 ?? 全局值。
+  ({DarkScoreTone tone, double brightness}) _effectiveDarkFilter(
+      bool dark) {
+    if (!dark) {
+      return (
+        tone: DarkScoreTone.raw,
+        brightness: _theme.darkScoreSoftBrightness
+      );
+    }
+    final st = _practice;
+    if (!_theme.allowPerScoreDarkTone) {
+      return (
+        tone: _theme.darkScoreTone,
+        brightness: _theme.darkScoreSoftBrightness
+      );
+    }
+    return (
+      tone: DarkScoreTone.tryParse(st?.darkTone) ?? _theme.darkScoreTone,
+      brightness: st?.darkSoftBrightness ?? _theme.darkScoreSoftBrightness,
+    );
+  }
+
+  void _onDarkToneChanged(DarkScoreTone tone) {
+    final st = _practice;
+    if (st == null) return;
+    setState(() => st.darkTone = tone.storage);
+    unawaited(_savePracticeNow());
+  }
+
+  void _onDarkSoftBrightnessChanged(double v) {
+    final st = _practice;
+    if (st == null) return;
+    setState(() {
+      st.darkSoftBrightness =
+          v.clamp(darkSoftBrightnessMin, darkSoftBrightnessMax).toDouble();
+    });
+    _schedulePracticeSave();
+  }
+
+  void _resetDarkTone() {
+    final st = _practice;
+    if (st == null) return;
+    setState(() {
+      st.darkTone = null;
+      st.darkSoftBrightness = null;
+    });
+    unawaited(_savePracticeNow());
   }
 
   /// 当前插针 / 播放位置（秒）：播放 / 暂停中取实时位置，停止态取插针。
@@ -1326,9 +1401,9 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
         _samplePlayer.onCountInEnding = null;
         final reason = _samplePlayer.lastFailReason;
         if (reason != null) {
-          ScaffoldMessenger.of(context).showSnackBar(tipBar(
+          showTip(context,
               Text('采样音色不可用（$reason），已切换合成音色干录'),
-              duration: const Duration(seconds: 3)));
+              duration: const Duration(seconds: 3));
         }
         final rendered = renderScore(ir);
         if (rendered.seconds == 0) {
@@ -1567,8 +1642,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
       if (gen == _recPlayGen) {
         await _stopRecPlayback();
         if (mounted) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(tipBar(Text('回放失败：$e')));
+          showTip(context, Text('回放失败：$e'));
         }
       }
     }
@@ -1752,8 +1826,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
     // 书签可能存的是重新解析前的曲谱：越界的范围不写进 AB（曲谱里
     // 没有这段可播），提示后保持现状。
     if (total > 0 && (b.loopA > total || b.loopB > total)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          tipBar(Text('这个书签的范围已经超出曲谱，没有应用')));
+      showTip(context, Text('这个书签的范围已经超出曲谱，没有应用'));
       return;
     }
     _loopA = b.loopA;
@@ -1790,8 +1863,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
     final name = await _askBookmarkName(b.name, '重命名分段书签');
     if (name == null || name.isEmpty || name == b.name || !mounted) return;
     if (st.bookmarks.any((e) => e.name == name && !identical(e, b))) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(tipBar(Text('已有同名书签，保留原名')));
+      showTip(context, Text('已有同名书签，保留原名'));
       return;
     }
     final i = st.bookmarks.indexWhere((e) => e.name == b.name);
@@ -2180,6 +2252,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
         _ir = null;
         _pages = null;
         _practice = null;
+        _viewerKey = GlobalKey<SourceViewerState>();
         _rendering = false;
         _playheadBeat.value = 0;
       });
@@ -2247,18 +2320,54 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
     if (nav.canPop()) nav.pop();
   }
 
-  /// 谱面之外的空白点击：只收起工具翼（沉浸切换只由谱面空白
+  /// 谱面之外的空白点击：只收起工具翼 / 自录面板（沉浸切换只由谱面空白
   /// TabView.onBlankTap、顶栏图标与 F 键触发——透明工具翼后面的点穿
   /// 不当谱面空白）。
   void _onBodyBlankTap() {
     _shortcutFocus.requestFocus();
-    if (_drawerOpen) {
+    if (_drawerOpen || _recOpen) {
       _closePlayBarDrawer();
+      _closeRecPanel();
       return;
     }
     if (_row?.sourceType == 'gtp' && _ir != null) {
       _toggleImmersive();
     }
+  }
+
+  /// 顶栏空白点击：收起浮层，并把 PDF/图片谱的竖看（连续滚动）拉回顶部。
+  /// 横看分页与 GTP 谱没有纵向查看滚动，自然无操作。
+  void _onTopBarBlankTap() {
+    _closePlayBarDrawer();
+    _closeRecPanel();
+    if (_isSheetSource) _scrollViewerToTop();
+  }
+
+  void _scrollViewerToTop() {
+    final root = _viewerKey.currentContext;
+    if (root == null) return;
+    ScrollPosition? pos;
+    void visit(Element e) {
+      if (pos != null) return;
+      if (e is StatefulElement && e.state is ScrollableState) {
+        final s = e.state as ScrollableState;
+        if (s.widget.axisDirection == AxisDirection.down &&
+            s.position.hasPixels) {
+          pos = s.position;
+          return;
+        }
+      }
+      e.visitChildren(visit);
+    }
+
+    root.visitChildElements(visit);
+    final p = pos;
+    if (p == null || !p.hasContentDimensions || !p.hasViewportDimension) {
+      return;
+    }
+    p.animateTo(0,
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeOutCubic);
   }
 
   /// 打开链接备注（2026-11-03 走查三件套）：系统默认浏览器。
@@ -2273,8 +2382,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
         !(uri.scheme == 'http' || uri.scheme == 'https') ||
         uri.host.isEmpty) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('链接无效：$url')));
+        showTip(context, Text('链接无效：$url'));
       }
       return;
     }
@@ -2290,14 +2398,12 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
           exception: e, stack: st, library: 'score_detail_page',
           context: ErrorDescription('launchUrl')));
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            tipBar(Text('无法打开链接（系统未响应）')));
+        showTip(context, Text('无法打开链接（系统未响应）'));
       }
       return;
     }
     if (!launched && mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(tipBar(Text('无法打开链接：$url')));
+      showTip(context, Text('无法打开链接：$url'));
     }
   }
 
@@ -2346,8 +2452,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
     } catch (e) {
       // 写库失败（锁/盘）可见化，_row 保持旧值不误显新链接。
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('保存失败：$e')));
+        showTip(context, Text('保存失败：$e'));
       }
       return;
     }
@@ -2478,8 +2583,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('保存失败：$e')));
+        showTip(context, Text('保存失败：$e'));
       }
     }
   }
@@ -2841,8 +2945,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
     } catch (e) {
       if (mounted) {
         setState(() => _metroOn = false);
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('节拍器启动失败：$e')));
+        showTip(context, Text('节拍器启动失败：$e'));
       }
     }
     if (mounted) setState(() {});
@@ -2925,13 +3028,11 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
       setState(() => _viewerKey = GlobalKey<SourceViewerState>());
       await _reload();
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(const Text('页面顺序已更新')));
+        showTip(context, const Text('页面顺序已更新'));
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('保存失败：$e')));
+        showTip(context, Text('保存失败：$e'));
       }
     }
   }
@@ -2979,7 +3080,11 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
         // 曲谱文件名称居中（2026-11-08 用户反馈）。
         appBar: _immersive
             ? null
-            : AppBar(
+            : TappableAppBar(
+            // 点顶栏（非按钮处，含标题文字）：收起工具翼 / 自录面板，
+            // PDF/图片竖看回顶部。
+            onTap: _onTopBarBlankTap,
+            child: AppBar(
             centerTitle: true,
             leadingWidth: 96,
             leading: Row(children: [
@@ -2999,10 +3104,6 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
                   active: _scoreTreeOpen || _scoreTreePinned,
                   onTap: _toggleScoreTree),
             ]),
-            // 点标题栏空白也收起工具翼（它不在正文的点击监听范围内）。
-            flexibleSpace: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onTap: _closePlayBarDrawer),
             title: Text(_row?.title ?? '曲谱'), actions: [
           // PDF/图片谱顶栏胶囊（V1.4 3.3 第 1 条）：调弦+Capo 与 BPM
           // 节拍器开关，放在"打开链接/编辑备注"图标左侧；GTP 谱不加。
@@ -3038,8 +3139,10 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
                     size: 22),
                 onPressed: _editNoteUrl),
             const SizedBox(width: 8),
+            ],
           ],
-        ]),
+          ),
+        ),
         // 快捷键承接（V1.4 3.4；2026-12-16 起绑定可在设置页改）：焦点在
         // 输入框 / 对话框时按键到不了这里。绑定读 ShortcutSettings（按
         // 平台各存一份）；未挂 Provider 的环境（部分测试）回默认绑定。
@@ -3074,19 +3177,34 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
                 Positioned.fill(
                   child: GestureDetector(
                     behavior: HitTestBehavior.translucent,
-                    onTap: _closePlayBarDrawer,
+                    onTap: () {
+                      _closePlayBarDrawer();
+                      _closeRecPanel();
+                    },
                     child: _scoreScrollGuard(LayoutBuilder(builder: (ctx, box) {
                     final wide = box.maxWidth >= 900; // 与 root.dart 宽窄阈值一致
                     final isGtp = _row?.sourceType == 'gtp';
+                    final filter = _effectiveDarkFilter(identical(p, darkPalette));
                     final viewer = SourceViewer(
                       key: _viewerKey,
                       pagePngs: _pages!,
+                      darkTone: filter.tone,
+                      darkSoftBrightness: filter.brightness,
+                      allowToneControl: _theme.allowPerScoreDarkTone,
+                      onDarkToneChanged: _onDarkToneChanged,
+                      onDarkSoftBrightnessChanged:
+                          _onDarkSoftBrightnessChanged,
+                      onResetDarkTone: _resetDarkTone,
                       // 单击查看器：工具翼展开着的时候，先只收起工具翼，不
                       // 切换沉浸态（否则一次单击既收起又进全屏）；进入沉浸态
                       // 时工具翼一并收起，不带着它进全屏。
                       onToggleImmersive: () {
                         if (_drawerOpen) {
                           _closePlayBarDrawer();
+                          return;
+                        }
+                        if (_recOpen) {
+                          _closeRecPanel();
                           return;
                         }
                         _toggleImmersive();
@@ -3205,10 +3323,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
                 // 沉浸态默认收成小圆球，点球展开（2026-12-15 用户需求）；
                 // 圆球↔播放条用缩放+淡入淡出过渡，锚在停靠角。
                 if (showPlayBar)
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
+                  Positioned.fill(
                     child: AnimatedSwitcher(
                       duration: const Duration(milliseconds: 220),
                       switchInCurve: Curves.easeOutCubic,
@@ -3231,22 +3346,27 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
                       child: immersiveBall
                           ? KeyedSubtree(
                               key: const ValueKey('immersive-ball'),
-                              child: SizedBox(
-                                width: double.infinity,
-                                child: Align(
-                                  alignment: _corner == PlayBarCorner.left
-                                      ? Alignment.bottomLeft
-                                      : Alignment.bottomRight,
-                                  child: Padding(
-                                    padding: const EdgeInsets.all(16),
-                                    child: _immersivePlayBall(),
-                                  ),
-                                ),
-                              ),
+                              child: LayoutBuilder(builder: (ctx, box) {
+                                final size = box.biggest;
+                                final pad = MediaQuery.paddingOf(ctx);
+                                final pos = _ballPosition(size, pad);
+                                return SizedBox.fromSize(
+                                  size: size,
+                                  child: Stack(children: [
+                                    Positioned(
+                                      left: pos.dx,
+                                      top: pos.dy,
+                                      child: _immersivePlayBall(size, pad),
+                                    ),
+                                  ]),
+                                );
+                              }),
                             )
                           : KeyedSubtree(
                               key: const ValueKey('immersive-bar'),
-                              child: _playBar(
+                              child: Align(
+                                alignment: Alignment.bottomCenter,
+                                child: _playBar(
                                   onCollapse:
                                       (_immersive && !_recOpen && !_recActive)
                                           ? _collapseToBall
@@ -3254,6 +3374,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
                                   onInteraction: _resetImmersiveAutoCollapse,
                                   onHoverOrDragChanged: (v) =>
                                       setState(() => _barInteracting = v)),
+                              ),
                             ),
                     ),
                   ),
@@ -3371,12 +3492,12 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
               // 开启反馈：原速开启时播放器自动降 0.75 起步；正在
               // 播放时还会回到 A 点、按新速度打一小节预备拍。
               final fromA = target.playing && !target.paused;
-              ScaffoldMessenger.of(context).showSnackBar(tipBar(
+              showTip(context,
                   Text(
                       '渐进提速已开：当前 ${target.rate.toStringAsFixed(2)}x，'
                       '${fromA ? '从 A 点重新开始，' : ''}'
                       '每 3 遍 +5% 到原速自动停'),
-                  duration: const Duration(seconds: 2)));
+                  duration: const Duration(seconds: 2));
             }
           },
           // 播放打点（2026-12-01 跟练；12-07 改三选）：模式是"下次
@@ -3410,8 +3531,9 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
   }
 
   /// 沉浸态小圆球播放钮（2026-12-15 用户需求）：外圈进度环 + 中心播放/
-  /// 暂停图标，点它展开为正常播放条。停靠角跟随岛身偏好。
-  Widget _immersivePlayBall() {
+  /// 暂停图标，点它展开为正常播放条；按住拖动可改位置（桌面鼠标与触摸
+  /// 同阈值 6px，位移不足算点击）。停靠角跟随岛身偏好。
+  Widget _immersivePlayBall(Size size, EdgeInsets pad) {
     final p = context.palette;
     final active = _activePlayer;
     return ListenableBuilder(
@@ -3425,53 +3547,87 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
             stopped ? (_needleSeconds ?? 0.0) : active.positionSeconds.value;
         final ratio =
             duration > 0 ? (position / duration).clamp(0.0, 1.0) : 0.0;
-        return GestureDetector(
-          key: const Key('immersive-play-ball'),
-          onTap: () => setState(() => _immersiveBarExpanded = true),
-          child: SizedBox(
-            width: 48,
-            height: 48,
-            child: Stack(alignment: Alignment.center, children: [
-              CircularProgressIndicator(
-                value: ratio,
-                strokeWidth: 2.5,
-                color: p.dataHue,
-                backgroundColor: p.border,
+        return MouseRegion(
+          cursor: SystemMouseCursors.grab,
+          child: RawGestureDetector(
+            key: const Key('immersive-play-ball'),
+            behavior: HitTestBehavior.opaque,
+            gestures: {
+              _BallDragRecognizer:
+                  GestureRecognizerFactoryWithHandlers<_BallDragRecognizer>(
+                () => _BallDragRecognizer(),
+                (g) => g
+                  ..dragStartBehavior = DragStartBehavior.down
+                  ..onStart = ((_) => setState(
+                      () => _ballPos = _ballPosition(size, pad)))
+                  ..onUpdate = ((d) {
+                    final cur = _ballPosition(size, pad);
+                    setState(() => _ballPos =
+                        _clampBallPos(cur + d.delta, size, pad));
+                  }),
               ),
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: p.overlay,
-                  border: Border.all(color: p.controlBorder),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(
-                          alpha: identical(p, darkPalette) ? 0.45 : 0.14),
-                      blurRadius: 12,
-                      offset: const Offset(0, 4),
-                    ),
-                  ],
-                ),
-                // 播放控制语义图标（去歧义）：播放中律动条；暂停 / 未播放
-                // 用 tune 表达"点开播放控制条"，不用易误解的 ▶ / <>。
-                child: Icon(
-                  active.playing && !active.paused
-                      ? Icons.graphic_eq
-                      : Icons.tune,
-                  size: 18,
-                  color: active.playing && !active.paused
-                      ? p.dataHue
-                      : p.ink,
-                ),
+              TapGestureRecognizer:
+                  GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+                () => TapGestureRecognizer(),
+                (g) => g
+                  ..onTap = (() => setState(() => _immersiveBarExpanded = true)),
               ),
-            ]),
+            },
+            child: SizedBox(
+              width: _ballSize,
+              height: _ballSize,
+              child: Stack(alignment: Alignment.center, children: [
+                CircularProgressIndicator(
+                  value: ratio,
+                  strokeWidth: 2.5,
+                  color: p.dataHue,
+                  backgroundColor: p.border,
+                ),
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: p.overlay,
+                    border: Border.all(color: p.controlBorder),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(
+                            alpha: identical(p, darkPalette) ? 0.45 : 0.14),
+                        blurRadius: 12,
+                        offset: const Offset(0, 4),
+                      ),
+                    ],
+                  ),
+                  // 播放控制语义图标（去歧义）：播放中律动条；暂停 / 未播放
+                  // 用 tune 表达"点开播放控制条"，不用易误解的 ▶ / <>。
+                  child: Icon(
+                    active.playing && !active.paused
+                        ? Icons.graphic_eq
+                        : Icons.tune,
+                    size: 18,
+                    color: active.playing && !active.paused
+                        ? p.dataHue
+                        : p.ink,
+                  ),
+                ),
+              ]),
+            ),
           ),
         );
       },
     );
   }
+}
+
+/// 圆球拖拽识别器：触摸与鼠标都要移动超过 [kIslandDragSlop] 才算拖拽，
+/// 位移小于阈值抬起仍算点击（展开播放条）。
+class _BallDragRecognizer extends PanGestureRecognizer {
+  @override
+  bool hasSufficientGlobalDistanceToAccept(
+    PointerDeviceKind pointerDeviceKind,
+    double? deviceTouchSlop,
+  ) => globalDistanceMoved.abs() > kIslandDragSlop;
 }
 
 /// 胶囊虚线边框（「+ 存当前 AB」）：4px 实 4px 空，沿圆角路径分段描。

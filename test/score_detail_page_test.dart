@@ -33,6 +33,7 @@ import 'package:guitarbar/ui/scores/score_detail_page.dart';
 import 'package:guitarbar/ui/scores/source_viewer.dart';
 import 'package:guitarbar/ui/scores/tab_view.dart';
 import 'package:guitarbar/ui/theme.dart';
+import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 
 import 'score_player_test.dart' show FakeEngine;
@@ -1458,14 +1459,19 @@ void main() {
           {TuningState? tuning,
           TuningJump? jump,
           MetronomeEngine? metronome,
-          ScoreRepository Function()? repoFactory}) =>
+          ScoreRepository Function()? repoFactory,
+          ThemeSettingsState? themeState,
+          ThemeData? appTheme}) =>
       tester.pumpWidget(MultiProvider(
         providers: [
           if (tuning != null)
             ChangeNotifierProvider<TuningState>.value(value: tuning)
           else
             ChangeNotifierProvider(create: (_) => TuningState(db)..load()),
-          ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
+          if (themeState != null)
+            ChangeNotifierProvider<ThemeSettingsState>.value(value: themeState)
+          else
+            ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
           ChangeNotifierProvider(create: (_) => ShortcutSettings(db)..load()),
           if (jump != null)
             ChangeNotifierProvider<TuningJump>.value(value: jump)
@@ -1473,7 +1479,7 @@ void main() {
             ChangeNotifierProvider(create: (_) => TuningJump()),
         ],
         child: MaterialApp(
-          theme: GuitarBarTheme.light(),
+          theme: appTheme ?? GuitarBarTheme.light(),
           home: ScoreDetailPage(
               // 同 id 才复用页面状态；换曲谱重开必须重建（否则胶囊/预填
               // 读的还是上一首的行）。
@@ -1971,6 +1977,85 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.byKey(const Key('immersive-play-ball')), findsOneWidget);
+  });
+
+  testWidgets('沉浸圆球：拖动跟随并停在原位，拖出屏幕夹在可见范围；拖动不展开、轻点展开',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    await pumpLoopPage(tester, db: db);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.pumpAndSettle();
+    final ball = find.byKey(const Key('immersive-play-ball'));
+    final r0 = tester.getRect(ball);
+    expect(r0.right, closeTo(800 - 16, 0.5));
+    expect(r0.bottom, closeTo(600 - 16, 0.5));
+
+    // 触摸拖动：跟随移动并停在原位，不展开播放条。
+    final g = await tester.startGesture(r0.center);
+    await g.moveBy(const Offset(-200, -150));
+    await tester.pump();
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('playbar-rec')), findsNothing,
+        reason: '拖动不误触展开');
+    expect(find.byKey(const Key('immersive-play-ball')), findsOneWidget);
+    final r1 = tester.getRect(ball);
+    expect(r1.center.dx, closeTo(r0.center.dx - 200, 1.0));
+    expect(r1.center.dy, closeTo(r0.center.dy - 150, 1.0));
+
+    // 拖出屏幕：夹在安全边距内。
+    final g2 = await tester.startGesture(r1.center);
+    await g2.moveBy(const Offset(-2000, -2000));
+    await tester.pump();
+    await g2.up();
+    await tester.pumpAndSettle();
+    final r2 = tester.getRect(ball);
+    expect(r2.left, closeTo(16, 0.5));
+    expect(r2.top, closeTo(16, 0.5));
+
+    // 轻点仍展开；展开后播放条回到正常停靠位（右下）。
+    await tester.tap(ball);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('playbar-rec')), findsOneWidget);
+    expect(
+      tester.getRect(find.byKey(const Key('playbar-island'))).right,
+      closeTo(800 - 16, 0.5),
+    );
+
+    // 外推收起：圆球保留在拖到的位置（左上）。
+    await tester.drag(find.byIcon(Icons.drag_indicator), const Offset(80, 0));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('immersive-play-ball')), findsOneWidget);
+    final r3 = tester.getRect(ball);
+    expect(r3.left, closeTo(16, 0.5));
+    expect(r3.top, closeTo(16, 0.5));
+  });
+
+  testWidgets('沉浸圆球：鼠标拖动同样生效且不展开；鼠标轻点仍展开',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    await pumpLoopPage(tester, db: db);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.pumpAndSettle();
+    final ball = find.byKey(const Key('immersive-play-ball'));
+    final r0 = tester.getRect(ball);
+    await tester.drag(ball, const Offset(-120, -100),
+        kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('playbar-rec')), findsNothing,
+        reason: '鼠标拖动不误触展开');
+    final r1 = tester.getRect(ball);
+    expect(r1.center.dx, closeTo(r0.center.dx - 120, 1.0));
+    expect(r1.center.dy, closeTo(r0.center.dy - 100, 1.0));
+    // 鼠标按下微抖 4px 仍算点击。
+    final click = await tester.startGesture(tester.getCenter(ball),
+        kind: PointerDeviceKind.mouse);
+    await click.moveBy(const Offset(4, 0));
+    await click.up();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('playbar-rec')), findsOneWidget);
   });
 
   testWidgets('沉浸展开后销毁页面：自动缩回 Timer 不残留、不抛异常',
@@ -3682,6 +3767,197 @@ void main() {
     expect(find.byKey(const Key('score-tree-toggle')), findsOneWidget);
     expect(find.byKey(const Key('score-tree-drawer')), findsNothing,
         reason: '退出沉浸后抽屉保持收起');
+    expect(tester.takeException(), isNull);
+  });
+
+  // —— 干录面板点击其他位置收起 / 顶栏空白回顶（2026-12-23）——
+
+  testWidgets('干录面板：点谱面其他位置收起，点面板内部不收起', (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    await pumpLoopPage(tester, db: db,
+        recorder: _StubRecorder(), recSound: FakeEngine());
+    await tester.tap(find.byTooltip('自录自检'));
+    await tester.pumpAndSettle();
+    expect(find.text('AB 段自检'), findsOneWidget);
+
+    // 点面板内部（标题空白）：面板保留。
+    await tester.tap(find.text('AB 段自检'));
+    await tester.pumpAndSettle();
+    expect(find.text('AB 段自检'), findsOneWidget);
+
+    // 点谱面空白：面板收起，不进入沉浸态。
+    final score = tester.getRect(find.byType(TabView));
+    await tester.tapAt(Offset(score.right - 4, score.top + 60));
+    await tester.pumpAndSettle();
+    expect(find.text('AB 段自检'), findsNothing);
+    expect(find.byType(AppBar), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('干录面板：单击查看器只收起面板，不进入沉浸态', (tester) async {
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    await pumpLoopPage(tester, db: db,
+        sourceType: 'image',
+        withPageImage: true,
+        recorder: _StubRecorder(),
+        recSound: FakeEngine());
+    await tester.tap(find.byTooltip('自录自检'));
+    await tester.pumpAndSettle();
+    expect(find.text('AB 段自检'), findsOneWidget);
+
+    await tester.tap(find.byType(SourceViewer));
+    await tester.pump();
+    await tester.pump(kDoubleTapTimeout + const Duration(milliseconds: 50));
+    await tester.pumpAndSettle();
+    expect(find.text('AB 段自检'), findsNothing);
+    expect(find.byType(AppBar), findsOneWidget, reason: '只收面板，不进沉浸态');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('PDF 竖看：点顶栏空白回到顶部；顶栏按钮不回顶；横看/GTP 无副作用',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    final tmp = Directory.systemTemp.createTempSync('scoredetail');
+    addTearDown(() {
+      tmp.deleteSync(recursive: true);
+      db.close();
+    });
+    final id = await insertPdfRow(db, tmp, pages: 3);
+    final tall = img.encodePng(img.Image(width: 400, height: 1200));
+    for (var i = 1; i <= 3; i++) {
+      File(p.join(tmp.path, '$id', 'page-00$i.png')).writeAsBytesSync(tall);
+    }
+    await pumpDetail(tester, db, tmp, id);
+    await tester.pumpAndSettle();
+    final bar = tester.getRect(find.byType(AppBar));
+
+    // 横看（默认分页）：点顶栏空白无副作用。
+    await tester.tapAt(Offset(bar.left + 200, bar.center.dy));
+    await tester.pumpAndSettle();
+    expect(find.text('1 / 3'), findsOneWidget);
+
+    // 切到竖看并等页图解码布局完成。
+    await tester.tap(find.byIcon(Icons.view_agenda_outlined));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.swap_horiz), findsOneWidget);
+    for (var i = 0; i < 10; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 80)));
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+    final scrollable = tester.state<ScrollableState>(find.byType(Scrollable));
+    expect(scrollable.position.maxScrollExtent, greaterThan(400));
+    scrollable.position.jumpTo(400);
+    await tester.pump();
+    expect(scrollable.position.pixels, 400);
+
+    // 顶栏按钮（返回键）：不触发回顶。
+    await tester.tap(find.byKey(const Key('detail-back')));
+    await tester.pumpAndSettle();
+    expect(scrollable.position.pixels, closeTo(400, 0.5));
+
+    // 顶栏空白：动画滚回顶部。
+    await tester.tapAt(Offset(bar.left + 200, bar.center.dy));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(scrollable.position.pixels, closeTo(0, 0.5));
+    expect(find.text('1 / 3'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // GTP 谱：点顶栏空白无副作用（不进沉浸、不报错）。
+    await pumpLoopPage(tester);
+    final gtpBar = tester.getRect(find.byType(AppBar));
+    await tester.tapAt(Offset(gtpBar.left + 200, gtpBar.center.dy));
+    await tester.pumpAndSettle();
+    expect(find.byType(AppBar), findsOneWidget);
+    expect(find.byType(SourceViewer), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('深色 PDF 单曲护眼覆盖：循环切换落库、总开关关闭保留、重开恢复、恢复全局清空',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    final tmp = Directory.systemTemp.createTempSync('scoredetail');
+    addTearDown(() {
+      tmp.deleteSync(recursive: true);
+      db.close();
+    });
+    final id = await insertPdfRow(db, tmp);
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    await pumpDetail(tester, db, tmp, id,
+        themeState: theme, appTheme: GuitarBarTheme.dark());
+    await tester.pumpAndSettle();
+
+    final toggle = find.byKey(const ValueKey('viewer-dark-tone-toggle'));
+    final tune = find.byKey(const ValueKey('viewer-soft-brightness-btn'));
+    final reset = find.byKey(const ValueKey('viewer-tone-reset'));
+    Future<PracticeState> savedState() async {
+      final row = await (db.select(db.scores)
+            ..where((t) => t.id.equals(id)))
+          .getSingle();
+      return PracticeState.fromJson(row.practiceStateJson);
+    }
+
+    expect(toggle, findsOneWidget);
+    expect(find.text('反色'), findsOneWidget);
+    // 深色默认反色滤镜生效。
+    expect(
+        find.descendant(
+            of: find.byType(SourceViewer),
+            matching: find.byType(ColorFiltered)),
+        findsWidgets);
+
+    // 切到柔光并拖滑条 → 防抖写入单曲覆盖。
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.text('柔光'), findsOneWidget);
+    expect(tune, findsOneWidget);
+    await tester.tap(tune);
+    await tester.pumpAndSettle();
+    expect(reset, findsOneWidget);
+    await tester.drag(
+        find.byKey(const ValueKey('viewer-soft-brightness-slider')),
+        const Offset(-40, 0));
+    await tester.pump(const Duration(milliseconds: 700));
+    await tester.pumpAndSettle();
+    final saved1 = await savedState();
+    expect(saved1.darkTone, 'soft');
+    expect(saved1.darkSoftBrightness, isNotNull);
+
+    // 关闭全局总开关：入口隐藏，但单曲覆盖数据仍在。
+    await theme.setAllowPerScoreDarkTone(false);
+    await tester.pumpAndSettle();
+    expect(toggle, findsNothing);
+    expect(reset, findsNothing);
+    final saved2 = await savedState();
+    expect(saved2.darkTone, 'soft', reason: '关闭总开关不清除单曲覆盖');
+    expect(saved2.darkSoftBrightness, saved1.darkSoftBrightness);
+
+    // 重新打开总开关：入口与单曲柔光覆盖恢复生效。
+    await theme.setAllowPerScoreDarkTone(true);
+    await tester.pumpAndSettle();
+    expect(toggle, findsOneWidget);
+    expect(find.text('柔光'), findsOneWidget);
+    expect(tune, findsOneWidget);
+
+    // 恢全局：单曲两值置 null 并收起浮动条，回到全局默认反色。
+    await tester.tap(tune);
+    await tester.pumpAndSettle();
+    await tester.tap(reset);
+    await tester.pumpAndSettle();
+    expect(reset, findsNothing);
+    expect(find.text('反色'), findsOneWidget);
+    final saved3 = await savedState();
+    expect(saved3.darkTone, isNull);
+    expect(saved3.darkSoftBrightness, isNull);
     expect(tester.takeException(), isNull);
   });
 }

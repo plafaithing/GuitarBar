@@ -19,6 +19,7 @@ import '../../state/tuning_state.dart';
 import '../gbar_background.dart';
 import '../theme.dart';
 import '../tip_bar.dart';
+import '../top_bar_scroll.dart';
 import 'collection_dialogs.dart';
 import 'image_order_dialog.dart';
 import 'recycle_bin_page.dart';
@@ -198,8 +199,8 @@ class _ScoresPageState extends State<ScoresPage> {
         if (exts.contains(_extOf(f.path))) f
     ];
     if (kept.isEmpty && files.isNotEmpty && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(tipBar(
-          Text('所选文件不是支持的$what（${exts.join('/')}）')));
+      showTip(context,
+          Text('所选文件不是支持的$what（${exts.join('/')}）'));
     }
     return kept;
   }
@@ -213,8 +214,7 @@ class _ScoresPageState extends State<ScoresPage> {
           initialDirectory: initialDirectory, acceptedTypeGroups: groups);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('无法打开文件选择器：$e')));
+        showTip(context, Text('无法打开文件选择器：$e'));
       }
       return const [];
     }
@@ -255,8 +255,7 @@ class _ScoresPageState extends State<ScoresPage> {
       await _showPrefillHint(repo, score.id);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('导入失败：$e')));
+        showTip(context, Text('导入失败：$e'));
       }
     } finally {
       if (mounted) {
@@ -304,10 +303,10 @@ class _ScoresPageState extends State<ScoresPage> {
       _tip('批量导入失败：$batchError');
       return;
     }
-    ScaffoldMessenger.of(context).showSnackBar(tipBar(
+    showTip(context,
         Text(failures.isEmpty
             ? '批量导入完成（$okCount 个文件）'
-            : '批量导入完成：成功 $okCount，失败 ${failures.length}')));
+            : '批量导入完成：成功 $okCount，失败 ${failures.length}'));
     // 摘要 SnackBar 很快消失：额外弹出可滚动清单逐条显示失败原因。
     if (failures.isNotEmpty) await _showImportFailures(failures);
   }
@@ -350,8 +349,7 @@ class _ScoresPageState extends State<ScoresPage> {
     // 多选图片合并成一份曲谱，并提示用户（2026-12-22 iPad 实测）。
     if (Platform.isIOS) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            tipBar(const Text('iPad 不支持选文件夹，已改为多选图片合并导入')));
+        showTip(context, const Text('iPad 不支持选文件夹，已改为多选图片合并导入'));
       }
       await _importImageBatch();
       return;
@@ -362,8 +360,7 @@ class _ScoresPageState extends State<ScoresPage> {
       dirPath = await getDirectoryPath(initialDirectory: initialDir);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('无法打开文件夹选择器：$e')));
+        showTip(context, Text('无法打开文件夹选择器：$e'));
       }
       return;
     }
@@ -378,8 +375,7 @@ class _ScoresPageState extends State<ScoresPage> {
       ..sort((a, b) => ScoreRepository.naturalCompare(
           p.basename(a.path), p.basename(b.path)));
     if (images.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          tipBar(Text('文件夹里没有图片（png/jpg/jpeg/webp）')));
+      showTip(context, Text('文件夹里没有图片（png/jpg/jpeg/webp）'));
       return;
     }
     // 排序确认（2026-11-19 用户需求：文件夹导入与批量导入能力一致——
@@ -401,8 +397,7 @@ class _ScoresPageState extends State<ScoresPage> {
       await _showPrefillHint(repo, score.id);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('导入失败：$e')));
+        showTip(context, Text('导入失败：$e'));
       }
     } finally {
       if (mounted) {
@@ -419,7 +414,7 @@ class _ScoresPageState extends State<ScoresPage> {
   Future<void> _showPrefillHint(ScoreRepository repo, int id) async {
     final hint = await repo.prefillHint(id);
     if (mounted && hint != null) {
-      ScaffoldMessenger.of(context).showSnackBar(tipBar(Text(hint)));
+      showTip(context, Text(hint));
     }
   }
 
@@ -439,7 +434,7 @@ class _ScoresPageState extends State<ScoresPage> {
 
   void _tip(String msg) {
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(tipBar(Text(msg)));
+      showTip(context, Text(msg));
     }
   }
 
@@ -683,12 +678,12 @@ class _ScoresPageState extends State<ScoresPage> {
       await repo.setPinned(s.id, next);
       await _reload();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(tipBar(Text(
-            next ? '已置顶「${s.title}」至常练区' : '已取消「${s.title}」置顶')));
+        showTip(context, Text(
+            next ? '已置顶「${s.title}」至常练区' : '已取消「${s.title}」置顶'));
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(tipBar(Text('操作失败：$e')));
+        showTip(context, Text('操作失败：$e'));
       }
     }
   }
@@ -772,8 +767,7 @@ class _ScoresPageState extends State<ScoresPage> {
     if (!mounted) return;
     await _reload();
     if (mounted && n > 0) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(tipBar(Text('已添加 $n 首曲谱进「${col.name}」')));
+      showTip(context, Text('已添加 $n 首曲谱进「${col.name}」'));
     }
   }
 
@@ -813,8 +807,7 @@ class _ScoresPageState extends State<ScoresPage> {
       _exitSelecting();
       await _reload();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            tipBar(Text('已更新 ${picked.length} 首曲谱的合集归属')));
+        showTip(context, Text('已更新 ${picked.length} 首曲谱的合集归属'));
       }
     } else {
       // 弹窗里新建的合集已落库，取消后也要刷新菜单/行微标。
@@ -849,12 +842,11 @@ class _ScoresPageState extends State<ScoresPage> {
       _exitSelecting();
       await _reload();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            tipBar(Text('已从「$name」移出 ${ids.length} 首曲谱')));
+        showTip(context, Text('已从「$name」移出 ${ids.length} 首曲谱'));
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(tipBar(Text('移出失败：$e')));
+        showTip(context, Text('移出失败：$e'));
       }
     }
   }
@@ -884,10 +876,13 @@ class _ScoresPageState extends State<ScoresPage> {
         // 多选模式：右下角毛玻璃悬浮操作条（全选 / 批量合集 / 快捷移出 / 删除）。
         floatingActionButton:
             _selecting ? _batchActionBar(p, filtered) : null,
-        appBar: AppBar(
-          title: Text(_selecting
-              ? (_selected.isEmpty ? '选择曲谱' : '已选 ${_selected.length} 项')
-              : '曲谱库'),
+        appBar: TappableAppBar(
+          // 点顶栏（非按钮处）回到列表顶部（iOS 点状态栏回顶的同款能力）。
+          onTap: _scrollToTop,
+          child: AppBar(
+            title: Text(_selecting
+                ? (_selected.isEmpty ? '选择曲谱' : '已选 ${_selected.length} 项')
+                : '曲谱库'),
           actions: [
             // 回收站入口（2026-11-05 用户定案：删除先进回收站，7 天后自动清）。
             IconButton(
@@ -914,6 +909,7 @@ class _ScoresPageState extends State<ScoresPage> {
                   }
                 }),
           ],
+          ),
         ),
         body: LayoutBuilder(builder: (context, c) {
           // 窄屏（< 520）收紧边距、导入按钮缩小，保证搜索框有足够宽度。
@@ -2513,8 +2509,7 @@ class _ScoresPageState extends State<ScoresPage> {
       });
       await _reload();
       if (failed > 0 && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            tipBar(Text('删除完成，$failed 份失败')));
+        showTip(context, Text('删除完成，$failed 份失败'));
       }
     }
   }
@@ -2526,6 +2521,13 @@ class _ScoresPageState extends State<ScoresPage> {
       _selected.clear();
       _swipedId = null;
     });
+  }
+
+  /// 点顶栏（非按钮处）回到列表顶部。
+  void _scrollToTop() {
+    if (!_scrollCtrl.hasClients) return;
+    _scrollCtrl.animateTo(0,
+        duration: const Duration(milliseconds: 250), curve: Curves.easeOutCubic);
   }
 
   /// 重命名（2026-11-03 用户需求）：trim 后非空（两侧不能是空格），
@@ -2599,13 +2601,11 @@ class _ScoresPageState extends State<ScoresPage> {
       await repo.updateTitle(s.id, finalName);
       await _reload();
       if (mounted && finalName != name) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            tipBar(Text('同类型已有同名，已保存为「$finalName」')));
+        showTip(context, Text('同类型已有同名，已保存为「$finalName」'));
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('重命名失败：$e')));
+        showTip(context, Text('重命名失败：$e'));
       }
     }
   }
@@ -2636,8 +2636,7 @@ class _ScoresPageState extends State<ScoresPage> {
       await _reload();
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text('删除失败：$e')));
+        showTip(context, Text('删除失败：$e'));
       }
     }
   }
