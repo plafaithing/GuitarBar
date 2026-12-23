@@ -26,8 +26,9 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
   late final List<File> _files = List.of(widget.files);
 
   /// 拖拽中的指针位置（全局；横向取按下时的值——竖向列表的替身本来就不
-  /// 跟横向移动）；松手置空。
+  /// 跟横向移动）；松手置空，[_lastPos] 留给落位动画用。
   final ValueNotifier<Offset?> _pointer = ValueNotifier<Offset?>(null);
+  Offset _lastPos = Offset.zero;
   double _downX = 0;
   double _dragScale = 1.0;
   Offset _overlayOrigin = Offset.zero;
@@ -45,6 +46,7 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
         Overlay.of(context).context.findRenderObject() as RenderBox?;
     _overlayOrigin = overlayBox?.localToGlobal(Offset.zero) ?? Offset.zero;
     _downX = e.position.dx;
+    _lastPos = e.position;
     _pointer.value = e.position;
   }
 
@@ -52,31 +54,36 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
   /// （globalToLocal 的结果）"定位替身，界面缩放（Transform.scale）下两者
   /// 单位不同，替身整体偏出 (1 − 1/缩放) × 指针位置（2026-12-23 真机截图：
   /// 整行右移约 120pt）。这里按同一公式反向平移回去；100% 时不动。
-  /// 外层保留框架默认的 Material 抬升（自定义 proxyDecorator 会顶掉它，
-  /// 替身里的 ListTile 没有 Material 祖先会报错）。
+  /// 整块抬升的 Material 一起平移（只移内容会留下错位的底色 / 阴影）。
+  /// 松手后框架把替身动画到落点，补偿量随同一曲线淡出，结束时正好归零。
+  /// 自定义 proxyDecorator 会顶掉框架默认的 Material 抬升，这里自己补上
+  /// （替身里的 ListTile 没有 Material 祖先会报错）。
   Widget _proxy(Widget child, int index, Animation<double> animation) {
-    Widget result = child;
-    if (_dragScale != 1.0) {
-      result = ValueListenableBuilder<Offset?>(
-        valueListenable: _pointer,
-        builder: (_, pos, _) {
-          if (pos == null) return child;
-          final k = 1 - 1 / _dragScale;
-          return Transform.translate(
-            offset: Offset(-k * (_downX - _overlayOrigin.dx),
-                -k * (pos.dy - _overlayOrigin.dy)),
-            child: child,
-          );
-        },
-      );
-    }
-    return AnimatedBuilder(
+    final lifted = AnimatedBuilder(
       animation: animation,
       builder: (_, c) => Material(
         elevation: 6 * Curves.easeInOut.transform(animation.value),
         child: c,
       ),
-      child: result,
+      child: child,
+    );
+    if (_dragScale == 1.0) return lifted;
+    return ValueListenableBuilder<Offset?>(
+      valueListenable: _pointer,
+      builder: (_, pos, _) => AnimatedBuilder(
+        animation: animation,
+        builder: (_, c) {
+          final p = pos ?? _lastPos;
+          final k = (1 - 1 / _dragScale) *
+              (pos != null ? 1.0 : Curves.easeOut.transform(animation.value));
+          return Transform.translate(
+            offset: Offset(-k * (_downX - _overlayOrigin.dx),
+                -k * (p.dy - _overlayOrigin.dy)),
+            child: c,
+          );
+        },
+        child: lifted,
+      ),
     );
   }
 
@@ -156,8 +163,10 @@ class _ImageOrderDialogState extends State<ImageOrderDialog> {
                   style: TextStyle(fontSize: 13, color: pal.ink)),
               trailing: Listener(
                 onPointerDown: _onHandleDown,
-                onPointerMove: (e) =>
-                    _pointer.value = Offset(_downX, e.position.dy),
+                onPointerMove: (e) {
+                  _lastPos = e.position;
+                  _pointer.value = Offset(_downX, e.position.dy);
+                },
                 onPointerUp: (_) => _pointer.value = null,
                 onPointerCancel: (_) => _pointer.value = null,
                 child: ReorderableDragStartListener(
