@@ -42,6 +42,15 @@ void main() {
     final width = tester.getSize(find.byType(Scaffold)).width;
     expect(r.bottom, lessThan(tester.getSize(find.byType(Scaffold)).height));
     expect(r.center.dx, closeTo(width / 2, 1));
+
+    // 胶囊有不透明底色（压在搜索框 / 筛选胶囊上也能读），不描边。
+    final deco = tester
+        .widget<DecoratedBox>(find
+            .ancestor(of: find.text('已保存'), matching: find.byType(DecoratedBox))
+            .first)
+        .decoration as BoxDecoration;
+    expect(deco.color, isNotNull);
+    expect(deco.border, isNull);
   });
 
   testWidgets('有安全区（状态栏 24px）时落在顶栏实际下沿之下', (tester) async {
