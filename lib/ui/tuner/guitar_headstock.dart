@@ -25,6 +25,7 @@ class GuitarHeadstock extends StatelessWidget {
     required this.hasPitch,
     required this.cents,
     required this.onTapString,
+    this.calibrated = const <int>{},
   }) : assert(labels.length == 6, '琴头固定 6 根弦');
 
   /// 6 根弦的音名（低→高，如 `E2`），与 TuningState.current.strings 同序。
@@ -41,6 +42,9 @@ class GuitarHeadstock extends StatelessWidget {
 
   /// 相对目标弦的偏差音分。
   final int cents;
+
+  /// 已校准的弦（连续 2 秒确认在准后记下）：按钮常绿。
+  final Set<int> calibrated;
 
   /// 点第 i 根弦：播参考音 + 锁定。
   final ValueChanged<int> onTapString;
@@ -69,10 +73,12 @@ class GuitarHeadstock extends StatelessWidget {
             Positioned.fromRect(
               rect: m.buttonRects[i],
               child: _NoteButton(
+                key: ValueKey('string-button-$i'),
                 label: labels[i],
                 side: m.buttonSide,
                 hit: i == lockedIndex || (hasPitch && i == hitIndex),
                 inTune: hasPitch && i == hitIndex && inTune,
+                calibrated: calibrated.contains(i),
                 onTap: () => onTapString(i),
               ),
             ),
@@ -231,14 +237,16 @@ class HeadstockMetrics {
   }
 }
 
-/// 单个音名方钮：圆角方块 + 大字母，三态（到位 > 命中 > 静置）。
+/// 单个音名方钮：圆角方块 + 大字母。已校准 / 到位 > 命中 > 静置。
 /// 底色随主题：浅色板用浅底深字、深色板用深底浅字（与页面同调）。
 class _NoteButton extends StatelessWidget {
   const _NoteButton({
+    super.key,
     required this.label,
     required this.side,
     required this.hit,
     required this.inTune,
+    required this.calibrated,
     required this.onTap,
   });
 
@@ -246,6 +254,9 @@ class _NoteButton extends StatelessWidget {
   final double side;
   final bool hit;
   final bool inTune;
+
+  /// 已校准（连续 2 秒确认在准）：常绿，不再随当前读数变回。
+  final bool calibrated;
   final VoidCallback onTap;
 
   @override
@@ -259,10 +270,11 @@ class _NoteButton extends StatelessWidget {
     final Color bg;
     final Color border;
     final Color ink;
-    if (inTune) {
-      bg = dark ? const Color(0xFF12251A) : p.pillPositiveBg;
+    if (inTune || calibrated) {
+      // 与表盘目标环的到位色同源（p.positive），文字颜色用同一规则。
+      bg = p.positive;
       border = p.positive;
-      ink = dark ? Color.lerp(p.positive, Colors.white, 0.35)! : p.pillPositiveInk;
+      ink = bg.computeLuminance() > 0.44 ? lightPalette.ink : Colors.white;
     } else if (hit) {
       bg = Color.alphaBlend(
           p.dataHue.withValues(alpha: dark ? 0.22 : 0.14),
@@ -287,7 +299,8 @@ class _NoteButton extends StatelessWidget {
           color: bg,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(radius),
-            side: BorderSide(color: border, width: hit || inTune ? 1.6 : 1),
+            side: BorderSide(
+                color: border, width: hit || inTune || calibrated ? 1.6 : 1),
           ),
           clipBehavior: Clip.antiAlias,
           child: InkWell(

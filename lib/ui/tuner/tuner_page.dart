@@ -130,6 +130,13 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   List<String>? _lastLabels;
   double? _lastA4;
 
+  /// 已校准的弦：同一根弦连续 [_calibrateMs] 毫秒确认在准后记下，按钮常绿。
+  /// 换调弦 / A4 时清空。
+  static const _calibrateMs = 2000;
+  final _calibrated = ValueNotifier<Set<int>>(<int>{});
+  int _steadyString = -1;
+  int _steadySinceMs = 0;
+
   /// 读数时钟（只要求单调递增，不受系统时间调整影响）。
   final _clock = Stopwatch();
 
@@ -193,6 +200,7 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     _snapshot.dispose();
     _displayCents.dispose();
     _head.dispose();
+    _calibrated.dispose();
     _showHint.dispose();
     _diagTick.dispose();
     if (widget.pitchStream == null) {
@@ -446,17 +454,45 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     _diagTick.value++;
     _checkMicInterference();
     final state = context.read<TuningState>();
-    _applySnapshot(_tracker.feed(e,
-        nowMs: widget.nowMs?.call() ?? _clock.elapsedMilliseconds,
+    final nowMs = widget.nowMs?.call() ?? _clock.elapsedMilliseconds;
+    final snap = _tracker.feed(e,
+        nowMs: nowMs,
         strings: state.current.strings,
         a4: state.a4,
         isChromatic: _mode == _TunerMode.chromatic,
-        lockedString: _lockedString));
+        lockedString: _lockedString);
+    _applySnapshot(snap);
+    _trackCalibration(snap, nowMs);
+  }
+
+  /// 校准计时：同一根弦连续 [_calibrateMs] 毫秒确认在准 → 记为已校准；
+  /// 断音、换弦、偏离都从头再算。六根都校准后提示一次。
+  void _trackCalibration(TunerSnapshot snap, int nowMs) {
+    final i = snap.targetStringIndex;
+    if (snap.phase != TunerPhase.active ||
+        !snap.inTuneConfirmed ||
+        i < 0 ||
+        i >= 6 ||
+        _calibrated.value.contains(i)) {
+      _steadyString = -1;
+      return;
+    }
+    if (_steadyString != i) {
+      _steadyString = i;
+      _steadySinceMs = nowMs;
+      return;
+    }
+    if (nowMs - _steadySinceMs < _calibrateMs) return;
+    final next = {..._calibrated.value, i};
+    _calibrated.value = next;
+    _steadyString = -1;
+    if (next.length == 6) showTip(context, const Text('六弦已校准，可以练了'));
   }
 
   /// 换了模式 / 调弦 / 锁定弦，或者麦克风出错：读数回到空闲，指针滑回中轴。
   void _resetTracking() {
     _tracker.reset();
+    _steadyString = -1;
     if (mounted) _applySnapshot(TunerSnapshot.idle);
   }
 
@@ -560,6 +596,14 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     if (basisChanged) {
       _lastLabels = labels;
       _lastA4 = state.a4;
+      if (_calibrated.value.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            _calibrated.value = <int>{};
+            _steadyString = -1;
+          }
+        });
+      }
       if (_snapshot.value.phase == TunerPhase.hold) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _resetTracking();
@@ -731,13 +775,17 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
             height: headHeight,
             child: ValueListenableBuilder<_HeadState>(
               valueListenable: _head,
-              builder: (context, head, _) => GuitarHeadstock(
-                labels: labels,
-                hitIndex: head.hit,
-                lockedIndex: _lockedString,
-                hasPitch: head.hasPitch,
-                cents: head.cents,
-                onTapString: (i) => _onStringTap(state, i),
+              builder: (context, head, _) => ValueListenableBuilder<Set<int>>(
+                valueListenable: _calibrated,
+                builder: (context, calibrated, _) => GuitarHeadstock(
+                  labels: labels,
+                  hitIndex: head.hit,
+                  lockedIndex: _lockedString,
+                  hasPitch: head.hasPitch,
+                  cents: head.cents,
+                  calibrated: calibrated,
+                  onTapString: (i) => _onStringTap(state, i),
+                ),
               ),
             ),
           ),

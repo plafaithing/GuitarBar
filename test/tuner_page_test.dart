@@ -9,6 +9,7 @@ import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/audio/mic_pitch_stream.dart';
 import 'package:guitarbar/audio/pitch_detector.dart';
+import 'package:guitarbar/core/music/builtin_tunings.dart';
 import 'package:guitarbar/core/music/note.dart';
 import 'package:guitarbar/data/database.dart';
 import 'package:guitarbar/state/theme_settings.dart';
@@ -395,5 +396,45 @@ void main() {
     expect(text.style?.color, lightPalette.ink,
         reason: '暗色主题的 ink 是暖白色，亮黄的底上会看不清');
     expect(text.style?.color, isNot(darkPalette.ink));
+  });
+
+  testWidgets('校准：同一根弦连续 2 秒确认在准后按钮常绿；六根都绿后顶部提示；换调弦清空',
+      (tester) async {
+    final feed = await _pumpTuner(tester);
+    Color buttonColor(int i) => tester
+        .widget<Material>(find
+            .descendant(
+                of: find.byKey(ValueKey('string-button-$i')),
+                matching: find.byType(Material))
+            .first)
+        .color!;
+    // 按钮的校准色与表盘目标环的到位色同源。
+    final green = lightPalette.positive;
+
+    // 在准不到 2 秒就偏离：不算校准。
+    await feed.play(tester, _note('E2', 0), 40);
+    await feed.play(tester, _note('E2', 30), 6);
+    expect(buttonColor(0), isNot(green));
+
+    // 六根弦依次在准超过 2 秒（确认 240ms + 校准 2000ms）。
+    for (final name in ['E2', 'A2', 'D3', 'G3', 'B3', 'E4']) {
+      await feed.play(tester, _note(name, 0), 64);
+    }
+    for (var i = 0; i < 6; i++) {
+      expect(buttonColor(i), green, reason: '第 ${i + 1} 弦已校准');
+    }
+    expect(find.text('六弦已校准，可以练了'), findsOneWidget);
+
+    // 换调弦：已校准的弦清空。
+    await feed.tuning.select(builtinTunings.firstWhere((t) => t.name == 'Drop D'));
+    await tester.pump();
+    await tester.pump();
+    expect(buttonColor(0), isNot(green));
+
+    // 校准结束、提示消失之后页面不应继续调度帧（没有停不下来的动画）。
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(seconds: 4));
+    expect(tester.binding.hasScheduledFrame, isFalse,
+        reason: '校准后不应持续调度帧');
   });
 }
