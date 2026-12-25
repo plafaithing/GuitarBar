@@ -52,6 +52,11 @@ class SoundEngine {
   SoundHandle play(AudioSource src, {bool loop = false}) =>
       SoLoud.instance.play(src, looping: loop);
 
+  /// 立即发声并指定相对速度（第 19 个成员，试听移调用）：移调倍率直接
+  /// 交给 soloud 的 play(scale)，不经调度、延迟最低。
+  SoundHandle playScaled(AudioSource src, {double scale = 1, double volume = 1}) =>
+      SoLoud.instance.play(src, volume: volume, scale: scale);
+
   Duration position(SoundHandle h) => SoLoud.instance.getPosition(h);
 
   Future<void> stop(SoundHandle h) => SoLoud.instance.stop(h);

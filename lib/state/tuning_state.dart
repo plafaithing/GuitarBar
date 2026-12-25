@@ -77,10 +77,18 @@ class TuningState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 选中预设。写库失败时退回原预设再抛错：内存与库保持一致。
   Future<void> select(TuningPreset t) async {
+    final before = current;
     current = t;
-    await _save('currentTuning', t.id);
     notifyListeners();
+    try {
+      await _save('currentTuning', t.id);
+    } catch (_) {
+      current = before;
+      notifyListeners();
+      rethrow;
+    }
   }
 
   Future<void> setA4(double v) async {
@@ -125,21 +133,17 @@ class TuningState extends ChangeNotifier {
   /// 按音名序列（低音弦 → 高音弦，如 IR.tuning）查预设：内置优先、其次
   /// 自定义；**暂存不参与匹配**（否则二次打开同一曲谱会命中自己的暂存，
   /// 曲谱左上角显示"曲名-暂存"而非真实预设）。未命中返回 null。
+  /// 逐弦按实际音高（MIDI）比：Gb3 与 F#3 算同，A1 与 A2 算不同；音名
+  /// 解析不了的记录按未命中处理。
   TuningPreset? findPreset(List<String> notesLowToHigh) {
-    final names = [for (final n in notesLowToHigh) n.toUpperCase()];
-    bool same(TuningPreset p) {
-      if (p.strings.length != names.length) return false;
-      for (var i = 0; i < names.length; i++) {
-        if (p.strings[i].name.toUpperCase() != names[i]) return false;
-      }
-      return true;
-    }
+    final midis = tuningMidis(notesLowToHigh);
+    if (midis == null) return null;
     for (final p in builtinTunings) {
-      if (same(p)) return p;
+      if (presetMatchesMidis(p.strings, midis)) return p;
     }
     for (final p in custom) {
       if (p.name.endsWith(stagingSuffix)) continue;
-      if (same(p)) return p;
+      if (presetMatchesMidis(p.strings, midis)) return p;
     }
     return null;
   }
@@ -160,20 +164,12 @@ class TuningState extends ChangeNotifier {
   TuningPreset? findConflict(String name, List<String> notes,
       {String? excludeId}) {
     final trimmed = name.trim();
-    bool sameNotes(TuningPreset p) {
-      if (p.strings.length != notes.length) return false;
-      for (var i = 0; i < notes.length; i++) {
-        if (p.strings[i].name.toUpperCase() != notes[i].toUpperCase()) {
-          return false;
-        }
-      }
-      return true;
-    }
+    final midis = tuningMidis(notes);
     TuningPreset? byName;
     for (final p in custom) {
       if (p.id == excludeId) continue;
       if (p.name.endsWith(stagingSuffix)) continue;
-      if (sameNotes(p)) return p;
+      if (midis != null && presetMatchesMidis(p.strings, midis)) return p;
       if (byName == null && p.name.trim() == trimmed) byName = p;
     }
     return byName;
@@ -193,6 +189,22 @@ class TuningState extends ChangeNotifier {
     final t = await addCustom('$title$stagingSuffix', notes);
     await select(t);
     return true;
+  }
+
+  /// 复用已有预设（暂存转正撞上同音高正式预设）：把"当前预设 = [to]"和
+  /// "删除暂存 [staging]"放进同一个数据库事务，任一步失败都回滚；提交
+  /// 成功后才更新内存并通知。失败时抛出，当前预设与暂存保持提交前的样子，
+  /// 由调用方提示重试。
+  Future<void> reuseStaging(TuningPreset staging, TuningPreset to) async {
+    final dbId = int.parse(staging.id.substring('custom-'.length));
+    await _db.transaction(() async {
+      await _save('currentTuning', to.id);
+      await (_db.delete(_db.tuningPresets)..where((t) => t.id.equals(dbId)))
+          .go();
+    });
+    current = to;
+    custom = custom.where((x) => x.id != staging.id).toList();
+    notifyListeners();
   }
 
   /// 清除暂存（如有）：删库 + 从列表移除；当前选中的是它则回 Standard。

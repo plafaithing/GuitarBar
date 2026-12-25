@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import '../../audio/guitar_audition.dart';
 import '../../core/music/note.dart';
 import '../../core/music/tuning.dart';
 import '../../core/music/tuning_edit.dart';
@@ -15,6 +18,7 @@ import '../theme.dart';
 ///   是更新原条目，不新建。
 /// - [lockNotes] 为 true：六根弦音高**锁定不可改**（调弦直达的「保存
 ///   调弦」：音高来自曲谱，只让用户改名）。
+/// - [audition] 点按试听能力（默认全应用共享实例，测试可注入替身）。
 ///
 /// 名称为空就地报错，不静默吞掉（旧版用 SnackBar，浮层一关就看不见了）。
 ///
@@ -27,6 +31,7 @@ Future<TuningPreset?> showPresetEditor(
   TuningPreset? editing,
   bool lockNotes = false,
   String initialName = '',
+  GuitarAudition? audition,
 }) async {
   final mq = MediaQuery.of(context);
   if (lockNotes) {
@@ -88,6 +93,7 @@ Future<TuningPreset?> showPresetEditor(
               lockNotes: lockNotes,
               initialName: initialName,
               maxHeight: h,
+              audition: audition,
             ),
           );
         }),
@@ -156,6 +162,7 @@ class PresetEditor extends StatefulWidget {
     this.lockNotes = false,
     this.initialName = '',
     this.maxHeight,
+    this.audition,
   });
 
   final TuningState state;
@@ -175,17 +182,32 @@ class PresetEditor extends StatefulWidget {
   /// 弹窗高度上限（由 showPresetEditor 按可用高度 90% 算好）。
   final double? maxHeight;
 
+  /// 点按试听能力（默认全应用共享实例）。
+  final GuitarAudition? audition;
+
   @override
   State<PresetEditor> createState() => _PresetEditorState();
 }
 
-class _PresetEditorState extends State<PresetEditor> {
+class _PresetEditorState extends State<PresetEditor>
+    with SingleTickerProviderStateMixin {
+  static const _auditionSource = 'preset-editor';
+
   late final TextEditingController _name;
   late final TextEditingController _quickText;
+  final FocusNode _nameFocus = FocusNode();
+  final FocusNode _quickFocus = FocusNode();
+  final List<GlobalKey> _stringKeys =
+      List.generate(6, (_) => GlobalKey(debugLabel: 'string-cell'));
+  final GlobalKey _quickAreaKey = GlobalKey(debugLabel: 'quick-area');
+  final GlobalKey _bodyKey = GlobalKey(debugLabel: 'editable-body');
+  late final AnimationController _quickAnim;
   late List<int> _notes;
   int _selectedIndex = 0;
   bool _octaveOpen = false;
   bool _quickOpen = false;
+  bool _flats = false;
+  bool _soundOn = false;
   bool _saving = false;
   String? _nameError;
   String? _quickError;
@@ -196,6 +218,10 @@ class _PresetEditorState extends State<PresetEditor> {
     super.initState();
     _name = TextEditingController(text: _initialName());
     _quickText = TextEditingController();
+    _quickAnim = AnimationController(
+        vsync: this, duration: const Duration(milliseconds: 200));
+    _nameFocus.addListener(_onNameFocusChange);
+    HardwareKeyboard.instance.addHandler(_onHardwareKey);
     final source = widget.base?.strings;
     _notes = source != null && source.length == 6
         ? [for (final n in source) n.midi]
@@ -204,10 +230,37 @@ class _PresetEditorState extends State<PresetEditor> {
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_onHardwareKey);
+    if (!widget.lockNotes) _audition.stop(_auditionSource);
+    _nameFocus.removeListener(_onNameFocusChange);
+    _quickAnim.dispose();
     _name.dispose();
     _quickText.dispose();
+    _nameFocus.dispose();
+    _quickFocus.dispose();
     super.dispose();
   }
+
+  void _onNameFocusChange() {
+    if (mounted) setState(() {});
+  }
+
+  /// Esc 走全局硬件键盘链路：输入框失焦后焦点回到路由 FocusScope，外层
+  /// Focus.onKeyEvent 收不到按键；这里只处理当前弹窗路由。
+  bool _onHardwareKey(KeyEvent event) {
+    if (event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.escape) {
+      return false;
+    }
+    if (!mounted) return false;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isCurrent) return false;
+    if (_saving) return true;
+    _handleClose();
+    return true;
+  }
+
+  GuitarAudition get _audition => widget.audition ?? GuitarAudition.I;
 
   /// 名称初值：显式指定 > 编辑/复制对象的名 > 空。
   String _initialName() {
@@ -229,35 +282,106 @@ class _PresetEditorState extends State<PresetEditor> {
           ? '保存后出现在「自定义」组'
           : '保存后出现在「自定义」组，数量不限');
 
+  bool get _reduceMotion => MediaQuery.of(context).disableAnimations;
+
+  /// 界面显示名：沿用 Note.label(flats:) 的拼写，换成界面用 ♯ / ♭ 字符。
+  String _displayName(Note n) =>
+      n.label(flats: _flats).replaceAll('#', '♯').replaceAll('b', '♭');
+
+  /// 单个音名（不带八度）的显示文字，如 C / C♯ / D♭。
+  String _pitchLabel(int pitchClass) {
+    final full = _displayName(Note(60 + ((pitchClass % 12) + 12) % 12));
+    return full.substring(0, full.length - 1);
+  }
+
+  String _cleanLabel(Note n) => _displayName(n);
+
+  void _preview(int index, int midi) {
+    if (!_soundOn) return;
+    final audition = _audition;
+    final a4 = widget.state.a4;
+    unawaited(() async {
+      try {
+        await audition.playNote(
+          source: _auditionSource,
+          stringNumber: 6 - index,
+          midi: midi,
+          a4: a4,
+        );
+      } catch (_) {
+        // 播放失败不影响编辑与保存。
+      }
+    }());
+  }
+
+  void _revealString(int index) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ctx = _stringKeys[index].currentContext;
+      if (ctx == null) return;
+      Scrollable.ensureVisible(
+        ctx,
+        alignment: 0.5,
+        duration: _reduceMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 150),
+        curve: Curves.easeOut,
+      );
+    });
+  }
+
+  void _revealQuick() {
+    final ctx = _quickAreaKey.currentContext;
+    if (ctx == null) return;
+    Scrollable.ensureVisible(
+      ctx,
+      alignment: 0.5,
+      duration: _reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 160),
+      curve: Curves.easeOut,
+    );
+  }
+
   void _reset() {
     if (_saving) return;
-    FocusScope.of(context).unfocus();
+    if (!_quickOpen) FocusScope.of(context).unfocus();
     setState(() {
       _notes = List<int>.from(standardTuningMidis);
       _selectedIndex = 0;
       _octaveOpen = false;
+      _quickText.clear();
+      _quickError = null;
       _nameError = null;
       _saveError = null;
     });
+    _revealString(0);
   }
 
   void _pressNote(int pc) {
     if (widget.lockNotes) return;
+    if (_quickOpen) _setQuickOpen(false);
     FocusScope.of(context).unfocus();
+    final index = _selectedIndex;
+    final cur = _notes[index];
+    final entered = Note(cur).pitchClass == pc
+        ? cur
+        : nearestMidiForPitchClass(pc, standardTuningMidis[index]);
+    final nextIndex = index < 5 ? index + 1 : 5;
     setState(() {
-      final cur = _notes[_selectedIndex];
-      if (Note(cur).pitchClass != pc) {
-        final ref = standardTuningMidis[_selectedIndex];
-        _notes = List<int>.from(_notes)
-          ..[_selectedIndex] = nearestMidiForPitchClass(pc, ref);
+      if (entered != cur) {
+        _notes = List<int>.from(_notes)..[index] = entered;
       }
       _octaveOpen = false;
       _nameError = null;
-      if (_selectedIndex < 5) _selectedIndex++;
+      _selectedIndex = nextIndex;
     });
+    _preview(index, entered);
+    _revealString(nextIndex);
   }
 
   void _onStringTap(int index) {
+    if (_quickOpen) _setQuickOpen(false);
     FocusScope.of(context).unfocus();
     setState(() {
       if (_selectedIndex == index) {
@@ -267,40 +391,79 @@ class _PresetEditorState extends State<PresetEditor> {
         _octaveOpen = false;
       }
     });
+    _preview(index, _notes[index]);
   }
 
   void _pickOctave(Note n) {
+    if (_quickOpen) _setQuickOpen(false);
     FocusScope.of(context).unfocus();
+    final index = _selectedIndex;
     setState(() {
-      _notes = List<int>.from(_notes)..[_selectedIndex] = n.midi;
+      _notes = List<int>.from(_notes)..[index] = n.midi;
       _octaveOpen = false;
       _nameError = null;
     });
+    _preview(index, n.midi);
   }
 
-  void _openQuick() {
+  void _toggleFlats() {
+    setState(() => _flats = !_flats);
+  }
+
+  void _toggleSound() {
+    final on = !_soundOn;
+    setState(() => _soundOn = on);
+    if (on) {
+      _preview(_selectedIndex, _notes[_selectedIndex]);
+    } else {
+      _audition.stop(_auditionSource);
+    }
+  }
+
+  void _setQuickOpen(bool open) {
     if (_saving) return;
-    FocusScope.of(context).unfocus();
-    setState(() {
-      _quickOpen = true;
+    if (open) {
       _quickError = null;
-    });
+      _octaveOpen = false;
+    }
+    _quickOpen = open;
+    if (_reduceMotion) {
+      _quickAnim.value = open ? 1.0 : 0.0;
+      setState(() {});
+    } else {
+      setState(() {});
+      if (open) {
+        _quickAnim.forward();
+      } else {
+        _quickAnim.reverse();
+      }
+    }
+    if (open) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_quickOpen) return;
+        _quickFocus.requestFocus();
+        _revealQuick();
+      });
+    } else {
+      _quickFocus.unfocus();
+    }
   }
 
-  void _closeQuick() {
-    FocusScope.of(context).unfocus();
-    setState(() {
-      _quickOpen = false;
-      _quickError = null;
-    });
-  }
+  bool get _quickTextHasFlat => RegExp(r'[A-Ga-g][b♭]').hasMatch(_quickText.text);
+  bool get _quickTextHasSharp =>
+      _quickText.text.contains('#') || _quickText.text.contains('♯');
 
   void _applyQuick() {
     final result = parseSixNoteTuning(_quickText.text);
     if (!result.ok) {
       setState(() => _quickError = result.error);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _revealQuick();
+      });
       return;
     }
+    final wantFlat = _quickTextHasFlat;
+    final wantSharp = _quickTextHasSharp;
     FocusScope.of(context).unfocus();
     setState(() {
       _notes = List<int>.from(result.midis!);
@@ -310,7 +473,18 @@ class _PresetEditorState extends State<PresetEditor> {
       _quickError = null;
       _nameError = null;
       _quickText.clear();
+      if (wantFlat) {
+        _flats = true;
+      } else if (wantSharp) {
+        _flats = false;
+      }
     });
+    if (_reduceMotion) {
+      _quickAnim.value = 0.0;
+    } else {
+      _quickAnim.reverse();
+    }
+    _revealString(0);
   }
 
   void _handleClose() {
@@ -318,10 +492,14 @@ class _PresetEditorState extends State<PresetEditor> {
     // 出现"已入库却没联动"的脏状态（2026-12-23 走查）。
     if (_saving) return;
     if (_quickOpen) {
-      _closeQuick();
-    } else {
-      Navigator.pop(context);
+      _setQuickOpen(false);
+      return;
     }
+    if (_octaveOpen) {
+      setState(() => _octaveOpen = false);
+      return;
+    }
+    Navigator.pop(context);
   }
 
   /// 编辑已有调弦时保存 = 更新原条目；音高锁定时不改音高。
@@ -356,18 +534,28 @@ class _PresetEditorState extends State<PresetEditor> {
             .toList()
         : [for (final m in _notes) Note(m).name];
     // 查重（2026-12-01 用户定稿：音高 + 名字都查，命中即拦）。编辑时排除
-    // 自己；暂存不参与（见 TuningState.findConflict）。
+    // 自己；暂存不参与（见 TuningState.findConflict）。音高按 MIDI 逐弦比。
     final conflict =
         widget.state.findConflict(trimmed, notes, excludeId: editing?.id);
     if (conflict != null) {
-      // 暂存转正撞上已有同音高调弦 = 这个调弦用户早就存过：不报错，
-      // 直接复用已有的（切过去、暂存清掉）——用户定稿的智能复用。
-      final sameNotes = conflict.strings.length == notes.length &&
-          List.generate(notes.length, (i) => i)
-              .every((i) => conflict.strings[i].name == notes[i]);
-      if (widget.lockNotes && sameNotes) {
-        await widget.state.select(conflict);
-        await widget.state.clearStaging();
+      final midis = tuningMidis(notes);
+      final sameNotes =
+          midis != null && presetMatchesMidis(conflict.strings, midis);
+      if (widget.lockNotes && sameNotes && editing != null) {
+        // 暂存转正撞上已有同音高调弦 = 这个调弦用户早就存过：不报错，
+        // 直接复用已有的（切过去、暂存清掉）——用户定稿的智能复用。
+        // 切换 + 清理在同一个数据库事务里提交（state.reuseStaging）；失败
+        // 就整个回滚，留在弹窗里提示重试。
+        try {
+          await widget.state.reuseStaging(editing, conflict);
+        } catch (_) {
+          if (!mounted) return;
+          setState(() {
+            _saving = false;
+            _saveError = '保存失败，请重试';
+          });
+          return;
+        }
         if (mounted) Navigator.pop(context, conflict);
         return;
       }
@@ -441,11 +629,13 @@ class _PresetEditorState extends State<PresetEditor> {
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: limitH),
         child: LayoutBuilder(builder: (context, constraints) {
-          final width = constraints.maxWidth.isFinite ? constraints.maxWidth : 420.0;
-          final hPad = width >= 480 ? 24.0 : (width >= 360 ? 16.0 : 12.0);
+          final width =
+              constraints.maxWidth.isFinite ? constraints.maxWidth : 420.0;
+          final narrow = MediaQuery.sizeOf(context).width <= 460;
+          final hPad = narrow ? 12.0 : 24.0;
           if (widget.lockNotes) return _buildLocked(context, hPad);
-          if (_quickOpen) return _buildQuickLayer(context, hPad);
-          return _buildEditable(context, width, hPad);
+          return _buildEditable(context, width, hPad, narrow,
+              constraints.maxHeight);
         }),
       ),
     );
@@ -453,22 +643,833 @@ class _PresetEditorState extends State<PresetEditor> {
       return PopScope(canPop: !_saving, child: body);
     }
     return PopScope(
-      // 保存中拦系统返回；快捷输入子层打开时返回只关子层。
-      canPop: !_quickOpen && !_saving,
+      // 保存中拦系统返回；快捷输入 / 八度展开时返回先收起子层。
+      canPop: !_quickOpen && !_octaveOpen && !_saving,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _quickOpen && !_saving) _closeQuick();
+        if (didPop || _saving) return;
+        if (_quickOpen) {
+          _setQuickOpen(false);
+        } else if (_octaveOpen) {
+          setState(() => _octaveOpen = false);
+        }
       },
       child: body,
     );
   }
 
-  Widget _buildEditable(BuildContext context, double width, double hPad) {
-    final p = context.palette;
-    final warning = highNoteWarningText(_notes);
+  Widget _buildEditable(BuildContext context, double width, double hPad,
+      bool narrow, double maxH) {
     final innerW = math.max(0.0, width - hPad * 2);
+    final tiny = maxH.isFinite && maxH < 240;
+    final p = context.palette;
+    final header = _editableHeader(context, hPad, narrow);
+    // body 用 GlobalKey：极低高度整层滚动 / 常态中部滚动切换时只迁移
+    // 元素不重建，输入框焦点与软键盘不会被连带收起。
+    final body = Padding(
+      key: _bodyKey,
+      padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: _editableFields(context, innerW, narrow),
+      ),
+    );
+    final saveError = _saveError == null
+        ? null
+        : Padding(
+            padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 8),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(_saveError!,
+                  style: TextStyle(fontSize: 12, color: p.negative)),
+            ),
+          );
+    final footer = _editableFooter(context, hPad, narrow);
+    if (tiny) {
+      return SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            header,
+            body,
+            ?saveError,
+            footer,
+          ],
+        ),
+      );
+    }
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      header,
+      Flexible(child: SingleChildScrollView(child: body)),
+      ?saveError,
+      footer,
+    ]);
+  }
+
+  List<Widget> _editableFields(
+      BuildContext context, double innerW, bool narrow) {
+    final warning = highNoteWarningText(_notes);
+    return [
+      _nameRow(context),
+      if (_nameError != null)
+        Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Text(_nameError!,
+              style: TextStyle(fontSize: 12, color: context.palette.negative)),
+        ),
+      const SizedBox(height: 20),
+      _stringSelector(context, innerW, narrow),
+      if (_octaveOpen) ...[
+        const SizedBox(height: 8),
+        _octaveChooser(context),
+      ],
+      _quickSection(context),
+      _keyboard(context, innerW, narrow),
+      if (warning.isNotEmpty) _warningText(context, warning),
+      const SizedBox(height: 4),
+    ];
+  }
+
+  Widget _editableHeader(
+      BuildContext context, double hPad, bool narrow) {
+    final p = context.palette;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+          hPad, 8, math.max(0.0, hPad - 8), 8),
+      child: Row(children: [
+        Expanded(
+          child: Text(
+            _title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: narrow ? 18 : 19,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.5,
+              height: 1.2,
+              color: p.ink,
+            ),
+          ),
+        ),
+        _headerIcon(
+            context, const Key('header-reset'), '重置', Icons.restart_alt,
+            _saving ? null : _reset),
+        _headerIcon(
+            context,
+            const Key('header-quick'),
+            '快捷输入',
+            Icons.keyboard_outlined,
+            _saving ? null : () => _setQuickOpen(!_quickOpen),
+            selected: _quickOpen),
+        _headerIcon(context, const Key('header-close'), '关闭', Icons.close,
+            _saving ? null : _handleClose),
+      ]),
+    );
+  }
+
+  Widget _headerIcon(
+      BuildContext context, Key key, String tooltip, IconData icon,
+      VoidCallback? onPressed,
+      {bool? selected}) {
+    final p = context.palette;
+    final active = selected == true;
+    return Semantics(
+      key: key,
+      button: true,
+      selected: selected,
+      label: tooltip,
+      onTap: onPressed,
+      child: ExcludeSemantics(
+        child: IconButton(
+          icon: Icon(icon, size: 21),
+          tooltip: tooltip,
+          color: active ? p.dataHue : p.muted,
+          style: IconButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            padding: EdgeInsets.zero,
+          ),
+          onPressed: onPressed,
+        ),
+      ),
+    );
+  }
+
+  Widget _nameRow(BuildContext context) {
+    final p = context.palette;
+    final focused = _nameFocus.hasFocus;
+    final hint = widget.editing != null
+        ? '给它换个名字'
+        : widget.base != null
+            ? '给副本起个名字'
+            : '输入调弦名称';
+    return Container(
+      margin: const EdgeInsets.only(top: 10),
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(
+              color: focused ? p.dataHue : p.border, width: 1),
+        ),
+      ),
+      child: Row(children: [
+        Text('名称', style: TextStyle(fontSize: 14, height: 1.25, color: p.muted)),
+        const SizedBox(width: 18),
+        Expanded(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: TextField(
+              key: const Key('preset-name'),
+              controller: _name,
+              focusNode: _nameFocus,
+              maxLines: 1,
+              autofocus: false,
+              textAlignVertical: TextAlignVertical.center,
+              onTapOutside: (_) => FocusScope.of(context).unfocus(),
+              onChanged: (_) {
+                if (_nameError != null) setState(() => _nameError = null);
+              },
+              style: TextStyle(fontSize: 16, height: 1.25, color: p.ink),
+              cursorColor: p.dataHue,
+              decoration: InputDecoration(
+                isDense: true,
+                filled: false,
+                hintText: hint,
+                hintStyle:
+                    TextStyle(fontSize: 16, height: 1.25, color: p.muted),
+                contentPadding: const EdgeInsets.symmetric(vertical: 14),
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+              ),
+            ),
+          ),
+        ),
+      ]),
+    );
+  }
+
+  Widget _warningText(BuildContext context, String warning) {
+    final p = context.palette;
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Text(
+        warning,
+        key: const Key('high-note-warning'),
+        style: TextStyle(fontSize: 14, height: 1.6, color: p.dataHue),
+      ),
+    );
+  }
+
+  Widget _stringSelector(
+      BuildContext context, double availableWidth, bool narrow) {
+    const minCell = 48.0;
+    const gap = 1.0;
+    final contentW = math.max(availableWidth, 6 * minCell + 5 * gap);
+    final cellW = (contentW - 5 * gap) / 6;
+    final noteSize = narrow ? 22.0 : 27.0;
+    final moveDur = _reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 150);
+    final row = SizedBox(
+      width: contentW,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            height: 68,
+            child: Row(children: [
+              for (var i = 0; i < 6; i++) ...[
+                SizedBox(
+                  width: cellW,
+                  child: _stringCell(context, i, noteSize),
+                ),
+                if (i < 5) const SizedBox(width: gap),
+              ],
+            ]),
+          ),
+          SizedBox(
+            height: 3,
+            width: contentW,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                AnimatedPositioned(
+                  key: const Key('string-indicator'),
+                  duration: moveDur,
+                  curve: Curves.easeOut,
+                  left: _selectedIndex * (cellW + gap) + cellW / 2 - 16,
+                  top: 0,
+                  width: 32,
+                  height: 3,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: context.palette.dataHue,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+    if (contentW > availableWidth + 0.01) {
+      return SingleChildScrollView(
+          scrollDirection: Axis.horizontal, child: row);
+    }
+    return row;
+  }
+
+  Widget _stringCell(BuildContext context, int i, double noteSize) {
+    final p = context.palette;
+    final selected = _selectedIndex == i;
+    final note = Note(_notes[i]);
+    final label = _cleanLabel(note);
+    final nameColor = selected ? p.dataHue : p.ink;
+    final numColor = selected ? p.dataHue : p.muted;
+    final cell = Column(
+      children: [
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                '${6 - i} 弦',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.2,
+                  color: numColor,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                ),
+              ),
+              if (selected)
+                AnimatedRotation(
+                  turns: _octaveOpen ? 0.5 : 0.0,
+                  duration: _reduceMotion
+                      ? Duration.zero
+                      : const Duration(milliseconds: 150),
+                  child: Icon(Icons.keyboard_arrow_down,
+                      size: 14, color: p.dataHue),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 6),
+        Expanded(
+          child: Center(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: _noteLabel(note, noteSize, nameColor, selected),
+            ),
+          ),
+        ),
+      ],
+    );
+    return Semantics(
+      key: ValueKey('string-${6 - i}'),
+      button: true,
+      selected: selected,
+      label: '第${6 - i}弦 $label',
+      hint: selected ? '再点一次选择八度' : '选择第${6 - i}弦',
+      onTap: () => _onStringTap(i),
+      child: ExcludeSemantics(
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            key: _stringKeys[i],
+            onTap: () => _onStringTap(i),
+            borderRadius: BorderRadius.circular(10),
+            splashColor: p.dataHue.withValues(alpha: 0.12),
+            highlightColor: p.activePill,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(2, 4, 2, 11),
+              child: cell,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 音名：大字字母 + 上标升降号 + 下标八度。
+  Widget _noteLabel(Note note, double size, Color color, bool bold) {
+    final octave = '${note.octave}';
+    final full = _cleanLabel(note);
+    final pitch =
+        full.endsWith(octave) ? full.substring(0, full.length - octave.length) : full;
+    final letter = pitch.isEmpty ? full : pitch[0];
+    final acc = pitch.length > 1 ? pitch.substring(1) : null;
+    final weight = bold ? FontWeight.w600 : FontWeight.w400;
+    final style = TextStyle(
+      color: color,
+      fontWeight: weight,
+      height: 1.0,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(letter, style: style.copyWith(fontSize: size)),
+        if (acc != null)
+          Transform.translate(
+            offset: Offset(0, -size * 0.16),
+            child: Text(acc,
+                style: style.copyWith(fontSize: size * 0.56, height: 1.0)),
+          ),
+        Transform.translate(
+          offset: Offset(0, size * 0.30),
+          child: Text(octave,
+              style: style.copyWith(fontSize: size * 0.52, height: 1.0)),
+        ),
+      ],
+    );
+  }
+
+  Widget _octaveChooser(BuildContext context) {
+    final p = context.palette;
+    final current = Note(_notes[_selectedIndex]);
+    final choices = octaveChoicesForPitchClass(current.pitchClass);
+    return Wrap(
+      alignment: WrapAlignment.center,
+      children: [
+        for (final n in choices)
+          Semantics(
+            key: ValueKey('octave-${n.name}'),
+            button: true,
+            selected: n.midi == current.midi,
+            label: _displayName(n),
+            onTap: () => _pickOctave(n),
+            child: ExcludeSemantics(
+              child: Material(
+                type: MaterialType.transparency,
+                child: InkWell(
+                  onTap: () => _pickOctave(n),
+                  borderRadius: BorderRadius.circular(10),
+                  splashColor: p.dataHue.withValues(alpha: 0.12),
+                  highlightColor: p.activePill,
+                  child: SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: Center(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          _displayName(n),
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: n.midi == current.midi
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                            color: n.midi == current.midi ? p.dataHue : p.ink,
+                            height: 1.2,
+                            decoration: n.midi == current.midi
+                                ? TextDecoration.underline
+                                : null,
+                            decorationColor: p.dataHue,
+                            decorationThickness: 1.5,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _quickSection(BuildContext context) {
+    final p = context.palette;
+    return AnimatedBuilder(
+      animation: _quickAnim,
+      builder: (context, _) {
+        final v = _quickAnim.value;
+        if (v <= 0 && !_quickOpen) return const SizedBox.shrink();
+        final fade = (v / 0.8).clamp(0.0, 1.0);
+        return ClipRect(
+          child: Align(
+            alignment: Alignment.topCenter,
+            heightFactor: v.clamp(0.0, 1.0),
+            child: Opacity(
+              opacity: fade,
+              child: IgnorePointer(
+                ignoring: !_quickOpen,
+                child: ExcludeSemantics(
+                  excluding: !_quickOpen,
+                  child: Padding(
+                    key: _quickAreaKey,
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          key: const Key('quick-input-row'),
+                          decoration: BoxDecoration(
+                            border: Border(
+                              bottom:
+                                  BorderSide(color: p.dataHue, width: 1),
+                            ),
+                          ),
+                          child: Row(children: [
+                            Expanded(
+                              child: ConstrainedBox(
+                                constraints:
+                                    const BoxConstraints(minHeight: 48),
+                                child: Focus(
+                                  canRequestFocus: false,
+                                  onKeyEvent: (node, event) {
+                                    // 物理回车走这里（不经过 done 动作），
+                                    // 失败/组字分支不重建输入连接。
+                                    if (event is KeyDownEvent &&
+                                        event.logicalKey ==
+                                            LogicalKeyboardKey.enter) {
+                                      if (_quickText.value.composing.isValid) {
+                                        return KeyEventResult.ignored;
+                                      }
+                                      _applyQuick();
+                                      return KeyEventResult.handled;
+                                    }
+                                    return KeyEventResult.ignored;
+                                  },
+                                  child: TextField(
+                                    key: const Key('quick-input-field'),
+                                    controller: _quickText,
+                                    focusNode: _quickFocus,
+                                    maxLines: 1,
+                                    autocorrect: false,
+                                    enableSuggestions: false,
+                                    autofocus: false,
+                                    textAlignVertical: TextAlignVertical.center,
+                                    textInputAction: TextInputAction.done,
+                                    onEditingComplete: () {
+                                      // 覆盖默认实现：框架默认会清组字并失焦，
+                                      // 在失败/组字回车时重建输入法连接。
+                                    },
+                                    onSubmitted: (_) {
+                                      if (_quickText.value.composing.isValid) {
+                                        return;
+                                      }
+                                      _applyQuick();
+                                    },
+                                    onChanged: (_) {
+                                      if (_quickError != null) {
+                                        setState(() => _quickError = null);
+                                      }
+                                    },
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      height: 1.25,
+                                      color: p.ink,
+                                      letterSpacing: 0.6,
+                                    ),
+                                    cursorColor: p.dataHue,
+                                    decoration: InputDecoration(
+                                      isDense: true,
+                                      filled: false,
+                                      hintText: '输入或粘贴 D A D F♯ B D',
+                                      hintStyle: TextStyle(
+                                          fontSize: 16,
+                                          height: 1.25,
+                                          color: p.muted),
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                              vertical: 14),
+                                      border: InputBorder.none,
+                                      enabledBorder: InputBorder.none,
+                                      focusedBorder: InputBorder.none,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              key: const Key('quick-apply'),
+                              onPressed: _saving ? null : _applyQuick,
+                              style: TextButton.styleFrom(
+                                foregroundColor: p.dataHue,
+                                minimumSize: const Size(48, 48),
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 10),
+                                shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10)),
+                              ),
+                              child: const Text('应用',
+                                  style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w500)),
+                            ),
+                          ]),
+                        ),
+                        if (_quickError != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: Text(
+                              _quickError!,
+                              key: const Key('quick-error'),
+                              style: TextStyle(
+                                  fontSize: 13,
+                                  height: 1.4,
+                                  color: p.negative),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _keyboard(
+      BuildContext context, double availableWidth, bool narrow) {
+    final p = context.palette;
+    final currentPc = Note(_notes[_selectedIndex]).pitchClass;
+    const keyH = 52.0;
+    const gap = 1.0;
+    final contentW = math.max(availableWidth, 7 * 48.0 + 6 * gap);
+    final keyW = (contentW - 6 * gap) / 7;
+
+    Widget keyButton(_PianoKey k) {
+      final selected = k.pc == currentPc;
+      final sharp = k.afterIndex != null;
+      final label = _pitchLabel(k.pc);
+      final color = selected ? p.dataHue : (sharp ? p.muted : p.ink);
+      return Semantics(
+        key: ValueKey('piano-${_pianoKeyId(k.label)}'),
+        button: true,
+        selected: selected,
+        label: label,
+        onTap: () => _pressNote(k.pc),
+        child: ExcludeSemantics(
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              onTap: () => _pressNote(k.pc),
+              borderRadius: BorderRadius.circular(10),
+              splashColor: p.dataHue.withValues(alpha: 0.12),
+              highlightColor: p.activePill,
+              child: SizedBox(
+                width: keyW,
+                height: keyH,
+                child: Center(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: sharp ? 16 : 18,
+                        fontWeight:
+                            selected ? FontWeight.w600 : FontWeight.w500,
+                        color: color,
+                        letterSpacing: sharp ? 1 : 0,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: contentW,
+          height: keyH,
+          child: Stack(children: [
+            for (final k in _sharpKeys)
+              Positioned(
+                // 变化音居中压在两相邻自然音的间隙中线上，再留 1px 间隙
+                // 避免浮点边界被判热区重叠。
+                left: (k.afterIndex! + 0.5) * keyW +
+                    k.afterIndex! * gap +
+                    gap / 2,
+                top: 0,
+                child: keyButton(k),
+              ),
+          ]),
+        ),
+        SizedBox(
+          width: contentW,
+          height: keyH,
+          child: Row(children: [
+            for (var i = 0; i < _naturalKeys.length; i++) ...[
+              keyButton(_naturalKeys[i]),
+              if (i < _naturalKeys.length - 1) const SizedBox(width: gap),
+            ],
+          ]),
+        ),
+      ],
+    );
+
+    return Container(
+      key: const Key('piano-keys'),
+      width: availableWidth,
+      margin: EdgeInsets.only(
+          top: _quickOpen ? 10 : (narrow ? 16 : 22)),
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      decoration: BoxDecoration(
+        color: p.ground,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: contentW > availableWidth + 0.01
+          ? SingleChildScrollView(
+              scrollDirection: Axis.horizontal, child: content)
+          : content,
+    );
+  }
+
+  Widget _editableFooter(
+      BuildContext context, double hPad, bool narrow) {
+    final p = context.palette;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(hPad, 10, hPad, narrow ? 14 : 20),
+      child: Row(children: [
+        _toggleButton(
+          context,
+          key: const Key('notation-toggle'),
+          tooltip: _flats ? '切换为升号显示' : '切换为降号显示',
+          semanticLabel: '切换升降号显示',
+          selected: _flats,
+          onTap: _toggleFlats,
+          child: SizedBox(
+            width: 40,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Text('♯',
+                    style: TextStyle(
+                      fontSize: 18,
+                      letterSpacing: 1,
+                      fontWeight:
+                          _flats ? FontWeight.w400 : FontWeight.w600,
+                      color: _flats ? p.muted : p.dataHue,
+                    )),
+                Text(' / ', style: TextStyle(fontSize: 13, color: p.muted)),
+                Text('♭',
+                    style: TextStyle(
+                      fontSize: 18,
+                      letterSpacing: 1,
+                      fontWeight:
+                          _flats ? FontWeight.w600 : FontWeight.w400,
+                      color: _flats ? p.dataHue : p.muted,
+                    )),
+              ]),
+            ),
+          ),
+        ),
+        const SizedBox(width: 4),
+        _toggleButton(
+          context,
+          key: const Key('sound-toggle'),
+          tooltip: _soundOn ? '关闭点按试听' : '开启点按试听',
+          semanticLabel: '点按试听',
+          selected: _soundOn,
+          onTap: _toggleSound,
+          child: Icon(
+            _soundOn ? Icons.volume_up_outlined : Icons.volume_off_outlined,
+            size: 21,
+            color: _soundOn ? p.dataHue : p.muted,
+          ),
+        ),
+        const Spacer(),
+        TextButton(
+          onPressed: _saving ? null : _handleClose,
+          style: TextButton.styleFrom(
+            foregroundColor: p.muted,
+            minimumSize: const Size(48, 48),
+            padding: EdgeInsets.symmetric(horizontal: narrow ? 8 : 18),
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10)),
+          ),
+          child: const Text('取消', style: TextStyle(fontSize: 15)),
+        ),
+        SizedBox(width: narrow ? 4 : 12),
+        FilledButton(
+          onPressed: (_saving || _quickOpen) ? null : _save,
+          style: FilledButton.styleFrom(
+            backgroundColor: p.primary,
+            foregroundColor: p.ground,
+            disabledBackgroundColor: p.primary.withValues(alpha: 0.4),
+            disabledForegroundColor: p.ground,
+            minimumSize: Size(narrow ? 74 : 96, 48),
+            padding: EdgeInsets.symmetric(horizontal: narrow ? 12 : 18),
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10)),
+            textStyle: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                fontFamily: kUiFontFamily,
+                fontFamilyFallback: kUiFontFallback),
+          ),
+          child: const Text('保存'),
+        ),
+      ]),
+    );
+  }
+
+  Widget _toggleButton(
+    BuildContext context, {
+    required Key key,
+    required String tooltip,
+    required String semanticLabel,
+    required bool selected,
+    required VoidCallback onTap,
+    required Widget child,
+  }) {
+    final p = context.palette;
+    return Semantics(
+      key: key,
+      button: true,
+      selected: selected,
+      label: semanticLabel,
+      onTap: onTap,
+      child: ExcludeSemantics(
+        child: Tooltip(
+          message: tooltip,
+          child: InkWell(
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(10),
+            splashColor: p.dataHue.withValues(alpha: 0.12),
+            highlightColor: p.activePill,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Center(
+                  widthFactor: 1.0,
+                  heightFactor: 1.0,
+                  child: child,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLocked(BuildContext context, double hPad) {
+    final p = context.palette;
     return Column(mainAxisSize: MainAxisSize.min, children: [
       Padding(
-        padding: EdgeInsets.fromLTRB(hPad, 14, hPad / 2 + 4, 8),
+        padding: const EdgeInsets.fromLTRB(20, 16, 12, 12),
         child: Row(children: [
           Expanded(
             child: Column(
@@ -476,48 +1477,42 @@ class _PresetEditorState extends State<PresetEditor> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(_title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                         fontSize: 22, height: 1.1, color: p.ink)),
                 const SizedBox(height: 3),
                 Text(_subtitle,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 12, color: p.muted)),
               ],
             ),
           ),
-          _headerIcon(context, '重置', Icons.restart_alt, _saving ? null : _reset),
-          _headerIcon(
-              context, '快捷输入', Icons.keyboard_outlined, _saving ? null : _openQuick),
-          _headerIcon(context, '关闭', Icons.close, _saving ? null : _handleClose),
+          IconButton(
+            icon: const Icon(Icons.close, size: 20),
+            tooltip: '关闭',
+            color: p.muted,
+            // 保存进行中不能退出（写入随后完成，调用方却拿到 null）。
+            onPressed: _saving ? null : _handleClose,
+          ),
         ]),
       ),
       Divider(height: 1, thickness: 1, color: p.rule),
       Flexible(
         child: SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(hPad, 12, hPad, 8),
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               _label(context, '名称'),
               const SizedBox(height: 6),
               _nameField(context),
-              const SizedBox(height: 14),
-              _label(context, '六根弦音高'),
+              const SizedBox(height: 18),
+              Row(children: [
+                _label(context, '六根弦音高'),
+                const SizedBox(width: 8),
+                Text('音高由曲谱决定，不可修改',
+                    style: TextStyle(fontSize: 11, color: p.muted)),
+              ]),
               const SizedBox(height: 8),
-              _stringSelector(context, innerW),
-              if (_octaveOpen) ...[
-                const SizedBox(height: 8),
-                _octaveChooser(context),
-              ],
-              if (warning.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                _warningText(context, warning),
-              ],
-              const SizedBox(height: 12),
-              _keyboard(context, innerW),
+              for (var i = 0; i < 6; i++) _lockedStringRow(context, i),
               const SizedBox(height: 4),
             ],
           ),
@@ -525,7 +1520,7 @@ class _PresetEditorState extends State<PresetEditor> {
       ),
       if (_saveError != null)
         Padding(
-          padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 8),
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
           child: Align(
             alignment: Alignment.centerLeft,
             child: Text(_saveError!,
@@ -533,39 +1528,8 @@ class _PresetEditorState extends State<PresetEditor> {
           ),
         ),
       Divider(height: 1, thickness: 1, color: p.rule),
-      _footer(context, hPad),
+      _footer(context, 20),
     ]);
-  }
-
-  Widget _headerIcon(BuildContext context, String tooltip, IconData icon,
-      VoidCallback? onPressed) {
-    final p = context.palette;
-    return IconButton(
-      icon: Icon(icon, size: 20),
-      tooltip: tooltip,
-      color: p.muted,
-      style: IconButton.styleFrom(
-        minimumSize: const Size(48, 48),
-        padding: EdgeInsets.zero,
-      ),
-      onPressed: onPressed,
-    );
-  }
-
-  Widget _warningText(BuildContext context, String warning) {
-    final p = context.palette;
-    return Container(
-      key: const Key('high-note-warning'),
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        color: p.activePill,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: p.dataHue.withValues(alpha: 0.5)),
-      ),
-      child: Text(warning,
-          style: TextStyle(fontSize: 12, height: 1.3, color: p.dataHue)),
-    );
   }
 
   Widget _nameField(BuildContext context) {
@@ -602,338 +1566,6 @@ class _PresetEditorState extends State<PresetEditor> {
       ),
       style: TextStyle(fontSize: 15, color: p.ink),
     );
-  }
-
-  Widget _stringSelector(BuildContext context, double availableWidth) {
-    const gap = 4.0;
-    const minCell = 48.0;
-    final totalW = math.max(availableWidth, 6 * minCell + 5 * gap);
-    final cellW = (totalW - 5 * gap) / 6;
-    final row = SizedBox(
-      width: totalW,
-      child: Row(children: [
-        for (var i = 0; i < 6; i++) ...[
-          SizedBox(
-            key: ValueKey('string-${6 - i}'),
-            width: cellW,
-            height: 56,
-            child: _stringCell(context, i),
-          ),
-          if (i < 5) const SizedBox(width: gap),
-        ],
-      ]),
-    );
-    if (totalW > availableWidth + 0.01) {
-      return SingleChildScrollView(
-          scrollDirection: Axis.horizontal, child: row);
-    }
-    return row;
-  }
-
-  Widget _stringCell(BuildContext context, int i) {
-    final p = context.palette;
-    final selected = _selectedIndex == i;
-    final note = Note(_notes[i]);
-    return Material(
-      color: selected ? p.activePill : p.ground,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(10),
-        side: BorderSide(
-            color: selected ? p.dataHue : p.controlBorder,
-            width: selected ? 1.4 : 1),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: () => _onStringTap(i),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
-          child: Center(
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text('${6 - i} 弦',
-                      style: TextStyle(fontSize: 11, color: p.muted)),
-                  const SizedBox(height: 2),
-                  Text(note.name,
-                      style: TextStyle(
-                          fontSize: 16,
-                          color: p.ink,
-                          fontFeatures: const [
-                            FontFeature.tabularFigures()
-                          ])),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _octaveChooser(BuildContext context) {
-    final p = context.palette;
-    final current = Note(_notes[_selectedIndex]);
-    final choices = octaveChoicesForPitchClass(current.pitchClass);
-    return Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      children: [
-        for (final n in choices)
-          ConstrainedBox(
-            key: ValueKey('octave-${n.name}'),
-            // 触控区至少 48×48（2026-12-23 走查：原来只限高，宽度随文字不足 48）。
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-            child: Material(
-              color: n.midi == current.midi ? p.activePill : p.ground,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(10),
-                side: BorderSide(
-                    color: n.midi == current.midi
-                        ? p.dataHue
-                        : p.controlBorder,
-                    width: n.midi == current.midi ? 1.4 : 1),
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: () => _pickOctave(n),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Center(
-                    widthFactor: 1.0,
-                    child: Text(n.name,
-                        style: TextStyle(
-                            fontSize: 14,
-                            color: p.ink,
-                            fontFeatures: const [
-                              FontFeature.tabularFigures()
-                            ])),
-                  ),
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-
-  Widget _keyboard(BuildContext context, double availableWidth) {
-    final p = context.palette;
-    final currentPc = Note(_notes[_selectedIndex]).pitchClass;
-    const keyH = 48.0;
-    var gap = 8.0;
-    var keyW = (availableWidth - gap * 6) / 7;
-    if (keyW < 48) {
-      gap = 4.0;
-      keyW = (availableWidth - gap * 6) / 7;
-    }
-    var contentW = availableWidth;
-    if (keyW < 48) {
-      keyW = 48;
-      contentW = 7 * keyW + 6 * gap;
-    }
-
-    Widget keyButton(_PianoKey k) {
-      final selected = k.pc == currentPc;
-      return SizedBox(
-        key: ValueKey('piano-${_pianoKeyId(k.label)}'),
-        width: keyW,
-        height: keyH,
-        child: Material(
-          color: selected ? p.activePill : p.ground,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-            side: BorderSide(
-                color: selected ? p.dataHue : p.controlBorder,
-                width: selected ? 1.4 : 1),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: () => _pressNote(k.pc),
-            child: Center(
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  child: Text(k.label,
-                      style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w500,
-                          color: p.ink)),
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
-    final topRow = SizedBox(
-      width: contentW,
-      height: keyH,
-      child: Stack(children: [
-        for (final k in _sharpKeys)
-          Positioned(
-            left: (k.afterIndex! + 0.5) * (keyW + gap),
-            top: 0,
-            child: keyButton(k),
-          ),
-      ]),
-    );
-    final bottomRow = Row(mainAxisSize: MainAxisSize.min, children: [
-      for (var i = 0; i < _naturalKeys.length; i++) ...[
-        keyButton(_naturalKeys[i]),
-        if (i < _naturalKeys.length - 1) SizedBox(width: gap),
-      ],
-    ]);
-    final stack = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [topRow, const SizedBox(height: 6), bottomRow],
-    );
-    if (contentW > availableWidth + 0.01) {
-      return SingleChildScrollView(
-          scrollDirection: Axis.horizontal, child: stack);
-    }
-    return stack;
-  }
-
-  Widget _buildQuickLayer(BuildContext context, double hPad) {
-    final p = context.palette;
-    return Column(mainAxisSize: MainAxisSize.min, children: [
-      Padding(
-        padding: EdgeInsets.fromLTRB(hPad, 14, hPad / 2 + 4, 8),
-        child: Row(children: [
-          Expanded(
-            child: Text('快捷输入',
-                style: TextStyle(fontSize: 20, height: 1.1, color: p.ink)),
-          ),
-          _headerIcon(context, '关闭', Icons.close, _closeQuick),
-        ]),
-      ),
-      Divider(height: 1, thickness: 1, color: p.rule),
-      Flexible(
-        child: SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(hPad, 12, hPad, 12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('按第 6 弦到第 1 弦输入六个音名，支持粘贴。',
-                  style: TextStyle(fontSize: 12, color: p.muted)),
-              const SizedBox(height: 8),
-              TextField(
-                key: const Key('quick-input-field'),
-                controller: _quickText,
-                autofocus: true,
-                minLines: 1,
-                maxLines: 3,
-                onTapOutside: (_) => FocusScope.of(context).unfocus(),
-                onChanged: (_) {
-                  if (_quickError != null) setState(() => _quickError = null);
-                },
-                decoration: InputDecoration(
-                  isDense: true,
-                  hintText: '例如：D2 A2 D3 F#3 B3 D4',
-                  errorText: _quickError,
-                  filled: true,
-                  fillColor: p.ground,
-                  contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12, vertical: 12),
-                  border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(10),
-                      borderSide: BorderSide(color: p.controlBorder)),
-                  enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(10),
-                      borderSide: BorderSide(color: p.controlBorder)),
-                ),
-                style: TextStyle(fontSize: 15, color: p.ink),
-              ),
-            ],
-          ),
-        ),
-      ),
-      Divider(height: 1, thickness: 1, color: p.rule),
-      Padding(
-        padding: EdgeInsets.fromLTRB(hPad, 10, hPad, 12),
-        child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-          TextButton(
-            onPressed: _closeQuick,
-            style: TextButton.styleFrom(foregroundColor: p.muted),
-            child: const Text('取消'),
-          ),
-          const SizedBox(width: 8),
-          FilledButton(
-            onPressed: _applyQuick,
-            style: FilledButton.styleFrom(
-              backgroundColor: p.primary,
-              foregroundColor: p.ground,
-              minimumSize: const Size(88, 40),
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10)),
-            ),
-            child: const Text('应用'),
-          ),
-        ]),
-      ),
-    ]);
-  }
-
-  Widget _buildLocked(BuildContext context, double hPad) {
-    final p = context.palette;
-    return Column(mainAxisSize: MainAxisSize.min, children: [
-      Padding(
-        padding: const EdgeInsets.fromLTRB(20, 16, 12, 12),
-        child: Row(children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(_title,
-                    style: TextStyle(
-                        fontSize: 22, height: 1.1, color: p.ink)),
-                const SizedBox(height: 3),
-                Text(_subtitle,
-                    style: TextStyle(fontSize: 12, color: p.muted)),
-              ],
-            ),
-          ),
-          IconButton(
-            icon: const Icon(Icons.close, size: 20),
-            tooltip: '关闭',
-            color: p.muted,
-            onPressed: () => Navigator.pop(context),
-          ),
-        ]),
-      ),
-      Divider(height: 1, thickness: 1, color: p.rule),
-      Flexible(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _label(context, '名称'),
-              const SizedBox(height: 6),
-              _nameField(context),
-              const SizedBox(height: 18),
-              Row(children: [
-                _label(context, '六根弦音高'),
-                const SizedBox(width: 8),
-                Text('音高由曲谱决定，不可修改',
-                    style: TextStyle(fontSize: 11, color: p.muted)),
-              ]),
-              const SizedBox(height: 8),
-              for (var i = 0; i < 6; i++) _lockedStringRow(context, i),
-              const SizedBox(height: 4),
-            ],
-          ),
-        ),
-      ),
-      Divider(height: 1, thickness: 1, color: p.rule),
-      _footer(context, 20),
-    ]);
   }
 
   Widget _lockedStringRow(BuildContext context, int i) {

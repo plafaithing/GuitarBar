@@ -216,6 +216,34 @@ void main() {
     expect(find.textContaining('C#2-G#2'), findsNothing);
   });
 
+  testWidgets('M01 曲谱库副标题与筛选项：降号六音记录命中升号预设「夜航调弦」', (tester) async {
+    final (db, tmp) = makeEnv();
+    await seed(db, '夜航曲', tuning: 'D2,A2,D3,Gb3,B3,D4');
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('D2-A2-D3-Gb3-B3-D4'), findsOneWidget);
+
+    await tuningOf(tester)
+        .addCustom('夜航调弦', ['D2', 'A2', 'D3', 'F#3', 'B3', 'D4']);
+    await tester.pumpAndSettle();
+    // 副标题显示预设名（曲谱自己的降号记录不改写）。
+    expect(find.textContaining('夜航调弦'), findsOneWidget);
+    expect(find.textContaining('D2-A2-D3-Gb3'), findsNothing);
+    // 筛选项里出现预设名，勾选后仍留下该曲。
+    await tester.tap(find.text('调弦: 全部'));
+    await tester.pumpAndSettle();
+    expect(find.text('夜航调弦'), findsOneWidget);
+    await tester.tap(find.text('夜航调弦'));
+    await tester.pumpAndSettle();
+    expect(find.text('夜航曲'), findsOneWidget);
+    expect(find.text('调弦: 夜航调弦'), findsOneWidget);
+    // 曲谱六音记录原样保留。
+    final row = await (db.select(db.scores)
+          ..where((s) => s.title.equals('夜航曲')))
+        .getSingle();
+    expect(row.tuning, 'D2,A2,D3,Gb3,B3,D4');
+  });
+
   testWidgets('没设置调弦的 PDF 谱：副标题只写类型和页数，不误标成标准调弦', (tester) async {
     final (db, tmp) = makeEnv();
     final id = await seed(db, '卡农', type: 'pdf', tuning: null, irJson: null);

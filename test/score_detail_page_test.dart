@@ -3993,6 +3993,93 @@ void main() {
     expect(saved3.darkSoftBrightness, isNull);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('M04 四组调弦显示：内置优先、仅暂存匹配显示音名、无匹配显示音名、无调弦显示设置调弦',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    final tmp = Directory.systemTemp.createTempSync('scoredetail');
+    final tuning = TuningState(db);
+    await tuning.load();
+    addTearDown(() {
+      tmp.deleteSync(recursive: true);
+      db.close();
+    });
+    const dropD = ['D2', 'A2', 'D3', 'G3', 'B3', 'E4'];
+    const stagingOnly = ['E2', 'A2', 'D3', 'G3', 'B3', 'F#4'];
+    const noMatch = ['C#2', 'G#2', 'E3', 'G#3', 'B3', 'E4'];
+    // 同时准备：同音高的内置及自定义预设、只有暂存匹配的六音。
+    await tuning.addCustom('我的Drop D', dropD);
+    await tuning.applyScoreTuning('曲名', stagingOnly);
+
+    Future<int> insertGtp(String title, List<String> notes) async {
+      final ir = ScoreIr(
+          version: 1,
+          title: title,
+          tempo: 90,
+          timeSignature: '4/4',
+          tuning: notes,
+          capo: 0,
+          tracks: [
+            TrackIr(name: '主旋律', measures: [
+              const MeasureIr(index: 0, confidence: 0, failed: false, notes: [
+                NoteIr(beat: 0, duration: 1, string: 1, fret: 0,
+                    technique: null, confidence: null),
+              ]),
+            ]),
+          ]);
+      final id = await db.into(db.scores).insert(ScoresCompanion.insert(
+          title: title,
+          sourceType: 'gtp',
+          sourcePath: '',
+          irJson: Value(jsonEncode(ir.toJson()))));
+      Directory(p.join(tmp.path, '$id')).createSync(recursive: true);
+      return id;
+    }
+
+    Future<int> insertSheet(String title, String type) async {
+      final id = await db.into(db.scores).insert(ScoresCompanion.insert(
+          title: title, sourceType: type, sourcePath: ''));
+      Directory(p.join(tmp.path, '$id')).createSync(recursive: true);
+      File(p.join(tmp.path, '$id', 'page-001.png'))
+          .writeAsBytesSync(base64Decode(_pagePngBase64));
+      return id;
+    }
+
+    final builtinAndCustom = await insertGtp('同音高', dropD);
+    final stagingHit = await insertGtp('只有暂存', stagingOnly);
+    final noHit = await insertGtp('无匹配', noMatch);
+    final pdfId = await insertSheet('PDF无调弦', 'pdf');
+    final imageId = await insertSheet('图片无调弦', 'image');
+    final repo = _PrefillRepo(db, ScoreFiles(tmp));
+
+    // 1) 内置与自定义同音高 → 内置名称优先。
+    await pumpDetail(tester, db, tmp, builtinAndCustom, tuning: tuning);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('调弦 Drop D'), findsOneWidget);
+    expect(find.textContaining('我的Drop D'), findsNothing);
+
+    // 2) 只有暂存匹配 → 暂存不参与，显示六个音名。
+    await pumpDetail(tester, db, tmp, stagingHit, tuning: tuning);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('调弦 E2 - A2 - D3 - G3 - B3 - F#4'), findsOneWidget);
+    expect(find.textContaining('曲名-暂存'), findsNothing);
+
+    // 3) 无匹配的六音 → 显示六个音名。
+    await pumpDetail(tester, db, tmp, noHit, tuning: tuning);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('调弦 C#2 - G#2 - E3 - G#3 - B3 - E4'), findsOneWidget);
+
+    // 4) 无调弦的 PDF / 图片谱 → 设置调弦。
+    await pumpDetail(tester, db, tmp, pdfId,
+        tuning: tuning, repoFactory: () => repo);
+    await tester.pumpAndSettle();
+    expect(find.text('设置调弦'), findsOneWidget);
+    await pumpDetail(tester, db, tmp, imageId,
+        tuning: tuning, repoFactory: () => repo);
+    await tester.pumpAndSettle();
+    expect(find.text('设置调弦'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 /// 第 [from] 条之后新增的调度（引擎时刻秒，升序）——"这一步排了什么"。

@@ -5,23 +5,25 @@
 // 清单第三轮 2.1/2.2/2.3：双栏卡片布局、顺阶和弦胶囊点选联动、
 // 试听三档、音符胶囊点听脉冲。
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_soloud/flutter_soloud.dart'
-    show AudioSource, SoundHandle, SoundHash;
 import 'package:flutter_test/flutter_test.dart';
-import 'package:guitarbar/audio/sound_engine.dart';
+import 'package:guitarbar/audio/guitar_audition.dart';
+import 'package:guitarbar/audio/sample_bank.dart';
+import 'package:guitarbar/audio/sample_tuning.dart';
 import 'package:guitarbar/data/database.dart';
 import 'package:guitarbar/state/tuning_state.dart';
 import 'package:guitarbar/ui/theme.dart';
+import 'package:guitarbar/ui/toolbox/chord_voicing_card.dart' show chordVoicings;
 import 'package:guitarbar/ui/toolbox/fretboard_page.dart';
 import 'package:guitarbar/ui/toolbox/neck_colors.dart';
 import 'package:provider/provider.dart';
 
+import 'audition_fake.dart';
+
 Future<void> _pumpPage(WidgetTester tester, Size size,
-    {bool dark = false, SoundEngine? player}) async {
+    {bool dark = false, GuitarAudition? audition}) async {
   await tester.binding.setSurfaceSize(size);
   final db = AppDatabase(NativeDatabase.memory());
   await tester.pumpWidget(MultiProvider(
@@ -31,7 +33,7 @@ Future<void> _pumpPage(WidgetTester tester, Size size,
     ],
     child: MaterialApp(
       theme: dark ? GuitarBarTheme.dark() : GuitarBarTheme.light(),
-      home: FretboardPage(player: player),
+      home: FretboardPage(audition: audition),
     ),
   ));
   await tester.pumpAndSettle();
@@ -42,94 +44,20 @@ FretboardPainter _painter(WidgetTester tester) => tester
         (w) => w is CustomPaint && w.painter is FretboardPainter))
     .painter as FretboardPainter;
 
-/// 假 SoundEngine（结构参考 metronome_test.dart 的 FakeEngine）：init
-/// 直接成功，loadPcm 造唯一音源记录，play/stop/disposeSource 全量计数，
-/// 让试听调度测试不依赖真音频设备。
-class _FakeSoundEngine implements SoundEngine {
-  /// 依次装载的音源（下标 = 走法步序）。
-  final List<AudioSource> loaded = [];
+/// 点击指板上的某个（tuning 弦索引, 品）。
+Future<void> _tapCell(WidgetTester tester, int s, int f) async {
+  final paint = find.byWidgetPredicate(
+      (w) => w is CustomPaint && w.painter is FretboardPainter);
+  final rect = tester.getRect(paint);
+  final p = _painter(tester);
+  await tester.tapAt(rect.topLeft +
+      Offset(FretboardPainter.cellX(f, p.frets, p.width),
+          FretboardPainter.stringY(5 - s, p.height)));
+}
 
-  /// 依次发声的音源。
-  final List<AudioSource> played = [];
-  int stopCount = 0;
-  int disposeCount = 0;
-
-  /// 装载闸门：非空时装载挂起直到 complete（测装载途中的停止/重启）。
-  Completer<void>? loadGate;
-
-  /// 该下标的装载抛 StateError（测装载出错收尾）。
-  int failLoadAt = -1;
-
-  @override
-  Future<void> init() async {}
-
-  @override
-  Future<AudioSource> loadPcm(Int16List samples) async {
-    if (loadGate != null) await loadGate!.future;
-    if (loaded.length == failLoadAt) throw StateError('装载失败');
-    // AudioSource/SoundHash 构造为 @internal：测试替身必须构造，局部
-    // ignore（仅本文件，先例见 metronome_test）。
-    // ignore: invalid_use_of_internal_member
-    final src = AudioSource(SoundHash(loaded.length + 1));
-    loaded.add(src);
-    return src;
-  }
-
-  @override
-  SoundHandle play(AudioSource src, {bool loop = false}) {
-    played.add(src);
-    // ignore: invalid_use_of_internal_member
-    return const SoundHandle(1);
-  }
-
-  @override
-  Future<void> stop(SoundHandle h) async => stopCount++;
-
-  @override
-  Future<void> disposeSource(AudioSource src) async => disposeCount++;
-
-  // —— 页面用不到的成员，置空 ——
-  @override
-  Duration engineNow() => Duration.zero;
-  @override
-  Duration position(SoundHandle h) => Duration.zero;
-  @override
-  Future<void> shutdown() async {}
-  @override
-  bool getIsValidVoiceHandle(SoundHandle h) => false;
-  @override
-  void setPause(SoundHandle h, bool paused) {}
-  @override
-  void setDeviceKeepAlive(bool on) {}
-  @override
-  Future<void> startDevice() async {}
-  @override
-  void setMaxActiveVoiceCount(int count) {}
-  @override
-  void seek(SoundHandle h, Duration time) {}
-  @override
-  void setVoiceSpeed(SoundHandle h, double speed) {}
-  @override
-  void setVoiceVolume(SoundHandle h, double v) {}
-  @override
-  void activatePitchShift(AudioSource src) {}
-  @override
-  void setPitchShift(AudioSource src, SoundHandle h, double v) {}
-  @override
-  SoundHandle scheduleAt(AudioSource src,
-      {required Duration atTime,
-      double scale = 1,
-      Duration? duration,
-      double volume = 1}) {
-    // ignore: invalid_use_of_internal_member
-    return const SoundHandle(0);
-  }
-
-  @override
-  Future<AudioSource> loadOgg(String key, Uint8List bytes) async {
-    // ignore: invalid_use_of_internal_member
-    return AudioSource(const SoundHash(99));
-  }
+/// 等一段尾部收尾（停声淡出 40ms + 余振 1400ms 等）。
+Future<void> _settleAudio(WidgetTester tester) async {
+  await tester.pump(const Duration(milliseconds: 60));
 }
 
 void main() {
@@ -232,8 +160,9 @@ void main() {
 
   testWidgets('开放把位试听：只播 0–4 品、同音只亮唯一格（C 大调 B3 选 B 弦空弦）',
       (tester) async {
-    final fake = _FakeSoundEngine();
-    await _pumpPage(tester, const Size(900, 1400), player: fake);
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(900, 1400), audition: audition);
     // 选"开放把位 0–4"（根音 C、大调、标准调弦均为页面默认）。
     await tester.tap(find.text('全部 0–15'));
     await tester.pumpAndSettle();
@@ -251,151 +180,202 @@ void main() {
     final midis = [for (final (s, f) in expected) _painter(tester).grid[s][f]!];
     expect(midis, orderedEquals([...midis]..sort()));
 
-    // 启动试听：逐音装载后步进发声，每步高亮走法当前格。
+    // 启动试听：一次排好整段采样序列，380ms 一步，首音起播即高亮首格。
     await tester.tap(find.byTooltip('音阶上行试听'));
     await tester.pump();
+    await tester.pump();
     expect(find.byTooltip('停止试听'), findsOneWidget);
+    expect(fake.plays.length, expected.length, reason: '整段音阶一次调度');
+    expect(fake.pcmLoads, 0, reason: '正常资源下全走真实采样');
     for (var i = 0; i < expected.length; i++) {
-      if (i > 0) await tester.pump(const Duration(milliseconds: 380));
-      expect(fake.played.length, i + 1, reason: '第 $i 步发声数');
+      final p = fake.plays[i];
+      expect(p.delay, Duration(milliseconds: 380 * i), reason: '第 $i 音间隔');
+      expect(soundingMidiOf(p, 440), closeTo(midis[i], 1e-6),
+          reason: '第 $i 音音高');
+      expect(sampleStringOf(p.sample), 6 - expected[i].$1,
+          reason: '第 $i 音弦号');
+    }
+    expect(_painter(tester).scaleHiCell, expected[0]);
+    for (var i = 1; i < expected.length; i++) {
+      await tester.pump(const Duration(milliseconds: 380));
       expect(_painter(tester).scaleHiCell, expected[i], reason: '第 $i 步高亮格');
     }
-    expect(fake.loaded.length, expected.length);
-    expect(fake.disposeCount, 0); // 播放中不提前释放
 
-    // 走完自动收尾：清高亮、按钮复位。
+    // 走完留余振后自动收尾：清高亮、按钮复位、声部全停。
     await tester.pump(const Duration(milliseconds: 1400));
+    await _settleAudio(tester);
     expect(_painter(tester).scaleHiCell, isNull);
     expect(find.byTooltip('音阶上行试听'), findsOneWidget);
+    expect(fake.stopped.length, expected.length);
+    expect(tester.takeException(), isNull);
   });
 
-  testWidgets('试听中点停止：定时器取消、无新声、高亮清掉', (tester) async {
-    final fake = _FakeSoundEngine();
-    await _pumpPage(tester, const Size(900, 1400), player: fake);
+  testWidgets('试听中点停止：未起播音符一并撤销，无新声、高亮清掉', (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(900, 1400), audition: audition);
+    final expected = scaleWalkCells(_painter(tester).grid, 0, 15);
     await tester.tap(find.byTooltip('音阶上行试听'));
-    await tester.pump(const Duration(milliseconds: 800)); // 已走两步
-    expect(fake.played.length, greaterThanOrEqualTo(2));
-    final playedAtStop = fake.played.length;
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays.length, expected.length);
+    await tester.pump(const Duration(milliseconds: 800)); // 已走到第 3 步
+    expect(_painter(tester).scaleHiCell, expected[2]);
 
     await tester.tap(find.byTooltip('停止试听'));
-    await tester.pump(); // 微任务：停声 + 释放音源
-    // 本轮起过的声部全部停掉；已装载音源全部释放。
-    expect(fake.stopCount, playedAtStop);
-    expect(fake.disposeCount, fake.loaded.length);
+    await tester.pump();
+    await _settleAudio(tester);
+    // 本轮声部（含尚未起播的调度音）全部停掉。
+    expect(fake.stopped.length, expected.length);
     expect(_painter(tester).scaleHiCell, isNull);
     expect(find.byTooltip('音阶上行试听'), findsOneWidget);
+    expect(audition.isSounding, isFalse);
 
     // 定时器已取消：再走 2.5s 不再有新声音、无异常。
     await tester.pump(const Duration(milliseconds: 2500));
-    expect(fake.played.length, playedAtStop);
+    expect(fake.plays.length, expected.length);
     expect(tester.takeException(), isNull);
   });
 
   testWidgets('试听中销毁页面：干净止音不抛异常、无残留定时器', (tester) async {
-    final fake = _FakeSoundEngine();
-    await _pumpPage(tester, const Size(900, 1400), player: fake);
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(900, 1400), audition: audition);
+    final expected = scaleWalkCells(_painter(tester).grid, 0, 15);
     await tester.tap(find.byTooltip('音阶上行试听'));
-    await tester.pump(const Duration(milliseconds: 800));
-    expect(fake.played.length, greaterThanOrEqualTo(2));
-    final playedAtUnmount = fake.played.length;
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays.length, expected.length);
 
     // 卸载页面 → dispose：立即停播。残留定时器会让测试结尾的
     // "A Timer is still pending" 检查失败。
     await tester.pumpWidget(const SizedBox());
     expect(tester.takeException(), isNull);
-    await tester.pump(); // 微任务：停声 + 释放
-    expect(fake.stopCount, playedAtUnmount);
-    expect(fake.disposeCount, fake.loaded.length);
+    await tester.pump(const Duration(milliseconds: 60)); // 微任务：淡出后停声
+    expect(fake.stopped.length, expected.length);
     // 再走 3s：无新声、无异常（有活定时器时步进会打上已卸载的 State）。
     await tester.pump(const Duration(milliseconds: 3000));
-    expect(fake.played.length, playedAtUnmount);
+    expect(fake.plays.length, expected.length);
     expect(tester.takeException(), isNull);
   });
 
   testWidgets('试听中切换把位范围：立即停止', (tester) async {
-    final fake = _FakeSoundEngine();
-    await _pumpPage(tester, const Size(900, 1400), player: fake);
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(900, 1400), audition: audition);
+    final expected = scaleWalkCells(_painter(tester).grid, 0, 15);
     await tester.tap(find.byTooltip('音阶上行试听'));
-    await tester.pump(const Duration(milliseconds: 800));
-    expect(fake.played.length, greaterThanOrEqualTo(2));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays.length, expected.length);
     // 试听进行中不能用 pumpAndSettle（步进定时器每 380ms 调度新帧，
-    // 永不收敛），全程用固定 pump。打开下拉菜单的 pump 会推进播放，
-    // 故停止口径取"停止后再无新声"：用停止后的发声数作基准。
+    // 永不收敛），全程用固定 pump。
     await tester.tap(find.text('全部 0–15'));
     await tester.pump(const Duration(milliseconds: 350)); // 下拉菜单开
     await tester.tap(find.text('中把位 4–8').last);
     await tester.pump();
     await tester.pump();
-    final playedAtSwitch = fake.played.length;
+    await _settleAudio(tester);
     expect(_painter(tester).posLo, 4);
-    expect(fake.stopCount, playedAtSwitch); // 本轮声部全停
-    expect(fake.disposeCount, fake.loaded.length);
+    expect(fake.stopped.length, expected.length); // 本轮声部全停
     expect(_painter(tester).scaleHiCell, isNull);
     expect(find.byTooltip('音阶上行试听'), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 2500));
-    expect(fake.played.length, playedAtSwitch); // 无残留声音
+    expect(fake.plays.length, expected.length); // 无残留声音
     expect(tester.takeException(), isNull);
   });
 
   testWidgets('装载途中停止后立刻重新开始：第 2 轮不受第 1 轮影响', (tester) async {
-    final fake = _FakeSoundEngine();
-    await _pumpPage(tester, const Size(900, 1400), player: fake);
-    // 第 1 轮卡在装载闸门上。
-    fake.loadGate = Completer<void>();
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(900, 1400), audition: audition);
+    final expected = scaleWalkCells(_painter(tester).grid, 0, 15);
+    final firstCell = expected.first;
+    final firstMidi = _painter(tester).grid[firstCell.$1][firstCell.$2]!;
+    final firstFile = SteelSampleBank.resolve(
+        string: 6 - firstCell.$1, fret: 0, soundingMidi: firstMidi)!.file;
+    // 第 1 轮卡在首音的采样装载闸门上。
+    fake.gates[firstFile] = Completer<void>();
     await tester.tap(find.byTooltip('音阶上行试听'));
     await tester.pump();
-    expect(fake.loaded, isEmpty, reason: '第 1 轮还在闸门等待');
+    expect(fake.plays, isEmpty, reason: '第 1 轮还在闸门等待');
 
-    // 复现独立走查时序：停止第 1 轮 → 立刻开第 2 轮 → 再放行第 1 轮
-    // 装载（此时新一轮已在跑）。
+    // 停止第 1 轮 → 立刻开第 2 轮 → 放行装载（此时新一轮已在跑）。
     await tester.tap(find.byTooltip('停止试听'));
     await tester.pump();
     await tester.tap(find.byTooltip('音阶上行试听'));
     await tester.pump();
-    fake.loadGate!.complete();
-    fake.loadGate = null;
+    fake.gates.remove(firstFile)!.complete();
+    await tester.pump();
+    await tester.pump();
 
-    // 第 1 轮装载完成后只能静默退场：不得把第 2 轮按钮打回"开始试听"
-    //（打回后再点会叠开一轮）。
-    final expected = scaleWalkCells(_painter(tester).grid, 0, 15);
-    await tester.pump(const Duration(milliseconds: 500));
+    // 第 1 轮装载完成后只能静默退场：不得把第 2 轮按钮打回"开始试听"。
     expect(find.byTooltip('停止试听'), findsOneWidget, reason: '第 2 轮进行中');
     expect(_painter(tester).scaleHiCell, isNotNull);
-    expect(fake.played.length, greaterThanOrEqualTo(1));
+    expect(fake.plays.length, expected.length, reason: '只有第 2 轮发声');
 
-    // 第 2 轮正常走完。
-    for (var i = 1; i < expected.length; i++) {
-      await tester.pump(const Duration(milliseconds: 380));
-    }
-    expect(fake.played.length, expected.length, reason: '只有第 2 轮发声');
-    await tester.pump(const Duration(milliseconds: 1400)); // 自然收尾
+    // 第 2 轮正常停止，无残留定时器。
+    await tester.tap(find.byTooltip('停止试听'));
+    await tester.pump();
+    await _settleAudio(tester);
+    expect(fake.stopped.length, expected.length);
     expect(_painter(tester).scaleHiCell, isNull);
     expect(find.byTooltip('音阶上行试听'), findsOneWidget);
-    // 无残留：第 2 轮声部全停，两轮音源全部释放（第 1 轮在取消分支）。
-    expect(fake.stopCount, expected.length);
-    expect(fake.disposeCount, fake.loaded.length);
-    final playedAtEnd = fake.played.length;
-    await tester.pump(const Duration(milliseconds: 3000));
-    expect(fake.played.length, playedAtEnd);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('装载音源出错：按停止流程收尾，异常上报不吞', (tester) async {
-    final fake = _FakeSoundEngine();
-    await _pumpPage(tester, const Size(900, 1400), player: fake);
-    fake.failLoadAt = 1; // 第 2 个音装载抛错（第 1 个已装载、未登记）
+  testWidgets('采样解码失败：音阶整组降级合成并正常播放', (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(900, 1400), audition: audition);
+    final expected = scaleWalkCells(_painter(tester).grid, 0, 15);
+    final firstCell = expected.first;
+    final firstMidi = _painter(tester).grid[firstCell.$1][firstCell.$2]!;
+    final firstFile = SteelSampleBank.resolve(
+        string: 6 - firstCell.$1, fret: 0, soundingMidi: firstMidi)!.file;
+    fake.failFiles.add(firstFile);
     await tester.tap(find.byTooltip('音阶上行试听'));
     await tester.pump();
-    // 异常交给上层后经 FlutterError 上报，不吞掉。
-    expect(tester.takeException(), isA<StateError>());
-    // 按停止流程收尾：按钮回"开始试听"、高亮清掉、已装载音源释放。
-    expect(find.byTooltip('音阶上行试听'), findsOneWidget);
+    await tester.pump();
+    expect(fake.pcmLoads, expected.length, reason: '整组降级合成');
+    expect(fake.plays.length, expected.length);
+    expect(fake.plays.every((p) => p.sample.startsWith('pcm:')), isTrue,
+        reason: '不混用两套音源');
+    expect([for (final p in fake.plays) p.delay],
+        [for (var i = 0; i < expected.length; i++) Duration(milliseconds: 380 * i)]);
+    // 停止收尾；合成音源 1.5s 后由试听释放。
+    await tester.tap(find.byTooltip('停止试听'));
+    await tester.pump();
+    await _settleAudio(tester);
+    expect(fake.stopped.length, expected.length);
+    await tester.pump(const Duration(milliseconds: 1600));
+    expect(fake.disposed.length, expected.length);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('引擎不可用：安全结束并提示，恢复后可重新试听', (tester) async {
+    final fake = FakeAuditionPlayer()..engineDown = true;
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(900, 1400), audition: audition);
+    await tester.tap(find.byTooltip('音阶上行试听'));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays, isEmpty);
+    expect(find.textContaining('音频输出设备启动失败'), findsOneWidget);
+    expect(find.byTooltip('音阶上行试听'), findsOneWidget, reason: '失败后按钮复位');
     expect(_painter(tester).scaleHiCell, isNull);
-    expect(fake.disposeCount, fake.loaded.length, reason: '已装载的音源全释放');
-    expect(fake.stopCount, 0, reason: '尚未发声');
-    // 无残留定时器：再走 3s 无新声、无异常。
-    await tester.pump(const Duration(milliseconds: 3000));
-    expect(fake.played, isEmpty);
+    // 恢复资源后可重新用真实采样。
+    fake.engineDown = false;
+    await tester.tap(find.byTooltip('音阶上行试听'));
+    await tester.pump();
+    await tester.pump();
+    final expected = scaleWalkCells(_painter(tester).grid, 0, 15);
+    expect(fake.plays.length, expected.length);
+    expect(fake.plays.every((p) => p.sample.startsWith('ogg:')), isTrue);
+    await tester.tap(find.byTooltip('停止试听'));
+    await tester.pump();
+    await _settleAudio(tester);
+    await tester.pump(const Duration(seconds: 3)); // SnackBar 自动收起
     expect(tester.takeException(), isNull);
   });
 
@@ -418,12 +398,36 @@ void main() {
   });
 
   testWidgets('顺阶和弦胶囊：点选发声联动指板，再点取消，换根音清除', (tester) async {
-    final fake = _FakeSoundEngine();
-    await _pumpPage(tester, const Size(1150, 800), player: fake);
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(1150, 800), audition: audition);
     // C 大调默认：点 IV F。
     await tester.tap(find.text('IV'));
-    await tester.pump(); // 微任务：取指法 + 扫弦发声
-    expect(fake.played.length, 1, reason: '扫弦发一声');
+    await tester.pump();
+    await tester.pump();
+    final voicing = chordVoicings(
+        tester.element(find.byType(FretboardPage)).read<TuningState>().current.strings,
+        5,
+        '');
+    final frets = voicing.first.frets;
+    final sounding = <int>[
+      for (var i = 0; i < 6; i++)
+        if (frets[i] != null)
+          tester
+                  .element(find.byType(FretboardPage))
+                  .read<TuningState>()
+                  .current
+                  .strings[i]
+                  .midi +
+              frets[i]!
+    ];
+    expect(fake.plays.length, sounding.length, reason: '扫弦发一组音');
+    expect(fake.pcmLoads, 0, reason: '走真实采样');
+    expect([for (final p in fake.plays) p.delay],
+        [for (var i = 0; i < sounding.length; i++) Duration(milliseconds: 25 * i)]);
+    for (var i = 0; i < sounding.length; i++) {
+      expect(soundingMidiOf(fake.plays[i], 440), closeTo(sounding[i], 1e-6));
+    }
     expect(_painter(tester).chordTones, {5, 9, 0}, reason: 'F 和弦组成音 F·A·C');
     expect(_painter(tester).chordRootPc, 5);
 
@@ -431,10 +435,11 @@ void main() {
     await tester.tap(find.text('IV'));
     await tester.pump();
     expect(_painter(tester).chordTones, isNull);
-    expect(fake.played.length, 1);
+    expect(fake.plays.length, sounding.length);
 
     // 重新选中后换根音：选中被自动清除。
     await tester.tap(find.text('IV'));
+    await tester.pump();
     await tester.pump();
     expect(_painter(tester).chordTones, isNotNull);
     await tester.tap(find.text('C').first); // 打开根音下拉
@@ -442,46 +447,107 @@ void main() {
     await tester.tap(find.text('D').last);
     await tester.pumpAndSettle();
     expect(_painter(tester).chordTones, isNull, reason: '换根音清除选中');
-    // 扫弦音源的延时释放（约 2.5s）走完，避免遗留待发 Timer。
-    await tester.pump(const Duration(milliseconds: 3000));
-    expect(fake.played.length, 2, reason: '取消与换根音不发声：两次选中各一声');
+    expect(fake.plays.length, sounding.length * 2, reason: '取消与换根音不发声');
+    audition.stop('fretboard');
+    await _settleAudio(tester);
     expect(tester.takeException(), isNull);
   });
 
   testWidgets('试听三档：切到"快"后步进间隔 250ms', (tester) async {
-    final fake = _FakeSoundEngine();
-    await _pumpPage(tester, const Size(900, 1400), player: fake);
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(900, 1400), audition: audition);
     await tester.tap(find.text('快'));
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('音阶上行试听'));
-    await tester.pump(); // 第一步立即发声
-    expect(fake.played.length, 1);
+    await tester.pump();
+    await tester.pump();
+    final expected = scaleWalkCells(_painter(tester).grid, 0, 15);
+    expect(fake.plays.length, expected.length);
     // 快档 250ms 一步。
+    for (var i = 0; i < expected.length; i++) {
+      expect(fake.plays[i].delay, Duration(milliseconds: 250 * i));
+    }
     await tester.pump(const Duration(milliseconds: 250));
-    expect(fake.played.length, 2);
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(fake.played.length, 3);
-    // 停止收尾：不留待发定时器、音源全释放。
+    expect(_painter(tester).scaleHiCell, expected[1]);
+    // 停止收尾：不留待发定时器。
     await tester.tap(find.byTooltip('停止试听'));
     await tester.pump();
-    expect(fake.disposeCount, fake.loaded.length);
+    await _settleAudio(tester);
+    expect(fake.stopped.length, expected.length);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('音符胶囊：点按拨响单音并在指板出现 350ms 脉冲', (tester) async {
-    final fake = _FakeSoundEngine();
-    await _pumpPage(tester, const Size(1150, 800), player: fake);
+  testWidgets('点品位：按本弦真实采样发声；空弦/按品八度正确（A01）', (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(1150, 800), audition: audition);
+    final grid = _painter(tester).grid;
+    // 6 弦 3 品（G2 = 43）。
+    expect(grid[0][3], 43);
+    await _tapCell(tester, 0, 3);
+    await tester.pump();
+    expect(fake.plays.length, 1);
+    final p = fake.plays.single;
+    expect(sampleStringOf(p.sample), 6);
+    expect(soundingMidiOf(p, 440), closeTo(43, 1e-6));
+    expect(fake.pcmLoads, 0);
+
+    // 6 弦空弦 E2：与曲谱普通拨弦同一份采样；移调倍率 1，再乘实测音准校正。
+    await _tapCell(tester, 0, 0);
+    await tester.pump();
+    final open = fake.plays.last;
+    expect(open.sample,
+        'ogg:${SteelSampleBank.resolve(string: 6, fret: 0, soundingMidi: 40)!.file}');
+    expect(open.scale,
+        closeTo(sampleSpeedCorrection(sampleFileOf(open.sample)!), 1e-9));
+    expect(soundingMidiOf(open, 440), closeTo(40, 1e-6));
+    audition.stop('fretboard');
+    await _settleAudio(tester);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A4=442：指板试听立即跟随用户设置（A02）', (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(1150, 800), audition: audition);
+    final tuning = tester
+        .element(find.byType(FretboardPage))
+        .read<TuningState>();
+    await tuning.setA4(442);
+    await tester.pump();
+    // 点 5 弦空弦 A2（tuning 索引 1，grid 45）。
+    await _tapCell(tester, 1, 0);
+    await tester.pump();
+    final p = fake.plays.single;
+    expect(p.scale,
+        closeTo(442 / 440 * sampleSpeedCorrection(sampleFileOf(p.sample)!), 1e-9));
+    expect(soundingHzOf(p, 442), closeTo(110.5, 1e-6));
+    audition.stop('fretboard');
+    await _settleAudio(tester);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('音符胶囊：点按拨响单音并在指板出现 350ms 脉冲（A06）', (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(1150, 800), audition: audition);
     expect(_painter(tester).pulsePc, isNull);
     await tester.tap(find.text('1 C'));
     await tester.pump();
-    expect(fake.played.length, 1, reason: '拨响第 4 八度的 C（midi 60）');
+    expect(fake.plays.length, 1, reason: '拨响第 4 八度的 C（midi 60）');
+    // 只有音名、没有弦号：保留原入口的第 4 八度，正常拨弦采样里取最近的。
+    expect(soundingMidiOf(fake.plays.single, 440), closeTo(60, 1e-6));
+    expect(sampleMidiOf(fake.plays.single.sample), 59,
+        reason: 'MIDI 60 最近的是 2 弦空弦 B3');
+    expect(fake.pcmLoads, 0);
     expect(_painter(tester).pulsePc, 0);
     // 350ms 淡出播完：脉冲清掉。
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pumpAndSettle();
     expect(_painter(tester).pulsePc, isNull);
-    // 点听音源的 2s 延时释放走完，避免遗留待发 Timer。
-    await tester.pump(const Duration(milliseconds: 2000));
+    audition.stop('fretboard');
+    await _settleAudio(tester);
     expect(tester.takeException(), isNull);
   });
 

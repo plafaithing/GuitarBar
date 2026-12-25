@@ -5,7 +5,7 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../../audio/sound_engine.dart';
+import '../../audio/guitar_audition.dart';
 import '../../audio/synth.dart';
 import '../../core/music/chord_catalog.dart';
 import '../../core/music/chord_lookup.dart';
@@ -18,6 +18,7 @@ import '../../ui/gbar_dropdown.dart';
 import '../../ui/theme.dart';
 import '../../ui/tuner/preset_editor.dart';
 import '../../ui/tuner/preset_sheet.dart';
+import '../tip_bar.dart';
 import 'chord_voicing_card.dart';
 import 'neck_colors.dart';
 
@@ -30,16 +31,21 @@ const _pcNames = [
 ];
 
 class ChordPage extends StatefulWidget {
-  const ChordPage({super.key});
+  const ChordPage({super.key, this.audition});
+
+  /// 试听发声入口（测试注入假试听；null = 全应用共享 GuitarAudition.I）。
+  final GuitarAudition? audition;
   @override
   State<ChordPage> createState() => _ChordPageState();
 }
 
 class _ChordPageState extends State<ChordPage> {
+  static const _auditionSource = 'chord';
+  late final GuitarAudition _audition = widget.audition ?? GuitarAudition.I;
+
   final _input = TextEditingController(text: 'Am7');
   List<ChordVoicing> _voicings = [];
   String? _error;
-  bool _ready = false;
   late TuningState _tuning;
   String? _lastTuningId;
 
@@ -62,6 +68,14 @@ class _ChordPageState extends State<ChordPage> {
   // 反查模式（规格 2.4）：6 弦点选（低→高；null 不弹 / 0 空弦 / 正数品）。
   List<int?> _picks = List<int?>.filled(6, null);
 
+  void Function(String)? _previousOnError;
+  late final void Function(String) _auditionError = _showAuditionError;
+
+  void _showAuditionError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(tipBar(Text(message)));
+  }
+
   @override
   void initState() {
     super.initState();
@@ -69,11 +83,8 @@ class _ChordPageState extends State<ChordPage> {
     _lastTuningId = _tuning.current.id;
     // 预设变更自动重查：当前调弦 id 变化 → 用新 strings 重算指法。
     _tuning.addListener(_onTuningChanged);
-    SoundEngine.I.init().then((_) {
-      if (mounted) setState(() => _ready = true);
-    }).onError((_, _) {
-      // 音频初始化失败：_ready 保持 false，试听按钮维持禁用。
-    });
+    _previousOnError = _audition.onError;
+    _audition.onError = _auditionError;
   }
 
   void _onTuningChanged() {
@@ -123,6 +134,10 @@ class _ChordPageState extends State<ChordPage> {
   @override
   void dispose() {
     _tuning.removeListener(_onTuningChanged);
+    _audition.stop(_auditionSource);
+    if (identical(_audition.onError, _auditionError)) {
+      _audition.onError = _previousOnError;
+    }
     _input.dispose();
     super.dispose();
   }
@@ -212,17 +227,16 @@ class _ChordPageState extends State<ChordPage> {
   }
 
   /// 反查试听（清单 1.1）：按当前点选发声——不弹不响、空弦发空弦音、
-  /// 按品发对应品位；与指法卡共用同一发声函数（voicingPcm）。
+  /// 按品发对应品位；与指法卡共用同一试听入口。
   Future<void> _playPicks() async {
+    if (_picks.every((f) => f == null)) return; // 全不弹：无声可发
     final state = context.read<TuningState>();
-    final pcm = voicingPcm(state.current.strings, _picks, PlayMode.strumDown,
+    await _audition.playVoicing(
+        source: _auditionSource,
+        tuning: state.current.strings,
+        frets: _picks,
+        mode: PlayMode.strumDown,
         a4: state.a4);
-    if (pcm.isEmpty) return; // 全不弹：无声可发
-    final src = await SoundEngine.I.loadPcm(pcm);
-    SoundEngine.I.play(src);
-    final ms = (pcm.length / 44100 * 1000).round() + 200;
-    unawaited(Future<void>.delayed(Duration(milliseconds: ms))
-        .then((_) => SoundEngine.I.disposeSource(src)));
   }
 
   /// 反查横指板（清单 1.1）：左侧固定列（弦名 + ×/0 切换），右侧
@@ -289,7 +303,7 @@ class _ChordPageState extends State<ChordPage> {
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(fontSize: 12, color: p.muted)),
           ),
-          // 清空只是改界面上的选点，不依赖音频；试听要等引擎就绪。
+          // 清空只是改界面上的选点；试听走共享试听，引擎不可用时由试听报错。
           FilledButton.tonal(
               key: const Key('rev-clear'),
               onPressed: _clearPicks,
@@ -297,7 +311,7 @@ class _ChordPageState extends State<ChordPage> {
           const SizedBox(width: 8),
           FilledButton.tonal(
               key: const Key('rev-play'),
-              onPressed: _ready ? () => _playPicks() : null,
+              onPressed: () => _playPicks(),
               child: const Text('试听')),
         ]),
         const SizedBox(height: 4),
@@ -380,8 +394,7 @@ class _ChordPageState extends State<ChordPage> {
         typeName: m.qualityName,
         rootPc: m.rootPc,
         suffix: m.suffix,
-        player: SoundEngine.I,
-        ready: _ready);
+        audition: _audition);
   }
 
   /// 反查结果行的组成音提示（V1.4 精修 2）：按和弦内音顺序（音程表
@@ -594,8 +607,8 @@ class _ChordPageState extends State<ChordPage> {
           displayName: _displayName,
           typeName: _chordTypeName,
           rootPc: _queryRootPc,
-          player: SoundEngine.I,
-          ready: _ready),
+          audition: _audition,
+          source: _auditionSource),
     );
   }
 }

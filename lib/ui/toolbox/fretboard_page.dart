@@ -3,20 +3,18 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_soloud/flutter_soloud.dart'
-    show AudioSource, SoundHandle;
 import 'package:provider/provider.dart';
 
-import '../../audio/sound_engine.dart';
+import '../../audio/guitar_audition.dart';
 import '../../audio/synth.dart';
 import '../../core/music/chord_catalog.dart';
 import '../../core/music/fingering.dart';
-import '../../core/music/note.dart';
 import '../../core/music/scale.dart';
 import '../../state/tuning_state.dart';
 import '../gbar_background.dart';
 import '../gbar_dropdown.dart';
 import '../theme.dart';
+import '../tip_bar.dart';
 import '../tuner/preset_editor.dart';
 import '../tuner/preset_sheet.dart';
 import 'chord_voicing_card.dart';
@@ -52,11 +50,10 @@ List<(int, int)> scaleWalkCells(List<List<int?>> grid, int posLo, int posHi) {
 }
 
 class FretboardPage extends StatefulWidget {
-  const FretboardPage({super.key, this.player});
+  const FretboardPage({super.key, this.audition});
 
-  /// 测试注入假引擎；null = 真引擎 SoundEngine.I。页面单测不依赖真音频
-  /// 设备（注入思路同 metronome_test 的 FakeEngine）。
-  final SoundEngine? player;
+  /// 试听发声入口（测试注入假试听；null = 全应用共享 GuitarAudition.I）。
+  final GuitarAudition? audition;
 
   @override
   State<FretboardPage> createState() => _FretboardPageState();
@@ -64,25 +61,23 @@ class FretboardPage extends StatefulWidget {
 
 class _FretboardPageState extends State<FretboardPage>
     with TickerProviderStateMixin {
+  static const _auditionSource = 'fretboard';
+  static const _scaleSource = 'fretboard-scale';
+  late final GuitarAudition _audition = widget.audition ?? GuitarAudition.I;
+
   int _rootPc = 0; // C（2026-11-23 用户定默认：C 大调）
   ScaleType _scale = ScaleType.major;
   bool _showSolfege = false;
   int _posIdx = 0; // 把位范围（规格 2.5）
-  late final SoundEngine _player = widget.player ?? SoundEngine.I;
-  bool _ready = false;
   bool _scaleUpRunning = false; // 上行试听进行中（按钮开关态）
   int _stepMs = 380; // 试听步进间隔：慢 520 / 中 380 / 快 250（清单 2.1）
   int? _selectedChordIdx; // 右卡选中的顺阶和弦下标（清单 2.3），null = 未选
   int? _pulsePc; // 音符胶囊脉冲的音级（清单 2.2）：350ms 淡出
 
   // —— 上行试听的可取消调度（清单 1.2）——
-  Timer? _scaleTimer; // 下一音的定时器：取消即掐掉所有未发的步
+  Timer? _scaleTimer; // 下一音高亮的定时器：取消即掐掉未发的步
   int _scaleSession = 0; // 会话版本号：停止/换设置自增，在途异步全部失效
-  int _scaleStep = 0; // 步进序号：下一个该发声的音
-  List<AudioSource> _scaleSrcs = []; // 已装载音源（停止时统一释放）
-  List<SoundHandle> _scaleHandles = []; // 本轮起过的声部（停止时全停——
-  // 步进 380ms 而余振 1.2s，任意时刻有 3 个旧声部还响着，只停最新一个
-  // 会留延迟余音，违背"≤50ms 全停"验收）
+  int _scaleIntervalMs = 380; // 本轮实际使用的步进间隔（采样序列一次排好）
   List<(int, int)> _scaleCells = []; // 走法：每步的 (弦, 品)
   (int, int)? _scaleHiCell; // 当前发声格高亮：响着保持，下一音/停止才换
 
@@ -106,16 +101,23 @@ class _FretboardPageState extends State<FretboardPage>
 
   late final TuningState _tuning;
 
+  void Function(String)? _previousOnError;
+  late final void Function(String) _auditionError = _showAuditionError;
+
+  void _showAuditionError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(tipBar(Text(message)));
+  }
+
   @override
   void initState() {
     super.initState();
-    // 调弦预设变化（含编辑当前预设）即停试听：装载的音源与走法都是旧
-    // 调弦的，继续播会音画错位（清单 1.2 强制停播时机②）。
+    // 调弦预设变化（含编辑当前预设）即停试听：走法与音高都是旧调弦的，
+    // 继续播会音画错位（清单 1.2 强制停播时机②）。
     _tuning = context.read<TuningState>();
     _tuning.addListener(_onTuningChanged);
-    _player.init().then((_) {
-      if (mounted) setState(() => _ready = true);
-    }).onError((_, _) {});
+    _previousOnError = _audition.onError;
+    _audition.onError = _auditionError;
   }
 
   void _onTuningChanged() {
@@ -127,9 +129,13 @@ class _FretboardPageState extends State<FretboardPage>
   @override
   void dispose() {
     _tuning.removeListener(_onTuningChanged);
-    // 离页清理（清单 1.2 强制停播时机③）：取消定时器、停声、释放音源。
+    // 离页清理（清单 1.2 强制停播时机③）：停声、取消定时器。
     // notifyUi 假：dispose 里 setState 非法。
     _stopScaleUp(notifyUi: false);
+    _audition.stop(_auditionSource);
+    if (identical(_audition.onError, _auditionError)) {
+      _audition.onError = _previousOnError;
+    }
     _ringCtrl.dispose();
     super.dispose();
   }
@@ -165,14 +171,13 @@ class _FretboardPageState extends State<FretboardPage>
     );
   }
 
-  Future<void> _tapCell(TuningState state, int stringIdx, int fret) async {
+  void _tapCell(TuningState state, int stringIdx, int fret) {
     final midi = state.current.strings[stringIdx].midi + fret;
-    if (!_ready) return;
-    final src =
-        await _player.loadPcm(pluck(Note(midi).frequency(state.a4)));
-    _player.play(src);
-    Future.delayed(const Duration(seconds: 2),
-        () => _player.disposeSource(src)); // 1.2s 音频 + 200ms 余量
+    unawaited(_audition.playNote(
+        source: _auditionSource,
+        stringNumber: 6 - stringIdx,
+        midi: midi,
+        a4: state.a4));
   }
 
   /// 点击亮环（规格 2.5）：标记命中格并重放 350ms 淡出。
@@ -189,25 +194,20 @@ class _FretboardPageState extends State<FretboardPage>
   }
 
   /// 音符胶囊点听（清单 2.2）：拨响第 4 八度的这个音（midi = 60 + 音级）。
-  Future<void> _tapTone(TuningState state, int pc) async {
-    if (!_ready) return;
+  void _tapTone(TuningState state, int pc) {
     _showPulse(pc);
-    final src = await _player.loadPcm(pluck(Note(60 + pc).frequency(state.a4)));
-    _player.play(src);
-    Future.delayed(const Duration(seconds: 2),
-        () => _player.disposeSource(src)); // 1.2s 音频 + 200ms 余量
+    unawaited(_audition.playNote(
+        source: _auditionSource, midi: 60 + pc, a4: state.a4));
   }
 
-  /// 顺阶和弦扫弦（清单 2.3）：和弦库 _playChord 同款——voicingPcm +
-  /// loadPcm + play + 按采样长度延时释放。
-  Future<void> _strumChord(TuningState state, ChordVoicing v) async {
-    final pcm = voicingPcm(state.current.strings, v.frets, PlayMode.strumDown,
-        a4: state.a4);
-    final src = await _player.loadPcm(pcm);
-    _player.play(src);
-    unawaited(Future<void>.delayed(Duration(
-            milliseconds: (pcm.length / 44100 * 1000).round() + 200))
-        .then((_) => _player.disposeSource(src)));
+  /// 顺阶和弦扫弦（清单 2.3）：走共享和弦试听（下扫）。
+  void _strumChord(TuningState state, ChordVoicing v) {
+    unawaited(_audition.playVoicing(
+        source: _auditionSource,
+        tuning: state.current.strings,
+        frets: v.frets,
+        mode: PlayMode.strumDown,
+        a4: state.a4));
   }
 
   /// 点选 / 取消一个顺阶和弦（清单 2.3）：选中即取当前调弦的第一种指法
@@ -215,44 +215,33 @@ class _FretboardPageState extends State<FretboardPage>
   void _toggleChord(TuningState state, int idx) {
     setState(() => _selectedChordIdx = _selectedChordIdx == idx ? null : idx);
     final sel = _selectedChordIdx;
-    if (sel == null || !_ready) return;
+    if (sel == null) return;
     final c = scaleChords(_rootPc, _scale)[sel];
     final voicings = chordVoicings(state.current.strings, c.rootPc, c.suffix);
     if (voicings.isEmpty) return;
-    unawaited(_strumChord(state, voicings.first));
+    _strumChord(state, voicings.first);
   }
 
   /// 音阶上行试听（清单 1.2 重做）：按钮为开关。启动时只取当前把位内的
-  /// 音阶格生成唯一走法（同音单格），随后可取消步进调度——380ms 一步，
-  /// 每步发声并高亮该格。
+  /// 音阶格生成唯一走法（同音单格），一次排好整段采样序列，随后步进高亮
+  /// 当前格；停止时撤销未起播的调度音。
   void _toggleScaleUp(TuningState state, List<List<int?>> grid) {
     if (_scaleUpRunning) {
       _stopScaleUp(); // 强制停播时机①：再点一次即停
       return;
     }
-    if (!_ready) return;
     final range = _posRanges[_posIdx];
     final cells = scaleWalkCells(grid, range.$2, range.$3);
     if (cells.isEmpty) return;
     _scaleUpRunning = true;
     final session = ++_scaleSession;
     _scaleCells = cells;
-    _scaleStep = 0;
+    _scaleIntervalMs = _stepMs;
     setState(() {}); // 按钮切到停止态
-    // _loadAndRun 出错时按停止流程收尾并重抛；这里上报给 FlutterError
-    // 呈现（不吞掉），页面自身已被收尾流程复位。
-    unawaited(
-      _loadAndRun(state, session).catchError((Object e, StackTrace st) {
-        FlutterError.reportError(FlutterErrorDetails(
-            exception: e,
-            stack: st,
-            library: 'guitarbar',
-            context: ErrorDescription('音阶上行试听装载或发声出错')));
-      }),
-    );
+    unawaited(_runScale(state, session, cells));
   }
 
-  /// 停止上行试听：取消待发定时器、停掉全部本轮声部、释放已装载音源、
+  /// 停止上行试听：取消待发定时器、撤销未起播的调度音并停掉本轮余音、
   /// 清高亮、复位运行标记（清单 1.2 全生命周期止音）。重复调用安全。
   /// [notifyUi] 置假用于 dispose：element 已 defunct，setState 非法，
   /// 离页时按钮/高亮复位无需再刷（整棵树都在拆）。
@@ -260,18 +249,8 @@ class _FretboardPageState extends State<FretboardPage>
     _scaleSession++; // 会话版本号自增：在途装载与定时器全部失效
     _scaleTimer?.cancel();
     _scaleTimer = null;
-    final handles = _scaleHandles;
-    _scaleHandles = [];
-    for (final h in handles) {
-      unawaited(_player.stop(h));
-    }
-    final srcs = _scaleSrcs;
-    _scaleSrcs = [];
-    for (final s in srcs) {
-      unawaited(_player.disposeSource(s));
-    }
+    _audition.stop(_scaleSource);
     _scaleCells = [];
-    _scaleStep = 0;
     _scaleUpRunning = false;
     _scaleHiCell = null;
     if (notifyUi && mounted) {
@@ -279,64 +258,48 @@ class _FretboardPageState extends State<FretboardPage>
     }
   }
 
-  /// 逐音装载音源后起播。每步异步等待之后都核对会话版本号：版本号不
-  /// 等于本轮开始时记下的值（被停止或被新一轮取代）或页面已卸载 → 只
-  /// 静默释放本轮已装载的资源并返回，**不碰任何界面状态**——此刻按钮
-  /// 与高亮属于当前会话（独立走查修复 1：旧轮的取消分支曾复位运行标
-  /// 记，把紧跟着启动的新一轮按钮打回"开始试听"，再点会叠开一轮）。
-  /// 装载/发声出错则按停止流程收尾后把异常重抛给上层（修复 2）。
-  Future<void> _loadAndRun(TuningState state, int session) async {
-    final srcs = <AudioSource>[];
+  /// 按走法排好整段采样序列（间隔取本轮的 [_scaleIntervalMs]），排上后
+  /// 从首格开始步进高亮；装载途中被停止/离页时静默退出，不碰界面状态。
+  Future<void> _runScale(
+      TuningState state, int session, List<(int, int)> cells) async {
+    final notes = <({int? stringNumber, int midi})>[
+      for (final (s, f) in cells)
+        (
+          stringNumber: 6 - s,
+          midi: state.current.strings[s].midi + f,
+        )
+    ];
     try {
-      for (final (s, f) in _scaleCells) {
-        final midi = state.current.strings[s].midi + f;
-        final src =
-            await _player.loadPcm(pluck(Note(midi).frequency(state.a4)));
-        if (session != _scaleSession || !mounted) {
-          // 途中被取消/离页：连同本轮已装载的一起释放后返回。
-          await _player.disposeSource(src);
-          for (final x in srcs) {
-            await _player.disposeSource(x);
-          }
-          return;
-        }
-        srcs.add(src);
-      }
-      _scaleSrcs = srcs;
-      _tickStep(session);
+      await _audition.playSequence(
+          source: _scaleSource,
+          notes: notes,
+          interval: Duration(milliseconds: _scaleIntervalMs),
+          a4: state.a4);
     } catch (_) {
-      // 出错收尾：未登记的音源就地释放；已登记的连同声部/定时器/高亮/
-      // 按钮一起交给停止流程。会话已被取代时不碰当前会话的状态，只
-      // 清自己的东西。最后重抛——交给上层，不吞掉。
-      if (!identical(_scaleSrcs, srcs)) {
-        for (final x in srcs) {
-          await _player.disposeSource(x);
-        }
-      }
-      if (session == _scaleSession && mounted) {
-        _stopScaleUp();
-      }
-      rethrow;
+      if (session == _scaleSession && mounted) _stopScaleUp();
+      return;
     }
+    if (session != _scaleSession || !mounted) return;
+    if (!_audition.isSoundingFor(_scaleSource)) {
+      // 引擎不可用或没排上音源：错误提示已由 onError 给出，这里复位。
+      _stopScaleUp();
+      return;
+    }
+    _showScaleStep(session, 0);
   }
 
-  /// 一步：发声 + 高亮当前格，排下一音；走完留 1.4s 余振（1.2s 音频 +
-  /// 200ms 余量）后收尾。高亮只换 steady 环，不起 350ms 脉冲——动画
-  /// 重启在定时器回调里会让帧时间戳倒退（测试框架断言炸裂，且离页收尾
-  /// 时打到 defunct element），试听高亮由不淡出的 scaleHiCell 承担。
-  void _tickStep(int session) {
-    if (session != _scaleSession) return; // 已被停止/新一轮取代
-    _scaleHandles.add(_player.play(_scaleSrcs[_scaleStep]));
-    final cell = _scaleCells[_scaleStep];
+  /// 一步高亮：显示当前格并排下一音；走完留 1.4s 余振后收尾。
+  void _showScaleStep(int session, int index) {
+    if (session != _scaleSession || !mounted) return;
+    final cell = _scaleCells[index];
     setState(() => _scaleHiCell = cell);
-    _scaleStep++;
-    if (_scaleStep < _scaleSrcs.length) {
-      // 速度三档（清单 2.1）：每次调度读当前档位，切换从下一步起生效，
-      // 进行中的试听不重启。
-      _scaleTimer =
-          Timer(Duration(milliseconds: _stepMs), () => _tickStep(session));
+    if (index + 1 < _scaleCells.length) {
+      _scaleTimer = Timer(Duration(milliseconds: _scaleIntervalMs),
+          () => _showScaleStep(session, index + 1));
     } else {
-      _scaleTimer = Timer(const Duration(milliseconds: 1400), _stopScaleUp);
+      _scaleTimer = Timer(const Duration(milliseconds: 1400), () {
+        if (session == _scaleSession) _stopScaleUp();
+      });
     }
   }
 
@@ -458,8 +421,8 @@ class _FretboardPageState extends State<FretboardPage>
                     icon: Icon(_scaleUpRunning
                         ? Icons.stop_circle_outlined
                         : Icons.play_circle_outline)),
-                // 试听三档（清单 2.1）：慢 520 / 中 380 / 快 250ms；切换
-                // 从下一步起生效，进行中的试听不重启。
+                // 试听三档（清单 2.1）：慢 520 / 中 380 / 快 250ms；采样序列
+                // 在启动时按当前档位排好，改档从下一次试听生效，播放中锁定。
                 SegmentedButton<int>(
                   segments: const [
                     ButtonSegment(value: 520, label: Text('慢')),
@@ -472,7 +435,10 @@ class _FretboardPageState extends State<FretboardPage>
                       visualDensity:
                           VisualDensity(horizontal: -2, vertical: -2),
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-                  onSelectionChanged: (s) => setState(() => _stepMs = s.first),
+                  // 播放中不让改档：点了没反应会让人以为已经生效。
+                  onSelectionChanged: _scaleUpRunning
+                      ? null
+                      : (s) => setState(() => _stepMs = s.first),
                 ),
               ],
             ),
@@ -492,7 +458,7 @@ class _FretboardPageState extends State<FretboardPage>
                       d.localPosition, _frets, c.maxWidth, c.maxHeight);
                   if (hit != null) {
                     _showRing(hit.$1, hit.$2);
-                    unawaited(_tapCell(state, hit.$1, hit.$2));
+                    _tapCell(state, hit.$1, hit.$2);
                   }
                 },
                 child: CustomPaint(
@@ -616,7 +582,7 @@ class _FretboardPageState extends State<FretboardPage>
           for (final pc in scalePitchClasses(_rootPc, _scale))
             _TapChip(
               selected: pc == _rootPc,
-              onTap: () => unawaited(_tapTone(state, pc)),
+              onTap: () => _tapTone(state, pc),
               radius: 18,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               bg: p.surface,
@@ -718,8 +684,7 @@ class _FretboardPageState extends State<FretboardPage>
                   typeName: chordTypeName(sel.suffix),
                   rootPc: sel.rootPc,
                   suffix: sel.suffix,
-                  player: _player,
-                  ready: _ready),
+                  audition: _audition),
               child: Text('查看指法 →',
                   style: TextStyle(
                       fontSize: 12,

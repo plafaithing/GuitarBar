@@ -1,11 +1,10 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../../audio/sound_engine.dart';
+import '../../audio/guitar_audition.dart';
 import '../../audio/synth.dart';
 import '../../core/music/chord_catalog.dart';
 import '../../core/music/fingering.dart';
@@ -46,8 +45,8 @@ const voicingGridDelegate = SliverGridDelegateWithMaxCrossAxisExtent(
 /// 反查弹窗、指板音阶页的"查看指法"都是它。可以同时 / 琶音 / 下扫 /
 /// 上扫试听；点指法图上的弦可以听这根弦的单音。
 ///
-/// [player] / [ready]：发声用的引擎和它是否已经初始化（没就绪时试听
-/// 按钮禁用）。[color] 是卡片底色，默认与页面卡片一致。
+/// [audition] / [source]：共享试听入口和本页面的来源 id（页面退出或关闭
+/// 弹窗时按来源停止）。[color] 是卡片底色，默认与页面卡片一致。
 class ChordVoicingCard extends StatelessWidget {
   const ChordVoicingCard({
     super.key,
@@ -56,8 +55,8 @@ class ChordVoicingCard extends StatelessWidget {
     required this.displayName,
     required this.typeName,
     required this.rootPc,
-    required this.player,
-    required this.ready,
+    required this.audition,
+    required this.source,
     this.color,
   });
 
@@ -70,8 +69,8 @@ class ChordVoicingCard extends StatelessWidget {
 
   /// 和弦根音（0–11）；指法图上用它标出根音所在的弦。
   final int? rootPc;
-  final SoundEngine player;
-  final bool ready;
+  final GuitarAudition audition;
+  final String source;
   final Color? color;
 
   @override
@@ -107,10 +106,8 @@ class ChordVoicingCard extends StatelessWidget {
           const SizedBox(height: 4),
           // 点弦试听：点指法图上某根弦，发这根弦的单音。
           GestureDetector(
-            onTapUp: ready
-                ? (d) => _onDiagramTap(
-                    d.localPosition, v.frets, state, palette)
-                : null,
+            onTapUp: (d) =>
+                _onDiagramTap(d.localPosition, v.frets, state, palette),
             child: SizedBox(
                 width: 220,
                 height: 180,
@@ -129,27 +126,16 @@ class ChordVoicingCard extends StatelessWidget {
             alignment: WrapAlignment.center,
             children: [
               FilledButton.tonal(
-                  onPressed: ready
-                      ? () => _playChord(
-                          player, state, v, PlayMode.pluckAll)
-                      : null,
+                  onPressed: () => _playChord(state, v, PlayMode.pluckAll),
                   child: const Text('同时')),
               FilledButton.tonal(
-                  onPressed: ready
-                      ? () => _playChord(player, state, v, PlayMode.arpeggio)
-                      : null,
+                  onPressed: () => _playChord(state, v, PlayMode.arpeggio),
                   child: const Text('琶音')),
               FilledButton.tonal(
-                  onPressed: ready
-                      ? () => _playChord(
-                          player, state, v, PlayMode.strumDown)
-                      : null,
+                  onPressed: () => _playChord(state, v, PlayMode.strumDown),
                   child: const Text('下扫')),
               FilledButton.tonal(
-                  onPressed: ready
-                      ? () =>
-                          _playChord(player, state, v, PlayMode.strumUp)
-                      : null,
+                  onPressed: () => _playChord(state, v, PlayMode.strumUp),
                   child: const Text('上扫')),
             ],
           ),
@@ -178,67 +164,66 @@ class ChordVoicingCard extends StatelessWidget {
     if (local.dx < left - stringGap / 2) return;
     final s = ((local.dx - left) / stringGap).round().clamp(0, 5);
     final f = frets[s];
-    if (f == null || !ready) return;
-    final pcm = pluck(
-        Note(state.current.strings[s].midi + f).frequency(state.a4));
-    unawaited(_playOnce(player, pcm));
+    if (f == null) return;
+    unawaited(audition.playNote(
+        source: source,
+        stringNumber: 6 - s,
+        midi: state.current.strings[s].midi + f,
+        a4: state.a4));
+  }
+
+  void _playChord(TuningState state, ChordVoicing v, PlayMode mode) {
+    unawaited(audition.playVoicing(
+        source: source,
+        tuning: state.current.strings,
+        frets: v.frets,
+        mode: mode,
+        a4: state.a4));
   }
 }
 
-/// 采样的音源播完（琶音最长约 2.3s）后释放；连点各自短生命周期，不累积
-/// 音源。
-Future<void> _playOnce(SoundEngine player, Int16List pcm) async {
-  final src = await player.loadPcm(pcm);
-  player.play(src);
-  final ms = (pcm.length / 44100 * 1000).round() + 200;
-  unawaited(Future<void>.delayed(Duration(milliseconds: ms))
-      .then((_) => player.disposeSource(src)));
-}
-
-Future<void> _playChord(SoundEngine player, TuningState state,
-    ChordVoicing v, PlayMode mode) async {
-  final pcm = voicingPcm(state.current.strings, v.frets, mode, a4: state.a4);
-  await _playOnce(player, pcm);
-}
-
 /// 弹窗显示一个和弦的指法卡片（与和弦库浏览页是同一套卡片，可以试听）；
-/// 点弹窗外面关闭。
+/// 点弹窗外面关闭。弹窗试听用独立来源 id，关闭时停止本弹窗的声音。
 Future<void> showChordVoicings(BuildContext context,
     {required String displayName,
     String? typeName,
     required int rootPc,
     required String suffix,
-    required SoundEngine player,
-    required bool ready}) {
+    required GuitarAudition audition}) async {
+  const source = 'chord-voicings';
   final state = context.read<TuningState>();
   final voicings = chordVoicings(state.current.strings, rootPc, suffix);
   final p = context.palette;
   final mq = MediaQuery.of(context);
-  return showDialog(
-    context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: Text(typeName == null ? displayName : '$displayName  $typeName'),
-      content: SizedBox(
-        width: (mq.size.width * 0.72).clamp(320.0, 880.0),
-        // 高窗口下放得下两整行卡片（每行 344 + 间距 12）。
-        height: (mq.size.height * 0.74).clamp(300.0, 720.0),
-        child: GridView.builder(
-          gridDelegate: voicingGridDelegate,
-          itemCount: voicings.length,
-          itemBuilder: (_, i) => ChordVoicingCard(
-              voicing: voicings[i],
-              index: i,
-              displayName: displayName,
-              typeName: typeName,
-              rootPc: rootPc,
-              player: player,
-              ready: ready,
-              // 弹窗底色与页面卡片同色，卡片换成表面色才分得开。
-              color: p.surface),
+  try {
+    await showDialog(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(typeName == null ? displayName : '$displayName  $typeName'),
+        content: SizedBox(
+          width: (mq.size.width * 0.72).clamp(320.0, 880.0),
+          // 高窗口下放得下两整行卡片（每行 344 + 间距 12）。
+          height: (mq.size.height * 0.74).clamp(300.0, 720.0),
+          child: GridView.builder(
+            gridDelegate: voicingGridDelegate,
+            itemCount: voicings.length,
+            itemBuilder: (_, i) => ChordVoicingCard(
+                voicing: voicings[i],
+                index: i,
+                displayName: displayName,
+                typeName: typeName,
+                rootPc: rootPc,
+                audition: audition,
+                source: source,
+                // 弹窗底色与页面卡片同色，卡片换成表面色才分得开。
+                color: p.surface),
+          ),
         ),
       ),
-    ),
-  );
+    );
+  } finally {
+    audition.stop(source);
+  }
 }
 
 /// 横按连杆覆盖的弦区间（painter 与测试共用；规格书 2.4"相邻弦或跨越弦"）：

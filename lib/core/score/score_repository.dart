@@ -35,11 +35,19 @@ class ScoreRepository {
   /// 见 lib/core/score/ocr_text.dart）。测试注入假实现。
   final OcrBackend ocr;
 
+  /// 测试注入用：非空时 [createDefault] 改用它（产品路由"返回曲谱"重新
+  /// 创建的详情页靠它读到同一份测试库和曲谱文件）。产品代码不设置它。
+  static Future<ScoreRepository> Function(AppDatabase db)?
+      defaultFactoryForTest;
+
   /// 默认路径工厂：曲谱根 = `<数据根>/scores`（2026-11-03 迁移，与
   /// SQLite 共用 resolveDataRoot 的候选链与兜底——Defender 对无签名
   /// exe 封锁 C:\Users 全域写，exe 旁 data 目录兜底）。历史
   /// AppData\...\scores 存在则一次性迁入（保曲谱文件）。
   static Future<ScoreRepository> createDefault(AppDatabase db) async {
+    // 测试注入用（测试环境没有 path_provider）：非空时替代默认路径。
+    final forTest = defaultFactoryForTest;
+    if (forTest != null) return forTest(db);
     final root = await resolveDataRoot();
     final scoresRoot = Directory(p.join(root.path, 'scores'));
     // 一次性迁移历史曲谱文件（AppData → 数据根）。**跨盘迁移用复制**

@@ -462,4 +462,177 @@ void main() {
     expect(find.text('保存调弦'), findsOneWidget);
     expect(find.text('返回曲谱'), findsOneWidget);
   });
+
+  // ---- 按实际音高匹配（修复一）----
+
+  testWidgets('M01 曲谱 A 降号调弦保存「夜航调弦」：暂存转正、仅一条、原六音保留',
+      (tester) async {
+    const gbNotes = ['D2', 'A2', 'D3', 'Gb3', 'B3', 'D4'];
+    // 返回曲谱时详情页由产品路由重建（不带 repoFactory）：给它同一份测试
+    // 库和曲谱文件，返回页才能完成加载。
+    ScoreRepository.defaultFactoryForTest =
+        (db) async => ScoreRepository(db, ScoreFiles(tmp));
+    addTearDown(() => ScoreRepository.defaultFactoryForTest = null);
+    final id = await insertScore('夜航曲', gbNotes);
+    await pumpApp(tester);
+    await pushScore(tester, id);
+    expect(find.textContaining('调弦 D2 - A2 - D3 - Gb3 - B3 - D4'), findsOneWidget);
+
+    await tester.tap(find.textContaining('调弦 D2 - A2 - D3 - Gb3 - B3 - D4'));
+    await settleRoute(tester);
+    final stagedId = tuning.staging!.id;
+    expect(tuning.staging!.name, '夜航曲-暂存');
+
+    await tester.tap(find.text('保存调弦'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '夜航调弦');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+
+    expect(tuning.staging, isNull, reason: '暂存转正');
+    expect(tuning.custom, hasLength(1), reason: '正式预设只有一条');
+    expect(tuning.custom.single.id, stagedId, reason: '转正沿用原 ID');
+    expect(tuning.custom.single.name, '夜航调弦');
+    expect(tuning.current.id, stagedId);
+    expect(find.text('保存调弦'), findsNothing);
+    expect(find.text('返回曲谱'), findsOneWidget);
+
+    // 原曲谱六音记录原样保留（降号写法不改写）。
+    final row = await (db.select(db.scores)
+          ..where((s) => s.id.equals(id)))
+        .getSingle();
+    final savedIr =
+        ScoreIr.fromJson(jsonDecode(row.irJson!) as Map<String, dynamic>);
+    expect(savedIr.tuning, gbNotes);
+
+    await tester.tap(find.text('返回曲谱'));
+    await settleRoute(tester);
+    expect(tuning.custom, hasLength(1));
+    expect(tuning.custom.single.name, '夜航调弦');
+    final page = tester.widget<ScoreDetailPage>(find.byType(ScoreDetailPage));
+    expect(page.scoreId, id, reason: '回到原曲谱');
+
+    // 补验：返回的详情页完成加载，调弦标签显示「夜航调弦」。
+    for (var i = 0;
+        i < 20 && find.textContaining('调弦 夜航调弦').evaluate().isEmpty;
+        i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pump();
+    }
+    expect(find.textContaining('调弦 夜航调弦'), findsOneWidget,
+        reason: '返回的详情页加载完成后显示「夜航调弦」');
+    expect(find.textContaining('-暂存'), findsNothing);
+    expect(find.textContaining('调弦 D2 - A2'), findsNothing,
+        reason: '不再显示原始六音串');
+  });
+
+  for (final (label, spelling) in [
+    ('升号', ['D2', 'A2', 'D3', 'F#3', 'B3', 'D4']),
+    ('降号', ['D2', 'A2', 'D3', 'Gb3', 'B3', 'D4']),
+  ]) {
+    testWidgets('M02 曲谱 B $label 写法：详情标签命中「夜航调弦」，跳转直接选中、无暂存',
+        (tester) async {
+      final preset = await tuning
+          .addCustom('夜航调弦', ['D2', 'A2', 'D3', 'F#3', 'B3', 'D4']);
+      expect(tuning.findPreset(['D2', 'A2', 'D3', 'F#3', 'B3', 'D4'])?.id,
+          preset.id);
+      expect(tuning.findPreset(['D2', 'A2', 'D3', 'Gb3', 'B3', 'D4'])?.id,
+          preset.id);
+      final id = await insertScore('曲谱B', spelling);
+      await pumpApp(tester);
+      await pushScore(tester, id);
+
+      // GTP 详情信息条按实际音高命中同一预设名。
+      expect(find.textContaining('调弦 夜航调弦'), findsOneWidget);
+      expect(find.textContaining('调弦 D2 - A2'), findsNothing);
+
+      await tester.tap(find.textContaining('调弦 夜航调弦'));
+      await settleRoute(tester);
+      expect(tuning.current.id, preset.id);
+      expect(tuning.current.name, '夜航调弦');
+      expect(tuning.staging, isNull);
+      expect(tuning.custom.where((t) => t.name.endsWith('-暂存')), isEmpty,
+          reason: '暂存数量仍为零');
+      expect(tuning.custom, hasLength(1));
+      expect(find.text('保存调弦'), findsNothing);
+      expect(find.text('返回曲谱'), findsOneWidget);
+    });
+  }
+
+  testWidgets('M05 暂存时从预设面板新建同音高预设（升降号差异）：选中新预设、清暂存、提示、保存入口消失',
+      (tester) async {
+    const gbNotes = ['D2', 'A2', 'D3', 'Gb3', 'B3', 'D4'];
+    final id = await insertScore('夜航曲', gbNotes);
+    await pumpApp(tester);
+    await pushScore(tester, id);
+    await tester.tap(find.textContaining('调弦 D2 - A2 - D3 - Gb3 - B3 - D4'));
+    await settleRoute(tester);
+    expect(tuning.staging?.name, '夜航曲-暂存');
+
+    // 从预设面板「自定义」组头的新建入口开编辑器。
+    await tester.tap(find.text('夜航曲-暂存'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('新建'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('preset-name')), '手动夜航');
+    // 默认 Standard（E2 A2 D3 G3 B3 E4）改成 D2 A2 D3 F#3 B3 D4。
+    Future<void> pick(int stringNumber, String keyId) async {
+      await tester.tap(find.byKey(ValueKey('string-$stringNumber')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ValueKey('piano-$keyId')));
+      await tester.pumpAndSettle();
+    }
+
+    await pick(6, 'D');
+    await pick(3, 'F#');
+    await pick(1, 'D');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+
+    final created = tuning.custom.single;
+    expect(created.name, '手动夜航');
+    expect(created.strings.map((n) => n.midi).toList(),
+        [38, 45, 50, 54, 59, 62]);
+    expect(tuning.current.id, created.id, reason: '成功后选中新预设');
+    expect(tuning.staging, isNull, reason: '清理暂存');
+    expect(tuning.custom.where((t) => t.name.endsWith('-暂存')), isEmpty);
+    expect(find.textContaining('与你暂存的调弦相同'), findsOneWidget);
+    expect(find.textContaining('已用「手动夜航」作为保存的调弦'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.text('保存调弦'), findsNothing, reason: '保存入口随暂存消失');
+    expect(find.text('返回曲谱'), findsOneWidget);
+  });
+
+  testWidgets('S03 复用已有同音高预设：提示切换、暂存清理、不新增预设', (tester) async {
+    const gbNotes = ['D2', 'A2', 'D3', 'Gb3', 'B3', 'D4'];
+    final id = await insertScore('夜航曲', gbNotes);
+    await pumpApp(tester);
+    await pushScore(tester, id);
+    await tester.tap(find.textContaining('调弦 D2 - A2 - D3 - Gb3 - B3 - D4'));
+    await settleRoute(tester);
+    expect(tuning.staging?.name, '夜航曲-暂存');
+
+    // 暂存期间出现一条同音高的正式预设（升号写法）：保存调弦时应复用它。
+    final existing =
+        await tuning.addCustom('我早存的', ['D2', 'A2', 'D3', 'F#3', 'B3', 'D4']);
+    await tester.pump();
+
+    await tester.tap(find.text('保存调弦'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '随便改名');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('已有同音高的调弦，已为你切换：「我早存的」'),
+        findsOneWidget,
+        reason: '原有复用提示');
+    expect(tuning.staging, isNull, reason: '暂存清理');
+    expect(tuning.current.id, existing.id, reason: '切到已有预设');
+    expect(tuning.custom, hasLength(1), reason: '不新增预设');
+    expect(find.text('保存调弦'), findsNothing);
+    expect(find.text('返回曲谱'), findsOneWidget);
+  });
 }

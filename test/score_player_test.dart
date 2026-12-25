@@ -72,6 +72,13 @@ class FakeEngine implements SoundEngine {
   }
 
   @override
+  SoundHandle playScaled(AudioSource src,
+      {double scale = 1, double volume = 1}) {
+    playCount++;
+    return const SoundHandle(1);
+  }
+
+  @override
   SoundHandle scheduleAt(AudioSource src,
       {required Duration atTime,
       double scale = 1,

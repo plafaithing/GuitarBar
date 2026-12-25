@@ -73,6 +73,10 @@ class _FakeSoundEngine implements SoundEngine {
   SoundHandle play(AudioSource src, {bool loop = false}) =>
       const SoundHandle(0);
   @override
+  SoundHandle playScaled(AudioSource src,
+          {double scale = 1, double volume = 1}) =>
+      const SoundHandle(0);
+  @override
   Duration position(SoundHandle h) => Duration.zero;
   @override
   Future<void> shutdown() async {}

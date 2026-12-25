@@ -7,8 +7,11 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:guitarbar/audio/guitar_audition.dart';
 import 'package:guitarbar/audio/mic_pitch_stream.dart';
 import 'package:guitarbar/audio/pitch_detector.dart';
+import 'package:guitarbar/audio/sample_bank.dart';
+import 'package:guitarbar/audio/sample_tuning.dart';
 import 'package:guitarbar/core/music/builtin_tunings.dart';
 import 'package:guitarbar/core/music/note.dart';
 import 'package:guitarbar/data/database.dart';
@@ -20,6 +23,7 @@ import 'package:guitarbar/ui/tuner/guitar_headstock.dart';
 import 'package:guitarbar/ui/tuner/tuner_page.dart';
 import 'package:provider/provider.dart';
 
+import 'audition_fake.dart';
 import 'font_setup.dart';
 
 const _frameMs = 43;
@@ -56,7 +60,8 @@ class _Feed {
 Future<_Feed> _pumpTuner(WidgetTester tester,
     {VoidCallback? openSoundSettings,
     Duration gridFlow = Duration.zero,
-    bool dark = false}) async {
+    bool dark = false,
+    GuitarAudition? audition}) async {
   // 画面高一些，仪表区和琴头不用滚动就能看到。
   tester.view.physicalSize = const Size(900, 1400);
   tester.view.devicePixelRatio = 1.0;
@@ -85,7 +90,8 @@ Future<_Feed> _pumpTuner(WidgetTester tester,
               // 表盘网格的流动一直循环，默认关掉：开着的话 pumpAndSettle
               // 等不到画面稳定。
               gridFlow: gridFlow,
-              openSoundSettings: openSoundSettings)),
+              openSoundSettings: openSoundSettings,
+              audition: audition)),
     ),
   ));
   await tester.pump();
@@ -436,5 +442,259 @@ void main() {
     await tester.pump(const Duration(seconds: 4));
     expect(tester.binding.hasScheduledFrame, isFalse,
         reason: '校准后不应持续调度帧');
+  });
+
+  testWidgets('A04 点弦参考音：锁弦、再次点按重播、换弦旧音停止、切回自动',
+      (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpTuner(tester, audition: audition);
+
+    // 点 6 弦 E2：走真实采样，与曲谱普通拨弦同一份采样；A4=440 时移调
+    // 倍率为 1，再乘采样实测音准校正。
+    await tester.tap(find.byKey(const ValueKey('string-button-0')));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays.length, 1);
+    final e2 = fake.plays.single;
+    expect(e2.sample,
+        'ogg:${SteelSampleBank.resolve(string: 6, fret: 0, soundingMidi: 40)!.file}');
+    expect(e2.scale,
+        closeTo(sampleSpeedCorrection(sampleFileOf(e2.sample)!), 1e-9));
+    expect(soundingMidiOf(e2, 440), closeTo(40, 1e-6));
+    expect(fake.pcmLoads, 0);
+    expect(fake.oggLoads.toSet(), hasLength(6),
+        reason: '首音真实采样播出后预热其余空弦');
+    expect(tester.widget<GuitarHeadstock>(find.byType(GuitarHeadstock)).lockedIndex,
+        0);
+
+    // 再次点按同一弦：重播，旧音淡出后停止。
+    await tester.tap(find.byKey(const ValueKey('string-button-0')));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays.length, 2);
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(fake.stopped, contains(1), reason: '旧音淡出后停止');
+    expect(tester.widget<GuitarHeadstock>(find.byType(GuitarHeadstock)).lockedIndex,
+        0);
+
+    // 切换另一弦（5 弦 A2）：锁到新弦，旧音停止；旧加载不会晚到。
+    await tester.tap(find.byKey(const ValueKey('string-button-1')));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays.length, 3);
+    final a2 = fake.plays.last;
+    expect(sampleStringOf(a2.sample), 5);
+    expect(soundingMidiOf(a2, 440), closeTo(45, 1e-6));
+    expect(tester.widget<GuitarHeadstock>(find.byType(GuitarHeadstock)).lockedIndex,
+        1);
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(fake.stopped.length, 2, reason: '之前的旧音都已停止');
+
+    // 切回自动：锁定清除。
+    await tester.tap(find.byType(Switch));
+    await tester.pump();
+    expect(tester.widget<GuitarHeadstock>(find.byType(GuitarHeadstock)).lockedIndex,
+        isNull);
+    audition.stop('tuner');
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A02 A4=442：第 5 弦 A2 参考音立即按 442Hz 计算（110.5Hz）',
+      (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    final feed = await _pumpTuner(tester, audition: audition);
+    await feed.tuning.setA4(442);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('string-button-1')));
+    await tester.pump();
+    await tester.pump();
+    final p = fake.plays.single;
+    expect(p.scale,
+        closeTo(442 / 440 * sampleSpeedCorrection(sampleFileOf(p.sample)!), 1e-9));
+    expect(soundingHzOf(p, 442), closeTo(110.5, 1e-6));
+    audition.stop('tuner');
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('引擎不可用：点弦参考音安全结束并给出提示；失败后恢复校准监听',
+      (tester) async {
+    final fake = FakeAuditionPlayer()..engineDown = true;
+    final audition = fakeAudition(fake);
+    final feed = await _pumpTuner(tester, audition: audition);
+    await tester.tap(find.byKey(const ValueKey('string-button-0')));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays, isEmpty);
+    expect(find.textContaining('音频输出设备启动失败'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    // 失败开始又结束：等回声尾音窗口过去后校准监听恢复（锁的是 6 弦 E2）。
+    await tester.pump(const Duration(milliseconds: 450));
+    await feed.play(tester, _note('E2', 0), 64);
+    await feed.play(tester, _note('E2', 30), 6);
+    final green = lightPalette.positive;
+    final color = tester
+        .widget<Material>(find
+            .descendant(
+                of: find.byKey(const ValueKey('string-button-0')),
+                matching: find.byType(Material))
+            .first)
+        .color!;
+    expect(color, green, reason: '失败、停止后恢复校准判定');
+    await tester.pump(const Duration(seconds: 3)); // SnackBar 自动收起
+  });
+
+  testWidgets('A10 试听期间暂停校准：不清已校准、不新增；停止后等回声尾音再恢复',
+      (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    final feed = await _pumpTuner(tester, audition: audition);
+    Color buttonColor(int i) => tester
+        .widget<Material>(find
+            .descendant(
+                of: find.byKey(ValueKey('string-button-$i')),
+                matching: find.byType(Material))
+            .first)
+        .color!;
+    final green = lightPalette.positive;
+
+    // 先把 1 弦（E2）校准。
+    await feed.play(tester, _note('E2', 0), 64);
+    expect(buttonColor(0), green);
+
+    // 弹窗试听（source = preset-editor）开始：暂停新增校准。
+    unawaited(audition.playNote(
+        source: 'preset-editor', stringNumber: 5, midi: 45, a4: 440));
+    await tester.pump();
+    await tester.pump();
+    expect(audition.isSounding, isTrue);
+    // 外放期间送回 5 弦 A2 在准的读数超过 2 秒：不得新增已校准标记。
+    await feed.play(tester, _note('A2', 0), 64);
+    expect(find.text('已调准'), findsOneWidget, reason: '读数本身仍可显示');
+    // 送一段偏离读数让「命中且在准」的绿变回普通态，剩下的绿只能是校准标记。
+    await feed.play(tester, _note('A2', 30), 6);
+    expect(buttonColor(0), green, reason: '保留此前已校准的琴弦');
+    expect(buttonColor(1), isNot(green), reason: '试听期间不计入校准');
+    expect(find.text('六弦已校准，可以练了'), findsNothing);
+
+    // 再送回一段在准读数，让停止时跟踪器正处于已确认状态。
+    await feed.play(tester, _note('A2', 0), 64);
+
+    // 停止试听：回声尾音不计入连续计时，尾音过后恢复。
+    audition.stop('preset-editor');
+    await tester.pump();
+    // 停止后送约 2.24 秒在准读数：无尾音等待时约 2 秒就凑满校准；有
+    // 400ms 尾音等待时连续计时从尾音结束才起算，只剩约 1.76 秒，不够。
+    await feed.play(tester, _note('A2', 0), 52);
+    await feed.play(tester, _note('A2', 30), 6);
+    expect(buttonColor(1), isNot(green), reason: '回声尾音期间仍暂停判定');
+    await feed.play(tester, _note('A2', 0), 64);
+    await feed.play(tester, _note('A2', 30), 6);
+    expect(buttonColor(1), green, reason: '恢复后按原规则计时并标记');
+    expect(find.text('六弦已校准，可以练了'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A10 试听打断连续计时；播放状态卡住超过上限后兜底恢复',
+      (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    final feed = await _pumpTuner(tester, audition: audition);
+    Color buttonColor(int i) => tester
+        .widget<Material>(find
+            .descendant(
+                of: find.byKey(ValueKey('string-button-$i')),
+                matching: find.byType(Material))
+            .first)
+        .color!;
+    final green = lightPalette.positive;
+
+    // 先攒约 1.4 秒 E2 在准（还不到 2 秒）。
+    await feed.play(tester, _note('E2', 0), 40);
+
+    // 调音器自己的参考音（source = tuner）打断连续计时。
+    unawaited(audition.playNote(
+        source: 'tuner', stringNumber: 6, midi: 40, a4: 440));
+    await tester.pump();
+    await tester.pump();
+    expect(audition.isSoundingFor('tuner'), isTrue);
+    // 播放期间继续送在准读数：若未暂停，40+30 帧会凑满 2 秒记为校准。
+    await feed.play(tester, _note('E2', 0), 30);
+    audition.stop('tuner');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450)); // 过回声尾音
+    // 再喂 30 帧（1.3s）不应凑满 2 秒：旧计时已清除。
+    await feed.play(tester, _note('E2', 0), 30);
+    await feed.play(tester, _note('E2', 30), 6);
+    expect(buttonColor(0), isNot(green), reason: '试听打断了连续计时');
+    await feed.play(tester, _note('E2', 0), 64);
+    await feed.play(tester, _note('E2', 30), 6);
+    expect(buttonColor(0), green);
+
+    // 换调弦清空校准；之后模拟播放状态一直为真，超时兜底恢复判定。
+    await feed.tuning.select(
+        builtinTunings.firstWhere((t) => t.name == 'Drop D'));
+    await tester.pump();
+    await tester.pump();
+    expect(buttonColor(0), isNot(green), reason: '换调弦沿用清空规则');
+    unawaited(audition.playNote(
+        source: 'preset-editor', stringNumber: 6, midi: 38, a4: 440));
+    await tester.pump();
+    await tester.pump();
+    expect(audition.isSounding, isTrue);
+    await feed.play(tester, _note('D2', 0), 180); // 约 7.7 秒，仍在暂停期
+    await feed.play(tester, _note('D2', 30), 6);
+    expect(buttonColor(0), isNot(green), reason: '暂停期内不记校准');
+    await feed.play(tester, _note('D2', 0), 140); // 越过 10 秒上限后再计数
+    await feed.play(tester, _note('D2', 30), 6);
+    expect(buttonColor(0), green, reason: '超时兜底恢复校准判定');
+    audition.stop('preset-editor');
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A10 连续多次试听累计超过 10 秒：每次新请求重设兜底，期间不记校准',
+      (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    final feed = await _pumpTuner(tester, audition: audition);
+    Color buttonColor(int i) => tester
+        .widget<Material>(find
+            .descendant(
+                of: find.byKey(ValueKey('string-button-$i')),
+                matching: find.byType(Material))
+            .first)
+        .color!;
+    final green = lightPalette.positive;
+
+    // 先让跟踪器确认在准（还不到 2 秒）。
+    await feed.play(tester, _note('E2', 0), 30);
+    // 连续 14 次试听，每次约 0.86 秒（中间不间隔 400ms 尾音，累计超过 10 秒）。
+    for (var i = 0; i < 14; i++) {
+      unawaited(audition.playNote(
+          source: 'preset-editor', stringNumber: 6, midi: 40, a4: 440));
+      await tester.pump();
+      await tester.pump();
+      expect(audition.isSounding, isTrue);
+      await feed.play(tester, _note('E2', 0), 20);
+    }
+    // 送一段偏离读数看真实校准标记：暂停期间不应新增。
+    await feed.play(tester, _note('E2', 30), 6);
+    expect(buttonColor(0), isNot(green),
+        reason: '反复试听累计超过 10 秒也不得触发兜底提前恢复判定');
+    expect(find.text('六弦已校准，可以练了'), findsNothing);
+
+    // 真正停止并等过回声尾音后，校准判定恢复。
+    audition.stop('preset-editor');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    await feed.play(tester, _note('E2', 0), 64);
+    await feed.play(tester, _note('E2', 30), 6);
+    expect(buttonColor(0), green);
+    expect(tester.takeException(), isNull);
   });
 }

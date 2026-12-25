@@ -742,30 +742,23 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
     }
   }
 
-  /// 信息条调弦文案：IR 调弦与预设比对（音名集合）——内置 20 组 +
+  /// 信息条调弦文案：IR 调弦与预设比对（逐弦实际音高）——内置 20 组 +
   /// **用户自定义预设**（TuningState.custom，2026-12-01 用户实测 bug：
   /// 自定义调弦导入曲谱不匹配——此前只查内置）。命中显示预设名（如
   /// "调弦 Standard"），未命中显示音名；自定义与内置同调弦时内置优先。
   String _tuningLabel(ScoreIr ir, List<TuningPreset> customPresets) {
-    final names = [for (final s in ir.tuning) s.toUpperCase()];
     // IR tuning 与 TuningPreset.strings 同为低音弦 → 高音弦序（IR string
-    // 1 = 最细高音弦，列表尾），逐一音名比对（大写归一）。
+    // 1 = 最细高音弦，列表尾），逐弦按实际音高（MIDI）比对：等音写法算
+    // 同（Gb3 与 F#3），八度不同算不同。
     // 暂存调弦（"-暂存"）不参与：它是调音器页的临时调弦，曲谱左上角
     // 只认真实预设（否则调弦直达后回到曲谱会显示"曲名-暂存"）。
-    for (final preset in [...builtinTunings, ...customPresets]) {
-      if (preset.name.endsWith(TuningState.stagingSuffix)) continue;
-      final presetNames = [
-        for (final n in preset.strings) n.name.toUpperCase()
-      ];
-      if (names.length == presetNames.length) {
-        var same = true;
-        for (var i = 0; i < names.length; i++) {
-          if (names[i] != presetNames[i]) {
-            same = false;
-            break;
-          }
+    final midis = tuningMidis(ir.tuning);
+    if (midis != null) {
+      for (final preset in [...builtinTunings, ...customPresets]) {
+        if (preset.name.endsWith(TuningState.stagingSuffix)) continue;
+        if (presetMatchesMidis(preset.strings, midis)) {
+          return '调弦 ${preset.name}';
         }
-        if (same) return '调弦 ${preset.name}';
       }
     }
     return '调弦 ${ir.tuning.join(' - ')}';

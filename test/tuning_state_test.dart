@@ -266,4 +266,29 @@ void main() {
     // 待存：名"按名字撞"、音高 odd → 既撞名字也撞音高，报音高那条。
     expect(s.findConflict('按名字撞', odd)?.id, byPitch.id);
   });
+
+  // ---- 按实际音高匹配（修复一）----
+
+  test('M03 findPreset 逐弦比较音高：八度不同、弦序交换均未命中', () async {
+    final s = TuningState(db);
+    await s.load();
+    const a1 = ['A1', 'E2', 'A2', 'D3', 'G3', 'C4'];
+    await s.addCustom('含A1调弦', a1);
+    expect(s.findPreset(a1)?.name, '含A1调弦');
+    expect(s.findPreset(['A2', 'E2', 'A2', 'D3', 'G3', 'C4']), isNull,
+        reason: '第 6 弦 A1 → A2 八度不同，不得命中');
+    expect(s.findPreset(['E2', 'A1', 'A2', 'D3', 'G3', 'C4']), isNull,
+        reason: '调换两根弦顺序，不得命中');
+  });
+
+  test('M03 findConflict 等音写法（升降号）按同音高提示冲突', () async {
+    final s = TuningState(db);
+    await s.load();
+    final preset = await s.addCustom(
+        '升号调弦', ['C#2', 'G#2', 'E3', 'G#3', 'B3', 'E4']);
+    final hit = s.findConflict(
+        '另起个名字', ['Db2', 'Ab2', 'E3', 'Ab3', 'B3', 'E4']);
+    expect(hit?.id, preset.id, reason: '等音写法按实际音高判断为同音高');
+    expect(hit?.name, '升号调弦');
+  });
 }

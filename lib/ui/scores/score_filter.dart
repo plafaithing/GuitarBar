@@ -1,5 +1,6 @@
 import 'package:lpinyin/lpinyin.dart';
 
+import '../../core/music/tuning.dart';
 import '../../data/database.dart';
 import '../../state/tuning_state.dart';
 
@@ -39,7 +40,7 @@ const specialKeep = 5;
 class TuningRef {
   const TuningRef._(this.key, this.label, {required this.isUnset, this.notes = const []});
 
-  /// 筛选键：[unsetTuningKey]、`preset:<预设 id>` 或 `raw:<大写音名>`。
+  /// 筛选键：[unsetTuningKey]、`preset:<预设 id>` 或 `raw:<MIDI 序列>`。
   final String key;
 
   /// 显示用：预设名、紧凑音名（D2-A2-D3-G3-B3-E4）或"未设置调弦"。
@@ -66,8 +67,13 @@ TuningRef resolveTuning(String? raw, TuningState tuning) {
   if (preset != null) {
     return TuningRef._('preset:${preset.id}', preset.name, isUnset: false, notes: notes);
   }
-  return TuningRef._('raw:${notes.join(',').toUpperCase()}', notes.join('-'),
-      isUnset: false, notes: notes);
+  // 未命中的原始调弦：筛选键按 MIDI 序列归一（Gb3 与 F#3 写法归到同一
+  // 项），显示仍是曲谱自己的音名；解析不了的音名退回按大写原值分组。
+  final midis = tuningMidis(notes);
+  final rawKey = midis != null
+      ? 'raw:${midis.join(',')}'
+      : 'raw:${notes.join(',').toUpperCase()}';
+  return TuningRef._(rawKey, notes.join('-'), isUnset: false, notes: notes);
 }
 
 /// 曲名的拼音检索文本：全拼和首字母（"风之诗" → fengzhishi、fzs）。

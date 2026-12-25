@@ -71,6 +71,21 @@ void main() {
     });
   });
 
+  group('按实际音高匹配（修复一）', () {
+    test('M02 升号/降号两种写法解析出同一预设名与预设 ID', () async {
+      final t = _tuning(db);
+      await t.load();
+      final preset = await t.addCustom(
+          '夜航调弦', ['D2', 'A2', 'D3', 'F#3', 'B3', 'D4']);
+      final sharp = resolveTuning('D2,A2,D3,F#3,B3,D4', t);
+      final flat = resolveTuning('D2,A2,D3,Gb3,B3,D4', t);
+      expect(sharp.label, '夜航调弦');
+      expect(flat.label, '夜航调弦');
+      expect(sharp.key, 'preset:${preset.id}');
+      expect(flat.key, sharp.key);
+    });
+  });
+
   group('搜索', () {
     test('曲名、全拼、首字母都能搜到；大小写不敏感', () {
       final s = _score(1, '风之诗 (押尾光太郎)');

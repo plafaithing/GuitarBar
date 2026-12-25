@@ -36,3 +36,30 @@ class TuningPreset {
         isBuiltIn: isBuiltIn,
       );
 }
+
+/// 把音名序列（低音弦 → 高音弦）解析成 MIDI 序列；任何一个音名解析不了
+/// 就返回 null（历史记录里的脏值按"未命中"处理，界面照旧显示原值）。
+List<int>? tuningMidis(List<String> names) {
+  final out = <int>[];
+  for (final n in names) {
+    try {
+      out.add(Note.parse(n).midi);
+    } on ArgumentError {
+      return null;
+    } on FormatException {
+      // 八度数字超出整数范围（正则能过、int.parse 不过）。
+      return null;
+    }
+  }
+  return out;
+}
+
+/// 预设的各弦与一组 MIDI 是否逐弦同音高：弦序、八度都算（等音写法在
+/// MIDI 上归一，Gb3 与 F#3 相同，A1 与 A2 不同）。
+bool presetMatchesMidis(List<Note> strings, List<int> midis) {
+  if (strings.length != midis.length) return false;
+  for (var i = 0; i < midis.length; i++) {
+    if (strings[i].midi != midis[i]) return false;
+  }
+  return true;
+}

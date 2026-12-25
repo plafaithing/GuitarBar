@@ -1,17 +1,26 @@
+import 'dart:async';
+
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:guitarbar/audio/guitar_audition.dart';
+import 'package:guitarbar/audio/sample_bank.dart';
+import 'package:guitarbar/audio/sample_tuning.dart';
+import 'package:guitarbar/core/music/fingering.dart' show ChordVoicing;
 import 'package:guitarbar/data/database.dart';
 import 'package:guitarbar/state/tuning_state.dart';
 import 'package:guitarbar/ui/theme.dart';
 import 'package:guitarbar/ui/toolbox/chord_page.dart';
-import 'package:guitarbar/ui/toolbox/chord_voicing_card.dart' show chordBarreSpan;
+import 'package:guitarbar/ui/toolbox/chord_voicing_card.dart'
+    show ChordDiagramPainter, ChordVoicingCard, chordBarreSpan;
 import 'package:provider/provider.dart';
 
+import 'audition_fake.dart';
 import 'font_setup.dart';
 
 void main() {
-  Future<void> pumpPage(WidgetTester tester, Size size) async {
+  Future<void> pumpPage(WidgetTester tester, Size size,
+      {GuitarAudition? audition}) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
     addTearDown(() {
@@ -28,9 +37,53 @@ void main() {
         ChangeNotifierProvider<TuningState>.value(value: tuning),
       ],
       child: MaterialApp(
-          theme: GuitarBarTheme.light(), home: const ChordPage()),
+          theme: GuitarBarTheme.light(),
+          home: ChordPage(audition: audition)),
     ));
     await tester.pumpAndSettle();
+  }
+
+  /// 挂一张指法卡（A05：直接验证复用指法卡的单弦/四种试听）。
+  Future<GuitarAudition> pumpCard(
+      WidgetTester tester, FakeAuditionPlayer fake, ChordVoicing voicing) async {
+    tester.view.physicalSize = const Size(800, 700);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    final tuning = TuningState(db);
+    await tuning.load();
+    final audition = fakeAudition(fake);
+    await tester.pumpWidget(MultiProvider(
+      providers: [
+        ChangeNotifierProvider<TuningState>.value(value: tuning),
+      ],
+      child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 360,
+              height: 344,
+              child: ChordVoicingCard(
+                voicing: voicing,
+                index: 0,
+                displayName: 'C',
+                typeName: '大三',
+                rootPc: 0,
+                audition: audition,
+                source: 'chord',
+              ),
+            ),
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    return audition;
   }
 
   testWidgets('三种模式可切换（输入/浏览/反查）', (tester) async {
@@ -163,29 +216,193 @@ void main() {
     expect(find.text('当前按法：xxxxxx'), findsOneWidget);
   });
 
-  testWidgets('反查：清空随时可用，试听在引擎未就绪时禁用', (tester) async {
-    await pumpPage(tester, const Size(800, 600));
+  testWidgets('反查：清空随时可用，试听走共享试听（引擎失败可重试）', (tester) async {
+    final fake = FakeAuditionPlayer()..engineDown = true;
+    final audition = fakeAudition(fake);
+    await pumpPage(tester, const Size(800, 600), audition: audition);
     await tester.tap(find.text('反查'));
     await tester.pumpAndSettle();
     expect(find.text('清空'), findsOneWidget);
     expect(find.text('试听'), findsOneWidget);
-    // 清空只是改界面上的选点，不依赖音频：引擎没就绪也能点。
     final clear =
         tester.widget<FilledButton>(find.byKey(const Key('rev-clear')));
     expect(clear.onPressed, isNotNull);
-    // 测试环境没有音频设备，引擎初始化失败 → _ready false → 试听禁用。
     expect(
         tester
             .widget<FilledButton>(find.byKey(const Key('rev-play')))
             .onPressed,
-        isNull);
+        isNotNull,
+        reason: '试听不再因初始化失败永久禁用，点击后报错并可重试');
 
     await tester.tap(find.byKey(const Key('rev-f1-3')));
     await tester.pumpAndSettle();
     expect(find.text('当前按法：x3xxxx'), findsOneWidget);
+    // 引擎不可用：安全结束并给出提示。
+    await tester.tap(find.byKey(const Key('rev-play')));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays, isEmpty);
+    expect(find.textContaining('音频输出设备启动失败'), findsOneWidget);
+    // 引擎恢复后同一次试听可走真实采样。
+    fake.engineDown = false;
+    await tester.tap(find.byKey(const Key('rev-play')));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays, isNotEmpty);
+    expect(fake.plays.every((p) => p.sample.startsWith('ogg:')), isTrue);
+    audition.stop('chord');
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.pump(const Duration(seconds: 3)); // SnackBar 自动收起
+    expect(tester.takeException(), isNull);
+
     await tester.tap(find.byKey(const Key('rev-clear')));
     await tester.pumpAndSettle();
     expect(find.text('当前按法：xxxxxx'), findsOneWidget);
+  });
+
+  testWidgets('反查试听：按当前点选下扫，闷弦不发声（A05）', (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await pumpPage(tester, const Size(800, 600), audition: audition);
+    await tester.tap(find.text('反查'));
+    await tester.pumpAndSettle();
+    // 示例胶囊填入 x32010（6 弦闷弦、3/1 弦空弦、5/4/2 弦按品）。
+    await tester.tap(find.text('试试：开放 C 和弦'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('rev-play')));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays.length, 5, reason: '闷弦不发声');
+    expect([for (final p in fake.plays) p.delay],
+        [for (var i = 0; i < 5; i++) Duration(milliseconds: 25 * i)]);
+    const midis = [48, 52, 55, 60, 64];
+    const strings = [5, 4, 3, 2, 1];
+    for (var i = 0; i < 5; i++) {
+      expect(soundingMidiOf(fake.plays[i], 440), closeTo(midis[i], 1e-6));
+      expect(sampleStringOf(fake.plays[i].sample), strings[i]);
+    }
+    expect(fake.pcmLoads, 0);
+    audition.stop('chord');
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A01 指法卡 E 和弦空弦：第 6 弦 E2 与曲谱同一份采样', (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition =
+        await pumpCard(tester, fake, const ChordVoicing([0, 2, 2, 1, 0, 0], 0));
+    await tester.tap(find.text('同时'));
+    await tester.pump();
+    expect(fake.plays.length, 6);
+    final first = fake.plays.first;
+    expect(first.sample,
+        'ogg:${SteelSampleBank.resolve(string: 6, fret: 0, soundingMidi: 40)!.file}');
+    expect(first.scale,
+        closeTo(sampleSpeedCorrection(sampleFileOf(first.sample)!), 1e-9));
+    expect(soundingMidiOf(first, 440), closeTo(40, 1e-6));
+    expect(fake.pcmLoads, 0);
+    audition.stop('chord');
+    await tester.pump(const Duration(milliseconds: 60));
+  });
+
+  testWidgets('A05 指法卡：含空弦/按弦/闷弦；齐奏、琶音、下扫、上扫与单弦试听',
+      (tester) async {
+    final fake = FakeAuditionPlayer();
+    // x32010：5 弦 3 品、4 弦 2 品、3 弦空弦、2 弦 1 品、1 弦空弦，6 弦闷弦。
+    final audition = await pumpCard(
+        tester, fake, const ChordVoicing([null, 3, 2, 0, 1, 0], 0));
+    const targetMidis = [48, 52, 55, 60, 64];
+    const stringNos = [5, 4, 3, 2, 1];
+    Future<void> playMode(String label, List<int> delaysMs) async {
+      fake.plays.clear();
+      await tester.tap(find.text(label));
+      await tester.pump();
+      expect(fake.plays.length, 5, reason: '$label 只发有效弦（闷弦静音）');
+      expect([for (final p in fake.plays) p.delay],
+          [for (final ms in delaysMs) Duration(milliseconds: ms)]);
+      expect(fake.pcmLoads, 0, reason: '$label 走真实采样');
+      for (var i = 0; i < 5; i++) {
+        expect(soundingMidiOf(fake.plays[i], 440),
+            closeTo(targetMidis[i], 1e-6), reason: '$label 第 $i 弦音高');
+        expect(sampleStringOf(fake.plays[i].sample), stringNos[i],
+            reason: '$label 优先本弦采样');
+      }
+      await tester.pump(const Duration(milliseconds: 60)); // 上一轮淡出停声
+    }
+
+    await playMode('同时', [0, 0, 0, 0, 0]);
+    await playMode('琶音', [0, 220, 440, 660, 880]);
+    await playMode('下扫', [0, 25, 50, 75, 100]);
+    await playMode('上扫', [100, 75, 50, 25, 0]);
+
+    // 点指法图上的 5 弦（按 3 品）：单音走本弦采样。
+    fake.plays.clear();
+    final diagram = find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is ChordDiagramPainter);
+    final rect = tester.getRect(diagram);
+    // 指法图几何：左 30，弦间距 (220-10-30)/5 = 36。
+    await tester.tapAt(rect.topLeft + const Offset(30 + 36, 90));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays.length, 1);
+    expect(sampleStringOf(fake.plays.single.sample), 5);
+    expect(soundingMidiOf(fake.plays.single, 440), closeTo(48, 1e-6));
+
+    // 点闷弦（6 弦）：不发声。
+    await tester.tapAt(rect.topLeft + const Offset(30, 90));
+    await tester.pump();
+    expect(fake.plays.length, 1, reason: '闷弦静音');
+
+    // 点 3 弦空弦：发空弦音（55）。
+    await tester.tapAt(rect.topLeft + const Offset(30 + 36 * 3, 90));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays.length, 2);
+    expect(sampleStringOf(fake.plays.last.sample), 3);
+    expect(soundingMidiOf(fake.plays.last, 440), closeTo(55, 1e-6));
+
+    audition.stop('chord');
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A08 加载中退出页面：迟到请求不发声；再次进入可正常试听', (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await pumpPage(tester, const Size(800, 600), audition: audition);
+    await tester.tap(find.text('反查'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('试试：开放 C 和弦'));
+    await tester.pumpAndSettle();
+    // 第一个发声弦（5 弦 3 品 = 48）的采样卡在装载闸门（反查试听是下扫，
+    // 用下拨采样层）。
+    final firstFile = SteelSampleBank.resolve(
+        string: 5, fret: 0, soundingMidi: 48, downstroke: true)!.file;
+    fake.gates[firstFile] = Completer<void>();
+    await tester.tap(find.byKey(const Key('rev-play')));
+    await tester.pump();
+    expect(fake.plays, isEmpty, reason: '还在装载');
+    // 加载中退出页面：撤销请求。
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+    fake.gates.remove(firstFile)!.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays, isEmpty, reason: '已退出页面的迟到请求不发声');
+
+    // 再次进入同一试听实例：采样已缓存，可正常试听。
+    await pumpPage(tester, const Size(800, 600), audition: audition);
+    await tester.tap(find.text('反查'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('试试：开放 C 和弦'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('rev-play')));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays.length, 5);
+    audition.stop('chord');
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('窄屏 360：反查指板横向滚动，左列固定可见', (tester) async {
@@ -243,8 +460,11 @@ void main() {
         greaterThanOrEqualTo(60));
   });
 
-  testWidgets('反查：点结果里的和弦弹出它的指法卡片，点弹窗外面关闭', (tester) async {
-    await pumpPage(tester, const Size(900, 740));
+  testWidgets('反查：点结果里的和弦弹出它的指法卡片，点弹窗外面关闭并停止试听',
+      (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await pumpPage(tester, const Size(900, 740), audition: audition);
     await tester.tap(find.text('反查'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('rev-f1-3')));
@@ -259,10 +479,20 @@ void main() {
     expect(find.textContaining('指法 1'), findsWidgets);
     expect(find.text('同时'), findsWidgets);
     expect(tester.takeException(), isNull, reason: '弹窗不应溢出');
-    // 点弹窗外面的空白处关闭。
+    // 弹窗内试听走共享试听（独立来源 id）。
+    await tester.tap(find.text('同时').first);
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays, isNotEmpty);
+    expect(fake.plays.every((p) => p.sample.startsWith('ogg:')), isTrue);
+    final played = fake.plays.length;
+    // 点弹窗外面的空白处关闭：本弹窗声音停止。
     await tester.tapAt(const Offset(10, 10));
     await tester.pumpAndSettle();
     expect(find.textContaining('指法 1'), findsNothing);
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(fake.stopped.length, played, reason: '关闭弹窗停止本弹窗声音');
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('反查空态：示例胶囊一键填入按法并识别（开放 C / 高把位 G9）', (tester) async {

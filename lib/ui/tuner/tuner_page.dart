@@ -7,10 +7,9 @@ import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:provider/provider.dart';
 import 'package:record/record.dart';
 
+import '../../audio/guitar_audition.dart';
 import '../../audio/mic_pitch_stream.dart';
 import '../../audio/pitch_detector.dart';
-import '../../audio/sound_engine.dart';
-import '../../audio/synth.dart';
 import '../../audio/tuner_tracker.dart';
 import '../../core/music/note.dart';
 import '../../core/music/tuning.dart';
@@ -58,6 +57,9 @@ class TunerPage extends StatefulWidget {
   /// 离开页签时只停麦克风采集、保留用户的开关意愿，回来时再恢复。
   final bool active;
 
+  /// 试听发声入口（测试注入假试听；null = 全应用共享 GuitarAudition.I）。
+  final GuitarAudition? audition;
+
   const TunerPage({
     super.key,
     this.pitchStream,
@@ -65,6 +67,7 @@ class TunerPage extends StatefulWidget {
     this.openSoundSettings,
     this.gridFlow = const Duration(seconds: 3),
     this.active = true,
+    this.audition,
   });
   @override
   State<TunerPage> createState() => _TunerPageState();
@@ -75,6 +78,13 @@ class TunerPage extends StatefulWidget {
 typedef _HeadState = ({int hit, bool hasPitch, int cents});
 
 class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
+  static const _auditionSource = 'tuner';
+  /// 停止试听后再等一段设备回声尾音才恢复校准判定。
+  static const _echoTail = Duration(milliseconds: 400);
+  /// 兜底：试听状态异常地一直为"正在发声"时，最多暂停这么久就恢复。
+  static const _auditionMaxPause = Duration(seconds: 10);
+
+  late final GuitarAudition _audition = widget.audition ?? GuitarAudition.I;
   _TunerMode _mode = _TunerMode.guitar;
   int? _lockedString;
   bool _micOn = false;
@@ -137,6 +147,14 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   int _steadyString = -1;
   int _steadySinceMs = 0;
 
+  /// 试听期间暂停校准判定（不清已校准的弦）：播放声、停止后的回声尾音
+  /// 和超时兜底都由这几个计时器/标志管理。
+  bool _calibrationPaused = false;
+  bool _auditionTimedOut = false;
+  int _auditionStarts = 0;
+  Timer? _auditionTailTimer;
+  Timer? _auditionMaxTimer;
+
   /// 读数时钟（只要求单调递增，不受系统时间调整影响）。
   final _clock = Stopwatch();
 
@@ -157,10 +175,22 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   /// 页面本身不重建。关着（gridFlow 为零）时是 null。
   AnimationController? _gridFlow;
 
+  void Function(String)? _previousOnError;
+  late final void Function(String) _auditionError = _showAuditionError;
+
+  void _showAuditionError(String message) {
+    if (!mounted || !widget.active) return;
+    ScaffoldMessenger.of(context).showSnackBar(tipBar(Text(message)));
+  }
+
   @override
   void initState() {
     super.initState();
     _clock.start();
+    _previousOnError = _audition.onError;
+    _audition.onError = _auditionError;
+    _auditionStarts = _audition.starts;
+    _audition.addListener(_onAuditionChanged);
     if (widget.gridFlow > Duration.zero) {
       _gridFlow = AnimationController(
           vsync: this, duration: widget.gridFlow, lowerBound: 0, upperBound: 1)
@@ -193,6 +223,13 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   void dispose() {
     _devicePollTimer?.cancel();
     _hintTimer?.cancel();
+    _auditionTailTimer?.cancel();
+    _auditionMaxTimer?.cancel();
+    _audition.removeListener(_onAuditionChanged);
+    _audition.stop(_auditionSource);
+    if (identical(_audition.onError, _auditionError)) {
+      _audition.onError = _previousOnError;
+    }
     _sub?.cancel();
     _frame.dispose();
     _pop.dispose();
@@ -465,9 +502,63 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     _trackCalibration(snap, nowMs);
   }
 
+  /// 试听发声状态变化：开始发声即暂停校准判定并清掉连续计时；停声后再
+  /// 等一段回声尾音恢复；超时兜底只在没有新请求却一直显示在发声时生效
+  /// （每次新点按都重设兜底，避免反复试听累计超过上限被提前放行）。
+  void _onAuditionChanged() {
+    if (!mounted) return;
+    final newRequest = _audition.starts != _auditionStarts;
+    if (newRequest) {
+      _auditionStarts = _audition.starts;
+      _auditionTimedOut = false;
+      _auditionMaxTimer?.cancel();
+      _auditionMaxTimer = null;
+      _steadyString = -1;
+    }
+    if (_audition.isSounding) {
+      _auditionTailTimer?.cancel();
+      _auditionTailTimer = null;
+      if (_auditionTimedOut) return; // 已超时放行：忽略残留的发声状态
+      if (!_calibrationPaused) {
+        _calibrationPaused = true;
+        _steadyString = -1;
+      }
+      _auditionMaxTimer ??= Timer(_auditionMaxPause, () {
+        if (!mounted) return;
+        _auditionTimedOut = true;
+        _calibrationPaused = false;
+        _steadyString = -1;
+      });
+      return;
+    }
+    if (_auditionTimedOut) {
+      _auditionTimedOut = false;
+      _calibrationPaused = false;
+      _steadyString = -1;
+      _auditionMaxTimer?.cancel();
+      _auditionMaxTimer = null;
+      return;
+    }
+    if (!_calibrationPaused) return;
+    _auditionMaxTimer?.cancel();
+    _auditionMaxTimer = null;
+    _auditionTailTimer?.cancel();
+    _auditionTailTimer = Timer(_echoTail, () {
+      _auditionTailTimer = null;
+      if (!mounted || _audition.isSounding) return;
+      _calibrationPaused = false;
+      _steadyString = -1;
+    });
+  }
+
   /// 校准计时：同一根弦连续 [_calibrateMs] 毫秒确认在准 → 记为已校准；
-  /// 断音、换弦、偏离都从头再算。六根都校准后提示一次。
+  /// 断音、换弦、偏离都从头再算。试听期间暂停判定（已校准的弦保留）。
+  /// 六根都校准后提示一次。
   void _trackCalibration(TunerSnapshot snap, int nowMs) {
+    if (_calibrationPaused) {
+      _steadyString = -1;
+      return;
+    }
     final i = snap.targetStringIndex;
     if (snap.phase != TunerPhase.active ||
         !snap.inTuneConfirmed ||
@@ -1132,14 +1223,16 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     _resetTracking();
   }
 
-  /// 播放第 i 弦参考音（pluck 0.8 满幅直接播）；播完 1.3s 后释放音源，
-  /// 连点各自短生命周期，不累积音源。
+  /// 播放第 i 弦参考音：走共享试听（真实钢弦采样，A4 跟随用户设置），
+  /// 连点以最后一次为准，旧加载任务晚到自动丢弃。首音真实采样播出后
+  /// 顺手预热其余空弦，后续点弦直接命中缓存。
   Future<void> _playReference(TuningState state, int i) async {
-    final src = await SoundEngine.I
-        .loadPcm(pluck(state.current.strings[i].frequency(state.a4)));
-    SoundEngine.I.play(src);
-    unawaited(Future<void>.delayed(const Duration(milliseconds: 1300))
-        .then((_) => SoundEngine.I.disposeSource(src)));
+    final real = await _audition.playNote(
+        source: _auditionSource,
+        stringNumber: 6 - i,
+        midi: state.current.strings[i].midi,
+        a4: state.a4);
+    if (real) unawaited(_audition.warmUp(state.current.strings, state.a4));
   }
 
   bool _preferFlats(Note n) =>
@@ -1251,9 +1344,9 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
       BuildContext context, TuningState state, TuningPreset created) async {
     final s = state.staging;
     if (s == null) return;
-    final a = [for (final n in s.strings) n.name];
-    final b = [for (final n in created.strings) n.name];
-    if (a.length != b.length || !_listEq(a, b)) return;
+    if (!presetMatchesMidis(created.strings, [for (final n in s.strings) n.midi])) {
+      return;
+    }
     // 先切换再删暂存：反过来 clearStaging 会把 current 打回 Standard 一帧
     //（闪一下）再 select。先 select 后，删暂存时 current 已不是它、不动。
     await state.select(created);
