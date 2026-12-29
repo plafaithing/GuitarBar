@@ -89,8 +89,10 @@ List<String> findViolations(List<TabPaintedText> caps) {
 /// - 线距 ≤1（相邻弦）：前音墨右缘 +1 ≤ 后音墨左缘（不咬合）；
 /// - 线距 ≥2：交叠 ≤4px 容忍；
 /// - 倒置（晚拍在早拍左侧 >1px）任何线距都判。
-/// 墨宽用 TabLayout.inkHalf（与 paint 同源——规则 20 口径）。
-List<String> findBeatColumnViolations(List<TabFlowDebug> flow) {
+/// 墨宽默认用 TabLayout.inkHalf（14px 基准，与 paint 同源——规则 20 口径）；
+/// 13px 排版（maxWidth <= 760）传本排版的 `layout.inkHalfOf`。
+List<String> findBeatColumnViolations(List<TabFlowDebug> flow,
+    {double Function(NoteIr) inkHalf = TabLayout.inkHalf}) {
   final out = <String>[];
   for (var i = 0; i < flow.length; i++) {
     for (var j = i + 1; j < flow.length; j++) {
@@ -111,8 +113,8 @@ List<String> findBeatColumnViolations(List<TabFlowDebug> flow) {
       final lineGap = (a.note.string - b.note.string).abs();
       if (lineGap >= 2) continue; // 隔 2 线以上：括号级交叠合法
       // 相邻弦咬合：前（时间早）墨右缘 vs 后（时间晚）墨左缘。
-      final earlyRight = early.x + TabLayout.inkHalf(early.note);
-      final lateLeft = late.x - TabLayout.inkHalf(late.note);
+      final earlyRight = early.x + inkHalf(early.note);
+      final lateLeft = late.x - inkHalf(late.note);
       final bite = earlyRight - lateLeft;
       if (bite > 0) {
         out.add('m${a.mIdx + 1} 咬合${bite.toStringAsFixed(1)}px '

@@ -63,7 +63,7 @@ List<RowFlowNote> _predict(TabLayout layout, List<MeasureIr> measures,
       measureWidth: (mi) => wOf[mi]!,
       noteX: beatX,
       stringY: (_) => 0,
-      inkHalf: TabLayout.inkHalf);
+      inkHalf: layout.inkHalfOf);
 }
 
 void main() {
@@ -80,7 +80,7 @@ void main() {
         .where((f) => !f.path.contains('${Platform.pathSeparator}del${Platform.pathSeparator}'))
         .toList();
     expect(files.length, greaterThan(3), reason: '探针谱集异常偏少');
-    final widths = <double>[786.0, 900.0, 1100.0, 1300.0];
+    final widths = <double>[725.0, 786.0, 900.0, 1100.0, 1300.0];
     var checked = 0;
     final diffs = <String>[];
     for (final f in files) {
@@ -89,8 +89,9 @@ void main() {
           f.readAsBytesSync(), f.uri.pathSegments.last);
       if (ir == null) continue;
       final measures = ir.tracks.first.measures;
-      final layout = TabLayout(ir);
       for (final w in widths) {
+        // 排版与 TabView 同源：字号按宽度取（<= 760 用 13px）。
+        final layout = TabLayout(ir, fontSize: TabLayout.fontSizeFor(w));
         final contentH = layout.sizeFor(w).height;
         final h = contentH < 2400.0 ? 2400.0 : contentH + 100;
         tester.view.physicalSize = Size(w, h);

@@ -45,20 +45,25 @@ void main() {
   setUpAll(loadScoreFonts);
 
   test('密集小节：按音列间距折行（放得下但偏挤的行不取）', () {
-    final l = TabLayout(scoreOf([for (var i = 0; i < 8; i++) dense(i, 8, 0.5)]));
+    final dense8 = [for (var i = 0; i < 8; i++) dense(i, 8, 0.5)];
+    final l = TabLayout(scoreOf(dense8));
     // 行宽 560：5 小节放得下（每小节最小宽约 87px），但每小节只剩约
     // 112px，相邻两列的字边空隙不足 4px——合法但不取，一行 4 小节。
-    final five = l.solveRowForTest([0, 1, 2, 3, 4], 592);
+    final five = l.solveRowForTest([0, 1, 2, 3, 4], 592, compact: false);
     expect(five.why, isNull);
     expect(five.comfort, isFalse);
-    expect(l.rowsFor(592).map((r) => r.length), [4, 4]);
-    // 行宽够分时仍按上限 5 小节一行。
-    expect(l.rowsFor(640).map((r) => r.length), [5, 3]);
+    // 生产折行与 TabView 同源：按宽度取字号（<= 760 用 13px）+ 紧凑口径
+    // （余量 2px）——5 小节达到舒适。
+    for (final w in [592.0, 640.0]) {
+      final prod = TabLayout(scoreOf(dense8), fontSize: TabLayout.fontSizeFor(w));
+      expect(prod.rowsFor(w).map((r) => r.length), [5, 3], reason: 'w=$w');
+    }
   });
 
   test('稀疏小节、疏密混排：行宽够分时仍按上限 5 小节一行', () {
-    final sparse =
-        TabLayout(scoreOf([for (var i = 0; i < 10; i++) dense(i, 2, 2.0)]));
+    final sparse = TabLayout(
+        scoreOf([for (var i = 0; i < 10; i++) dense(i, 2, 2.0)]),
+        fontSize: TabLayout.fontSizeFor(592));
     expect(sparse.rowsFor(592).map((r) => r.length), [5, 5]);
     final mixed = TabLayout(scoreOf([
       for (var i = 0; i < 10; i++)
@@ -70,10 +75,12 @@ void main() {
   test('两小节的行偏挤也保持同行（每行最少 2 小节优先）', () {
     final l =
         TabLayout(scoreOf([for (var i = 0; i < 3; i++) dense(i, 16, 0.25)]));
-    final pair = l.solveRowForTest([0, 1], 372);
+    final pair = l.solveRowForTest([0, 1], 372, compact: false);
     expect(pair.why, isNull);
     expect(pair.comfort, isFalse);
-    expect(l.rowsFor(372), [
+    final prod = TabLayout(scoreOf([for (var i = 0; i < 3; i++) dense(i, 16, 0.25)]),
+        fontSize: TabLayout.fontSizeFor(372));
+    expect(prod.rowsFor(372), [
       [0, 1],
       [2]
     ]);
@@ -159,7 +166,9 @@ void main() {
         scoreOf([repeatStart, dense(1, 8, 0.5), dense(2, 8, 0.5)]));
     const width = 900.0;
     // 只按最小宽分配时，首小节已有 280px 左右，这一对仍然偏挤。
-    final plain = l.flowCheckForTest([0, 1], l.rowWidthsForTest([0, 1], width));
+    final plain = l.flowCheckForTest([0, 1],
+        l.rowWidthsForTest([0, 1], width, compact: false),
+        compact: false);
     expect(plain.why, isNull);
     expect(plain.tight, {0});
     // 首小节需要约 600px（和弦列 + 记号右移）；三个小节同行时它与别的小节
@@ -168,10 +177,11 @@ void main() {
       [0, 1],
       [2]
     ]);
-    final sol = l.solveRowForTest([0, 1], width);
+    final sol = l.solveRowForTest([0, 1], width, compact: false);
     expect(sol.why, isNull);
     expect(sol.comfort, isTrue);
-    expect(l.flowCheckForTest([0, 1], sol.widths).tight, isEmpty);
+    expect(l.flowCheckForTest([0, 1], sol.widths, compact: false).tight,
+        isEmpty);
     expect(sol.widths[0], greaterThan(500));
   });
 
@@ -190,7 +200,7 @@ void main() {
           ],
         );
     final l = TabLayout(scoreOf([late(0), late(1), late(2)]));
-    expect(l.solveRowForTest([0, 1, 2], 430).comfort, isTrue);
+    expect(l.solveRowForTest([0, 1, 2], 430, compact: false).comfort, isTrue);
     expect(l.rowsFor(430), [
       [0, 1, 2]
     ]);
@@ -214,11 +224,11 @@ void main() {
         ],
       ),
     ]));
-    final sol = l.solveRowForTest([0, 1], 580);
+    final sol = l.solveRowForTest([0, 1], 580, compact: false);
     expect(sol.why, isNull);
     expect(sol.comfort, isFalse);
     // 仍然偏挤的只有第 2 小节。
-    expect(l.flowCheckForTest([0, 1], sol.widths).tight, {1});
+    expect(l.flowCheckForTest([0, 1], sol.widths, compact: false).tight, {1});
   });
 
   test('两小节行里两个小节都偏挤、行宽只够抬高其中一个：能抬的照常抬', () {
@@ -241,10 +251,10 @@ void main() {
         ],
       ),
     ]));
-    final sol = l.solveRowForTest([0, 1], 462);
+    final sol = l.solveRowForTest([0, 1], 462, compact: false);
     expect(sol.why, isNull);
     expect(sol.comfort, isFalse);
-    expect(l.flowCheckForTest([0, 1], sol.widths).tight, {1});
+    expect(l.flowCheckForTest([0, 1], sol.widths, compact: false).tight, {1});
   });
 
   test('装饰短音与没有数字的延续音同拍：小节的最小宽不因此变大', () {
@@ -280,7 +290,7 @@ void main() {
       ],
     );
     final l = TabLayout(scoreOf([withTies, dense(1, 4, 1.0)]));
-    final sol = l.solveRowForTest([0, 1], 600);
+    final sol = l.solveRowForTest([0, 1], 600, compact: false);
     expect(sol.why, isNull);
     expect(sol.widths[0], closeTo(sol.widths[1], 1e-6));
   });
@@ -305,8 +315,9 @@ void main() {
     expect(chord.comfyWidthForTest(0),
         closeTo((base + 3 * TabLayout.chordGap) / 0.25 * 4 + 20, 1e-6));
     // 一行放不下三个这样的小节（需要约 1200px），两个可以。
-    expect(chord.solveRowForTest([0, 1, 2], 900).comfort, isFalse);
-    expect(chord.solveRowForTest([0, 1], 900).comfort, isTrue);
+    expect(chord.solveRowForTest([0, 1, 2], 900, compact: false).comfort,
+        isFalse);
+    expect(chord.solveRowForTest([0, 1], 900, compact: false).comfort, isTrue);
   });
 
   test('真实曲库 Bluebird：900 宽下每一行都达到音列间距标准（存在时）', () {
@@ -341,7 +352,7 @@ void main() {
         expect(sol.comfort, isTrue, reason: '行 ${r.map((i) => i + 1).join(",")}');
       }
     }
-    // 第 17 小节不再因为没有数字的延续音被撑宽：舒适需求宽 201px。
-    expect(l.comfyWidthForTest(16), lessThan(220));
+    // 第 17 小节不再因为没有数字的延续音被撑宽（900 宽走紧凑口径）。
+    expect(l.comfyWidthForTest(16, compact: true), lessThan(220));
   });
 }

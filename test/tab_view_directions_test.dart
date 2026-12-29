@@ -49,7 +49,8 @@ Future<TabLayout> pump(WidgetTester tester, ScoreIr ir,
     {double width = 1100}) async {
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.reset);
-  final layout = TabLayout(ir);
+  // 与生产同源：字号按宽度取（<= 760 用 13px）。
+  final layout = TabLayout(ir, fontSize: TabLayout.fontSizeFor(width));
   final h = layout.sizeFor(width).height + 100;
   tester.view.physicalSize = Size(width, h);
   await tester.pumpWidget(MaterialApp(

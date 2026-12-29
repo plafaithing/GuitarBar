@@ -13,7 +13,7 @@ import 'row_flow.dart';
 /// 最小拍距），密集小节所在行自动降为 2 小节/行——行内小节等宽（行宽
 /// 均分），拍距随行宽拉大，连排间隔自动拉开。普通小节维持 3 小节/行。
 class TabLayout {
-  TabLayout(this.ir) {
+  TabLayout(this.ir, {this.fontSize = 14.0}) {
     // 第一行（最多 5 小节）是否画有跳转记号或结尾括号——决定顶部留白。
     for (final m in measures.take(5)) {
       if (m.directions.isNotEmpty || m.endings.isNotEmpty) {
@@ -23,6 +23,17 @@ class TabLayout {
     }
   }
   final ScoreIr ir;
+
+  /// 谱面音符基础字号（2026-12-29 规格 2.4）：`maxWidth <= 760`（11 寸
+  /// iPad 竖屏 1.15x / 1.3x、横屏钉住侧栏的等效宽）时 13.0，否则 14.0。
+  /// 实例内的测宽、判定与绘制口径都按它算——不可混用 14px 的缓存值。
+  final double fontSize;
+
+  /// 装饰音字号（按 10/14 等比收）。
+  double get graceFontSize => fontSize * 10 / 14;
+
+  static double fontSizeFor(double maxWidth) =>
+      maxWidth <= 760.0 ? 13.0 : 14.0;
 
   bool _topRoom = false;
 
@@ -165,41 +176,73 @@ class TabLayout {
     return '${n.fret}';
   }
 
+  /// 音符标签的 TextSpan（2026-12-28 规格"泛音括号分体瘦身"）：测宽
+  /// （[inkHalf]）与绘制（TabView）共用这一个构建逻辑——两处口径漂移即
+  /// 重叠（2026-11-16 探针实证）。泛音 `‹N›`：括号用 0.72 倍字号、常规
+  /// 字重，品数数字保持原字号与字重；其余音符单段。
+  static InlineSpan tabTextSpan(NoteIr n, TextStyle base) {
+    final s = tabLabel(n);
+    final b = base.copyWith(
+        fontFamily: kUiFontFamily, fontFamilyFallback: kUiFontFallback);
+    if (s.isEmpty) return TextSpan(text: '', style: b);
+    // 只在标签确为 `‹N›` 形态时拆段：带泛音的幽灵音标签是 `(N)`、带锚点的
+    // 泛音延续音是裸数字——按 technique 拆会把它们错拆（一位数还会越界）。
+    if (s.length >= 3 && s.startsWith('‹') && s.endsWith('›')) {
+      final bracket = b.copyWith(
+          fontSize: (b.fontSize ?? 14) * 0.72, fontWeight: FontWeight.w400);
+      return TextSpan(children: [
+        TextSpan(text: s.substring(0, 1), style: bracket),
+        TextSpan(text: s.substring(1, s.length - 1), style: b),
+        TextSpan(text: s.substring(s.length - 1), style: bracket),
+      ]);
+    }
+    return TextSpan(text: s, style: b);
+  }
+
   static final Map<String, double> _inkWidthCache = <String, double>{};
 
-  /// 真实墨宽：与 paint 同款样式实测（fontSize/w600/tabularFigures +
-  /// 主题字体 family——tab_view._text 同款注入，两处口径漂移即重叠）。
-  static double _measureInk(String s, double fontSize, bool grace) {
-    return _inkWidthCache.putIfAbsent('$s|$fontSize|$grace', () {
-      final tp = TextPainter(
-        text: TextSpan(
-            text: s,
-            style: TextStyle(
-                fontSize: fontSize,
-                fontStyle: grace ? FontStyle.italic : FontStyle.normal,
-                fontWeight: grace ? FontWeight.w500 : FontWeight.w600,
-                fontFamily: kUiFontFamily,
-                fontFamilyFallback: kUiFontFallback,
-                fontFeatures: [FontFeature.tabularFigures()])),
-        textDirection: TextDirection.ltr,
-      )..layout();
+  /// 标签基础样式（与 paint 同款：字号 / 字重 / tabularFigures + 主题字体
+  /// family——tab_view 同款注入，两处口径漂移即重叠）。
+  static TextStyle _inkStyle(double fontSize, bool grace) => TextStyle(
+      fontSize: fontSize,
+      fontStyle: grace ? FontStyle.italic : FontStyle.normal,
+      fontWeight: grace ? FontWeight.w500 : FontWeight.w600,
+      fontFamily: kUiFontFamily,
+      fontFamilyFallback: kUiFontFallback,
+      fontFeatures: const [FontFeature.tabularFigures()]);
+
+  /// 真实墨宽：与 paint 同一个 TextSpan（[tabTextSpan]）实测。
+  static double _measureSpan(InlineSpan span, String key) {
+    return _inkWidthCache.putIfAbsent(key, () {
+      final tp = TextPainter(text: span, textDirection: TextDirection.ltr)
+        ..layout();
       return tp.width;
     });
   }
 
-  /// 音符 label 墨半宽：**按真实 TextPainter 墨宽**（2026-11-16 重叠
-  /// 探针实证：旧常数一位数 4 vs 真实 7，系统性少 3px → 拥挤阈失效
-  /// 数字重叠 3134 处）。隐藏 label（tie 中段延续音）= 0 墨宽。
-  static double inkHalf(NoteIr n) {
+  /// 音符 label 墨半宽（14px 基准）：**按真实 TextPainter 墨宽**
+  /// （2026-11-16 重叠探针实证：旧常数一位数 4 vs 真实 7，系统性少 3px
+  /// → 拥挤阈失效数字重叠 3134 处）。隐藏 label（tie 中段延续音）= 0 墨宽。
+  /// 实例口径（按 [fontSize]）用 [inkHalfOf]。
+  static double inkHalf(NoteIr n) => _inkHalfAt(n, 14.0);
+
+  /// 本实例字号下的 label 墨半宽（布局判定与绘制共用）。
+  double inkHalfOf(NoteIr n) => _inkHalfAt(n, fontSize);
+
+  static double _inkHalfAt(NoteIr n, double fontSize) {
     final s = tabLabel(n);
     if (s.isEmpty) return 0;
-    return _measureInk(s, n.grace ? 10 : 14, n.grace) / 2;
+    final size = n.grace ? fontSize * 10 / 14 : fontSize;
+    return _measureSpan(tabTextSpan(n, _inkStyle(size, n.grace)),
+            'n|$s|$size|${n.grace}') /
+        2;
   }
 
   /// 非音符文本的实测墨宽（capo 标签等；普通 w600 样式，与 paint 的
   /// 粗体字重一致，斜体略窄偏保守）。2026-11-16 capo×小节号残类新增。
-  static double textInkWidth(String s, double fontSize) =>
-      _measureInk(s, fontSize, false);
+  static double textInkWidth(String s, double fontSize) => _measureSpan(
+      TextSpan(text: s, style: _inkStyle(fontSize, false)),
+      't|$s|$fontSize');
 
   List<MeasureIr> get measures =>
       ir.tracks.isEmpty ? const <MeasureIr>[] : ir.tracks.first.measures;
@@ -219,7 +262,7 @@ class TabLayout {
     var minInk = double.infinity;
     for (final n in m.notes) {
       if (n.beat == minBeat) {
-        minInk = math.min(minInk, notePad + n.beat * bpm - inkHalf(n));
+        minInk = math.min(minInk, notePad + n.beat * bpm - inkHalfOf(n));
       }
     }
     return math.max(0.0, 5.0 - minInk);
@@ -259,6 +302,10 @@ class TabLayout {
   /// 是否真的舒适以渲染终位校验为准。
   late final List<double> _comfyWidths = _computeMinWidths(comfort: true);
 
+  /// 紧凑口径（余量 [comfortMarginCompact]）的舒适需求宽。
+  late final List<double> _comfyWidthsCompact =
+      _computeMinWidths(comfort: true, margin: comfortMarginCompact);
+
   static const _minWidthBase = 72.0; // 无拍差需求小节的基础宽
 
   /// 近似同列余量（px）：任一音中心距另一音标签墨缘至少这么远。
@@ -285,6 +332,10 @@ class TabLayout {
   static double nearColNeed(NoteIr a, NoteIr b) =>
       math.max(inkHalf(a), inkHalf(b)) + nearColMargin;
 
+  /// 实例字号下的近似同列判据（口径同 [nearColNeed]）。
+  double _nearNeed(NoteIr a, NoteIr b) =>
+      math.max(inkHalfOf(a), inkHalfOf(b)) + nearColMargin;
+
   /// 音列间距的舒适标准（2026-12-07 用户反馈：行内音列间距过窄会分辨
   /// 错误——"还是要尽量音列间距要有的"）：相邻两列的数字之间（字边到
   /// 字边）至少留这么多空隙。[nearColNeed] 只是"不混淆"的底线（一位数
@@ -295,6 +346,16 @@ class TabLayout {
   /// m8–m11 四小节一行）。
   static const comfortMargin = 4.0;
 
+  /// 窄宽紧凑排布（2026-12-28 规格）：`maxWidth <= 900`（与全局宽窄
+  /// 断点一致——平板竖屏 / 分屏 / 钉住曲单栏）时舒适余量收到 2.0、宽比
+  /// 上限放宽；不混淆底线（[nearColNeed]）与渲染终位违例口径一分不降。
+  static const comfortMarginCompact = 2.0;
+  static bool isCompact(double maxWidth) => maxWidth <= 900.0;
+  static const _peakCap = 2.4;
+  static const _peakCapCompact = 2.9;
+  static const _ratioLimit = 2.5;
+  static const _ratioLimitCompact = 3.0;
+
   /// 偏挤判定的容差（px）：音对中心距不足 [comfortNeed] − [comfortTolerance]
   /// 才算偏挤——恰好达到标准的音对不因浮点误差被判偏挤（否则缺口为 0，
   /// 加宽也消不掉）。解析层的舒适宽与渲染终位校验用同一个容差，两处
@@ -302,8 +363,13 @@ class TabLayout {
   static const comfortTolerance = 0.5;
 
   /// 舒适列距：两音标签的墨半宽之和 + 余量（字边之间留出余量）。
-  static double comfortNeed(NoteIr a, NoteIr b) =>
-      inkHalf(a) + inkHalf(b) + comfortMargin;
+  static double comfortNeed(NoteIr a, NoteIr b,
+          {double margin = comfortMargin}) =>
+      inkHalf(a) + inkHalf(b) + margin;
+
+  /// 实例字号下的舒适列距（口径同 [comfortNeed]）。
+  double _comfortNeed(NoteIr a, NoteIr b, {double margin = comfortMargin}) =>
+      inkHalfOf(a) + inkHalfOf(b) + margin;
 
   /// 和弦列的加宽（px）：相隔不超过一个 16 分音符的两列，其中一列每多
   /// 一个音，两列的中心距就在 [comfortNeed] 之上再加这么多（最多按 4 个
@@ -328,7 +394,8 @@ class TabLayout {
   /// `<7>`）后 1/16 拍的延续音把整小节撑到 76px/拍（Bluebird 第 17 小节
   /// 只有 6 个音列却宽过相邻的密集小节一倍，用户 2026-12-07 反馈）。
   /// 两个**可见**的音之间仍照常校验——中间夹着延续音时，比较两端。
-  static bool _inkless(NoteIr n) => inkHalf(n) == 0;
+  /// 实例字号下没有数字的音——被隐藏的延音延续音（[tabLabel] 为空）。
+  bool _inklessOf(NoteIr n) => inkHalfOf(n) == 0;
 
   /// 近似同列豁免判定——**唯一口径**（解析初筛 _preWhy / 渲染终位校验
   /// _flowCheck 共用）：亚拍错位（拍差 < 1/16，装饰对 `<12>^2` 等合法
@@ -341,14 +408,14 @@ class TabLayout {
   /// 有效音全是装饰短音才算豁免——组内只要有一个带数字的非短音，它与
   /// 后拍音的对就须满足 nearColNeed（音级口径下该对非豁免）；整组都没有
   /// 数字（隐藏的延音延续音，见 [_inkless]）同样豁免。
-  static bool _beatPairExempt(List<NoteIr> prev, double dBeat, bool an) {
+  bool _beatPairExempt(List<NoteIr> prev, double dBeat, bool an) {
     if (dBeat < 0.25 - 1e-9) return true; // 亚拍错位豁免
     final eff = [for (final n in prev) if (an || !n.grace) n];
     if (eff.isEmpty) return true; // 全 grace 拍
     // 只看有数字的音：没有数字的延续音不参与列距要求，也不该让"全是
     // 装饰短音"的判断不成立（与渲染终位校验的逐音口径一致——那里延续
     // 音直接跳过，短音按自身时值豁免）。
-    final visible = eff.where((n) => !_inkless(n)).toList();
+    final visible = eff.where((n) => !_inklessOf(n)).toList();
     return visible.isEmpty || visible.every((n) => n.duration <= 0.15);
   }
 
@@ -357,7 +424,7 @@ class TabLayout {
   /// 两端的拍对仍须满足 nearColNeed——相邻对全豁免不能让相隔一对漏网
   /// （Flower-openD m13 三连 16 分连跑实证：A~X~B 相邻对全豁免，
   /// A–B 拍差 1/3 却只隔 12.8px）。
-  static int _prevNonExempt(
+  int _prevNonExempt(
       List<double> beats, Map<double, List<NoteIr>> byBeat, int i, bool an) {
     var j = i - 1;
     while (j >= 0 &&
@@ -370,7 +437,8 @@ class TabLayout {
   /// [comfort] = false：不混淆口径（[nearColNeed]，两音取较大的墨半宽
   /// + 余量），并以 [_minWidthBase] 为下限；true：舒适口径（[comfortNeed]，
   /// 两音墨半宽之和 + 余量），不设下限。
-  List<double> _computeMinWidths({required bool comfort}) {
+  List<double> _computeMinWidths(
+      {required bool comfort, double margin = comfortMargin}) {
     final out = <double>[];
     final an = graceAsNormal;
     for (var mi = 0; mi < measures.length; mi++) {
@@ -385,7 +453,7 @@ class TabLayout {
       for (final b in beats) {
         var h = 0.0;
         for (final n in byBeat[b]!) {
-          if (an || !n.grace) h = math.max(h, inkHalf(n));
+          if (an || !n.grace) h = math.max(h, inkHalfOf(n));
         }
         halfOf[b] = h;
       }
@@ -393,7 +461,7 @@ class TabLayout {
       final sizeOf = <double, int>{};
       for (final b in beats) {
         sizeOf[b] = byBeat[b]!
-            .where((n) => (an || !n.grace) && !_inkless(n))
+            .where((n) => (an || !n.grace) && !_inklessOf(n))
             .length;
       }
       var bpmNeed = 0.0; // ≥ need/δ 的最大需求
@@ -408,7 +476,7 @@ class TabLayout {
         final need = comfort
             ? halfOf[beats[j]]! +
                 halfOf[beats[i]]! +
-                comfortMargin -
+                margin -
                 comfortTolerance +
                 _chordExtra(sizeOf[beats[j]]!, sizeOf[beats[i]]!, gap)
             : math.max(halfOf[beats[j]]!, halfOf[beats[i]]!) + nearColMargin;
@@ -436,7 +504,7 @@ class TabLayout {
           minBeat = n.beat;
           half = 0;
         }
-        if (n.beat == minBeat) half = math.max(half, inkHalf(n));
+        if (n.beat == minBeat) half = math.max(half, inkHalfOf(n));
       }
       out.add(math.max(0.0, half - 5));
     }
@@ -458,19 +526,20 @@ class TabLayout {
   /// →"明明可以合并"（用户 2026-11-26 报）。最小宽 = 18/δ × 拍跨度
   /// （δ = 最小非豁免拍差，near-col 同口径豁免：亚拍错位/装饰短音），
   /// 保底后 near-col 自动过，放不下的行是真实物理不足（正确折行）。
-  List<double> rowWidths(List<int> members, double avail) {
+  List<double> rowWidths(List<int> members, double avail,
+      {bool compact = false}) {
     // 首小节最小宽含行首贴线保护占宽（_headExtras）。
     final mins = [
       for (var c = 0; c < members.length; c++)
         _minWidths[members[c]] + (c == 0 ? _headExtras[members[c]] : 0)
     ];
-    return _allocate(members, avail, mins);
+    return _allocate(members, avail, mins, compact: compact);
   }
 
   /// 行宽分配器（给定各小节最小宽）：最小宽保底 + 剩余按拍列数加权 +
   /// 宽比钳制（不削破最小宽）。求解器按违例反馈抬高 mins 反复调用。
-  List<double> _allocate(
-      List<int> members, double avail, List<double> mins) {
+  List<double> _allocate(List<int> members, double avail, List<double> mins,
+      {required bool compact}) {
     final weights = <double>[];
     var sum = 0.0;
     for (final mi in members) {
@@ -479,7 +548,7 @@ class TabLayout {
       // 分到的富余宽度比音列更密的邻小节还多）。
       final beats = {
         for (final n in measures[mi].notes)
-          if (!_inkless(n)) n.beat
+          if (!_inklessOf(n)) n.beat
       }.length;
       final wgt = math.max(2.0, beats.toDouble()); // 基准 2：稀疏小节不挤没
       weights.add(wgt);
@@ -512,7 +581,7 @@ class TabLayout {
     if (members.length >= 2) {
       for (var iter = 0; iter < 16; iter++) {
         final mn = widths.reduce(math.min);
-        final cap = 2.4 * mn;
+        final cap = (compact ? _peakCapCompact : _peakCap) * mn;
         final clamped = <int>{};
         var excess = 0.0;
         for (var i = 0; i < widths.length; i++) {
@@ -539,8 +608,9 @@ class TabLayout {
     return widths;
   }
 
-  bool rowOverfull(List<int> members, List<double> widths) =>
-      rowOverfullWhy(members, widths) != null;
+  bool rowOverfull(List<int> members, List<double> widths,
+          {bool compact = false}) =>
+      rowOverfullWhy(members, widths, compact: compact) != null;
 
   /// rowOverfull 的原因分解变体（2026-11-27 折行普适性诊断）：null =
   /// 该行放得下；非 null = 首个命中的违例原因短码。与 rowOverfull
@@ -552,8 +622,10 @@ class TabLayout {
   /// 手写模拟与渲染的偏差（行首贴线只移首组、挂靠让位波及、deco
   /// 左槽、左推级联）不再漏进行——合并后非豁免近似同列 244→688 实证。
   @visibleForTesting
-  String? rowOverfullWhy(List<int> members, List<double> widths) =>
-      _preWhy(members, widths) ?? _flowCheck(members, widths).why;
+  String? rowOverfullWhy(List<int> members, List<double> widths,
+          {bool compact = false}) =>
+      _preWhy(members, widths, compact: compact) ??
+      _flowCheck(members, widths, compact: compact).why;
 
   /// 渲染终位校验（2026-11-27）：调用渲染 paint **同一个** buildRowFlow
   /// 预测候选行的排布终位，在终位上校验铁律。返回首个违例原因、违例
@@ -568,7 +640,7 @@ class TabLayout {
   ///                 短音/没有数字的音）
   ({String? why, Set<int> bad, Map<int, double> need, Set<int> tight,
       Map<int, double> tightNeed}) _flowCheck(
-      List<int> members, List<double> widths) {
+      List<int> members, List<double> widths, {required bool compact}) {
     final xOf = <int, double>{};
     final wOf = <int, double>{};
     var acc = leftPad;
@@ -595,7 +667,7 @@ class TabLayout {
         measureWidth: (mi) => wOf[mi]!,
         noteX: beatX,
         stringY: (_) => 0,
-        inkHalf: inkHalf);
+        inkHalf: inkHalfOf);
     String? why;
     final bad = <int>{};
     final need = <int, double>{};
@@ -617,7 +689,7 @@ class TabLayout {
         final b = flow[j];
         if (a.note.string != b.note.string) continue;
         final overlap =
-            inkHalf(a.note) + inkHalf(b.note) - 1.0 - (a.x - b.x).abs();
+            inkHalfOf(a.note) + inkHalfOf(b.note) - 1.0 - (a.x - b.x).abs();
         if (overlap > 0) {
           flag(a.mIdx == b.mIdx ? a.mIdx : b.mIdx, 'flow-ink', overlap);
         }
@@ -630,7 +702,7 @@ class TabLayout {
     final groupSize = <int, Map<double, int>>{};
     for (final f in flow) {
       (byM[f.mIdx] ??= []).add(f);
-      if ((an || !f.note.grace) && !_inkless(f.note)) {
+      if ((an || !f.note.grace) && !_inklessOf(f.note)) {
         final sizes = groupSize[f.mIdx] ??= {};
         sizes[f.note.beat] = (sizes[f.note.beat] ?? 0) + 1;
       }
@@ -657,17 +729,18 @@ class TabLayout {
           final late = db > 0 ? q : p;
           final early = db > 0 ? p : q;
           if (nearColExempt(early.note, late.note)) continue;
-          if (_inkless(p.note) || _inkless(q.note)) continue; // 没有数字的音不参与
+          if (_inklessOf(p.note) || _inklessOf(q.note)) continue; // 没有数字的音不参与
           if (q.x - p.x > _nearReach) break; // 再往左都够不着
           final span = late.x - early.x; // 晚拍 − 早拍
-          final need = nearColNeed(p.note, q.note);
+          final need = _nearNeed(p.note, q.note);
           if (span >= need) {
             // 合法。再看舒适：字边空隙不足的记为"偏挤"——不是违例，只
             // 供行宽分配（先分富余宽度）与折行（仍偏挤则减少小节数）用。
             // 留 [comfortTolerance] 容差：恰好达到标准的音对不因浮点
             // 误差被判偏挤。
             final sizes = groupSize[e.key] ?? const <double, int>{};
-            final comfort = comfortNeed(p.note, q.note) -
+            final comfort = _comfortNeed(p.note, q.note,
+                    margin: compact ? comfortMarginCompact : comfortMargin) -
                 comfortTolerance +
                 _chordExtra(sizes[p.note.beat] ?? 1, sizes[q.note.beat] ?? 1,
                     db.abs());
@@ -720,17 +793,19 @@ class TabLayout {
   /// 不够则仍按合法排布返回，但 `comfort` 为假——调用方据此决定是否
   /// 还能减少小节数。
   ({List<double> widths, String? why, bool comfort}) _solveRow(
-      List<int> members, double avail) {
-    final key = '${members.join(',')}|${avail.toStringAsFixed(1)}';
+      List<int> members, double avail, bool compact) {
+    final key = '${members.join(',')}|${avail.toStringAsFixed(1)}|$compact';
     return _solveCache.putIfAbsent(
-        key, () => _solveRowUncached(members, avail));
+        key, () => _solveRowUncached(members, avail, compact));
   }
 
-  /// 求解器测试入口（折行诊断探针用；生产走 _layoutFor）。
+  /// 求解器测试入口（折行诊断探针用；生产走 _layoutFor）。[compact] 省略
+  /// 时按 [maxWidth] 判定；传 false 可在窄宽下验证桌面口径。
   @visibleForTesting
   ({List<double> widths, String? why, bool comfort}) solveRowForTest(
-          List<int> members, double maxWidth) =>
-      _solveRow(members, maxWidth - leftPad * 2);
+          List<int> members, double maxWidth, {bool? compact}) =>
+      _solveRow(members, maxWidth - leftPad * 2,
+          compact ?? isCompact(maxWidth));
 
   /// 诊断入口（折行探针用）：小节解析最小宽 / 行首贴线占宽。
   @visibleForTesting
@@ -739,27 +814,29 @@ class TabLayout {
 
   /// 诊断入口：小节按线性拍位算出的舒适宽（不含行首贴线占宽）。
   @visibleForTesting
-  double comfyWidthForTest(int mi) => _comfyWidths[mi];
+  double comfyWidthForTest(int mi, {bool compact = false}) =>
+      (compact ? _comfyWidthsCompact : _comfyWidths)[mi];
 
   /// 诊断入口（折行探针用）：候选行在给定行宽下的渲染终位校验明细。
   @visibleForTesting
   ({String? why, Set<int> bad, Map<int, double> need, Set<int> tight,
       Map<int, double> tightNeed}) flowCheckForTest(
-          List<int> members, List<double> widths) =>
-      _flowCheck(members, widths);
+          List<int> members, List<double> widths, {bool compact = false}) =>
+      _flowCheck(members, widths, compact: compact);
 
   /// 合法求解：从各小节最小宽 [mins]（会被就地抬高）出发分配行宽，按
   /// 渲染终位校验的违例缺口加宽重试。返回最终行宽与拒因（null = 合法）；
   /// 并带出最后一次校验里"偏挤"的小节及其所需小节宽（省得调用方再校验）。
   ({List<double> widths, String? why, Set<int> tight, Map<int, double> tightNeed})
-      _legalWidths(List<int> members, double avail, List<double> mins) {
-    var widths = _allocate(members, avail, mins);
+      _legalWidths(
+          List<int> members, double avail, List<double> mins, bool compact) {
+    var widths = _allocate(members, avail, mins, compact: compact);
     for (var attempt = 0; attempt < 10; attempt++) {
-      final sim = _preWhy(members, widths);
+      final sim = _preWhy(members, widths, compact: compact);
       if (sim != null) {
         return (widths: widths, why: sim, tight: const {}, tightNeed: const {});
       }
-      final fc = _flowCheck(members, widths);
+      final fc = _flowCheck(members, widths, compact: compact);
       if (fc.why == null || fc.bad.isEmpty) {
         return (
           widths: widths,
@@ -785,9 +862,9 @@ class TabLayout {
           tightNeed: fc.tightNeed,
         );
       }
-      widths = _allocate(members, avail, mins);
+      widths = _allocate(members, avail, mins, compact: compact);
     }
-    final last = _flowCheck(members, widths);
+    final last = _flowCheck(members, widths, compact: compact);
     return (
       widths: widths,
       why: last.why ?? 'flow',
@@ -799,26 +876,27 @@ class TabLayout {
   /// 候选行各小节舒适需求宽之和。超过行宽 = 行宽不够让每个小节都达到
   /// 音列间距的舒适标准。行首贴线保护的占宽只在该小节首音在第 0 拍时
   /// 才计入：首音在后面的拍上时离左竖线已经足够远，这段占宽并不发生。
-  double _comfySum(List<int> members) {
+  double _comfySum(List<int> members, bool compact) {
+    final widths = compact ? _comfyWidthsCompact : _comfyWidths;
     var sum = 0.0;
     var minBeat = double.infinity;
     for (final n in measures[members.first].notes) {
       if (n.beat < minBeat) minBeat = n.beat;
     }
     for (final mi in members) {
-      sum += _comfyWidths[mi];
+      sum += widths[mi];
     }
     return minBeat == 0 ? sum + _headExtras[members.first] : sum;
   }
 
   ({List<double> widths, String? why, bool comfort}) _solveRowUncached(
-      List<int> members, double avail) {
+      List<int> members, double avail, bool compact) {
     final mins = [
       for (var c = 0; c < members.length; c++)
         _minWidths[members[c]] + (c == 0 ? _headExtras[members[c]] : 0)
     ];
     double sumOf(List<double> v) => v.fold(0.0, (a, b) => a + b);
-    var last = _legalWidths(members, avail, [...mins]);
+    var last = _legalWidths(members, avail, [...mins], compact);
     // 偏挤小节最少的一次合法分配。给一个偏挤小节加宽会挤掉其他小节的
     // 富余宽度，可能让原本舒适的小节变偏挤——那样的分配不取代前一次。
     var legal = last;
@@ -845,7 +923,7 @@ class TabLayout {
         grew = true;
       }
       if (!grew) break;
-      last = _legalWidths(members, avail, [...mins]);
+      last = _legalWidths(members, avail, [...mins], compact);
       if (last.why == null && last.tight.length < legal.tight.length) {
         legal = last;
       }
@@ -875,7 +953,8 @@ class TabLayout {
   /// （chain-overlap / overflow / grace-tight）是其近似版——漏掉行首
   /// 贴线只移首组、挂靠让位波及、deco 左槽、左推级联，行越紧偏差越大
   /// （2026-11-27 撤除：初筛用近似、真判用精确，两层口径不再并存）。
-  String? _preWhy(List<int> members, List<double> widths) {
+  String? _preWhy(List<int> members, List<double> widths,
+      {required bool compact}) {
     final an = graceAsNormal;
     var accX = leftPad;
     for (var c = 0; c < members.length; c++) {
@@ -910,13 +989,13 @@ class TabLayout {
         for (var j = i - 1; j >= 0; j--) {
           final p = beatXs[j];
           if (q.beat == p.beat) continue;
-          if (_inkless(p) || _inkless(q)) continue; // 没有数字的音不参与
+          if (_inklessOf(p) || _inklessOf(q)) continue; // 没有数字的音不参与
           // 豁免按拍序判（口径与 _flowCheck 一致）。
           final early = p.beat < q.beat ? p : q;
           final late = p.beat < q.beat ? q : p;
           if (nearColExempt(early, late)) continue;
           if (nxOf[q]! - nxOf[p]! > _nearReach) break;
-          if (nxOf[q]! - nxOf[p]! < nearColNeed(p, q)) return 'near-col';
+          if (nxOf[q]! - nxOf[p]! < _nearNeed(p, q)) return 'near-col';
         }
       }
     }
@@ -926,7 +1005,10 @@ class TabLayout {
     if (members.length >= 2) {
       final wMin = widths.reduce(math.min);
       final wMax = widths.reduce(math.max);
-      if (wMax / math.max(wMin, 1) > 2.5) return 'ratio';
+      if (wMax / math.max(wMin, 1) >
+          (compact ? _ratioLimitCompact : _ratioLimit)) {
+        return 'ratio';
+      }
     }
     return null;
   }
@@ -938,7 +1020,10 @@ class TabLayout {
   bool hasOverfullMeasure(double maxWidth) {
     final l = _layoutFor(maxWidth);
     for (var r = 0; r < l.rows.length; r++) {
-      if (rowOverfull(l.rows[r], l.rowWidthsList[r])) return true;
+      if (rowOverfull(l.rows[r], l.rowWidthsList[r],
+          compact: isCompact(maxWidth))) {
+        return true;
+      }
       // （2026-11-27 撤除"含 grace 行即豁免"：原理由是布局层预测不了
       // grace 挂靠终位——现在折行判定与 paint 共用 buildRowFlow，预测
       // 即渲染；全库扫描实证该条也从未单独生效过——仅因 grace 被豁免
@@ -961,6 +1046,7 @@ class TabLayout {
       final measures =
           ir.tracks.isEmpty ? const <MeasureIr>[] : ir.tracks.first.measures;
       final avail = maxWidth - leftPad * 2;
+      final compact = isCompact(maxWidth);
 
       final rows = <List<int>>[];
       final rowWidthsList = <List<double>>[];
@@ -971,7 +1057,7 @@ class TabLayout {
         if (cur.isEmpty) return;
         rows.add(cur);
         // 强制行（单小节仍违例）取求解器最后一次分配——诚实反映缺口。
-        rowWidthsList.add(_solveRow(cur, avail).widths);
+        rowWidthsList.add(_solveRow(cur, avail, compact).widths);
         cur = <int>[];
         maxBarInCur = 0;
       }
@@ -1006,11 +1092,11 @@ class TabLayout {
           // "放不下"与"音列间距不够"的结果都是换行。后者只需把各小节
           // 的舒适宽加起来与行宽比较（解析层已算好），行宽明显不够分
           // 时不必再做渲染终位校验——密集谱的大部分候选行属于这一种。
-          if (!fold && cur.length >= 2 && _comfySum(candidate) > avail) {
+          if (!fold && cur.length >= 2 && _comfySum(candidate, compact) > avail) {
             fold = true;
           }
           if (!fold) {
-            final trial = _solveRow(candidate, avail);
+            final trial = _solveRow(candidate, avail, compact);
             // 合法但偏挤：当前行只有 1 小节时照常并入——每行最少 2 小节
             // 优先，此时尽力而为（2026-12-07 用户反馈："每小节音都不少
             // 还是强行 5 小节，导致每小节音列间距过窄"）。
@@ -1031,9 +1117,11 @@ class TabLayout {
 
   /// 行内小节宽列表（测试辅助；生产走 measureWidthAt/rowOverfull 内部）。
   @visibleForTesting
-  List<double> rowWidthsForTest(List<int> members, double maxWidth) {
+  List<double> rowWidthsForTest(List<int> members, double maxWidth,
+      {bool? compact}) {
     final avail = maxWidth - leftPad * 2;
-    return rowWidths(members, avail);
+    return rowWidths(members, avail,
+        compact: compact ?? isCompact(maxWidth));
   }
 
   /// 谱面排版宽度上限（2026-11-09 制谱基准 对照：宽屏下行宽随容器铺满导致

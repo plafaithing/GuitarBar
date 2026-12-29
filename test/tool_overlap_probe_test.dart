@@ -73,7 +73,7 @@ void main() {
     var exempted = 0;
     var exemptedPairs = 0;
     var skipped = 0;
-    const widths = [786.0, 900.0, 1100.0, 1300.0];
+    const widths = [725.0, 786.0, 900.0, 1100.0, 1300.0];
     for (final f in files) {
       final Uint8List bytes;
       try {
@@ -95,9 +95,9 @@ void main() {
         skipped++; // 坏文件跳过（与导入行为一致：报错不崩）
         continue;
       }
-      final layout = TabLayout(ir);
-
       for (final w in widths) {
+        // 排版与 TabView 同源：字号按宽度取（<= 760 用 13px）。
+        final layout = TabLayout(ir, fontSize: TabLayout.fontSizeFor(w));
         // 谱面全高（长谱全部行入帧；sizeFor 按行数算高）。
         final contentH = layout.sizeFor(w).height;
         final h = contentH < 2400.0 ? 2400.0 : contentH + 100;
@@ -124,7 +124,8 @@ void main() {
         // 合并。残余不判罚类（度量口径，tool_diag_colcount 量化）：
         // 宽标签跨弦咬合（`<12>` 级联形态，用户验收接受）与装饰槽位
         // 倒置（渲染层设计豁免）——app 曲库均 0 或接受值。
-        final beatCols = findBeatColumnViolations(TabViewDebug.lastFlow);
+        final beatCols = findBeatColumnViolations(TabViewDebug.lastFlow,
+            inkHalf: layout.inkHalfOf);
         // 结构性豁免（与全量探针同口径，规则 22）：折行被迫压缩的超宽
         // 行 + 白名单谱（雷区谱集含已知排布极限谱）。
         if (found.isNotEmpty &&

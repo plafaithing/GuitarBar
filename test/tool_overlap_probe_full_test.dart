@@ -54,7 +54,7 @@ void _probeBucket(int bucket, List<File> allFiles) {
     var exempted = 0;
     var exemptedPairs = 0;
     var skipped = 0;
-    const widths = [786.0, 900.0, 1100.0, 1300.0];
+    const widths = [725.0, 786.0, 900.0, 1100.0, 1300.0];
     for (final f in files) {
       final Uint8List bytes;
       try {
@@ -68,8 +68,9 @@ void _probeBucket(int bucket, List<File> allFiles) {
         skipped++; // 坏文件/不支持版本跳过（与导入行为一致）
         continue;
       }
-      final layout = TabLayout(ir);
       for (final w in widths) {
+        // 排版与 TabView 同源：字号按宽度取（<= 760 用 13px）。
+        final layout = TabLayout(ir, fontSize: TabLayout.fontSizeFor(w));
         final contentH = layout.sizeFor(w).height;
         final h = contentH < 2400.0 ? 2400.0 : contentH + 100;
         tester.view.physicalSize = Size(w, h);

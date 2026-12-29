@@ -77,7 +77,8 @@ class _TabViewState extends State<TabView> {
     if (_layoutCache == null ||
         _layoutCacheW != w ||
         !identical(_layoutCacheIr, widget.ir)) {
-      _layoutCache = TabLayout(widget.ir);
+      _layoutCache = TabLayout(widget.ir,
+          fontSize: TabLayout.fontSizeFor(w));
       _layoutCacheW = w;
       _layoutCacheIr = widget.ir;
     }
@@ -504,7 +505,7 @@ class _ScorePainter extends CustomPainter {
         measureWidth: (mi) => layout.measureWidthAt(mi, layoutWidth),
         noteX: (mi, beat) => layout.noteX(mi, beat, layoutWidth),
         stringY: (s) => layout.stringY(s, r),
-        inkHalf: TabLayout.inkHalf,
+        inkHalf: layout.inkHalfOf,
       );
       // 【撤】时序保趟（2026-11-18 四版试错定论：7030/972/896/163——
       // 波及/钳界各引入新形态，三难[时序单调+墨净空+窄行容量]非趟式
@@ -570,15 +571,16 @@ class _ScorePainter extends CustomPainter {
         // ghost（AntiAccent）：
         // tie
         // 击勾
-        final String label;
-        // label 构造唯一事实源 = TabLayout.tabLabel（与 inkHalf 共用，
-        // 口径漂移即重叠——2026-11-16 探针实证教训）。泛音尖括号 `<12>`
-        // 为 制谱基准 同款（2026-11-08 截图对照）。
-        label = TabLayout.tabLabel(n);
+        // label 构造唯一事实源 = TabLayout.tabLabel + tabTextSpan（与
+        // inkHalf 共用，口径漂移即重叠——2026-11-16 探针实证教训）。
+        final label = TabLayout.tabLabel(n);
         if (label.isNotEmpty) {
-          _text(canvas, label, Offset(fl.x, fl.y),
+          _noteLabel(
+              canvas,
+              n,
+              Offset(fl.x, fl.y),
               TextStyle(
-                  fontSize: n.grace ? 10 : 14,
+                  fontSize: n.grace ? layout.graceFontSize : layout.fontSize,
                   fontStyle: n.grace ? FontStyle.italic : FontStyle.normal,
                   fontWeight: n.grace ? FontWeight.w500 : FontWeight.w600,
                   color: fretText,
@@ -1279,10 +1281,11 @@ class _ScorePainter extends CustomPainter {
   /// （浅暗两套色板各
   ///
   /// label 墨半宽（拥挤阈/H P 字母避让/tap 弧锚点共用）——单一来源
-  /// TabLayout.inkHalf（一位数 8/两位数 16 墨/幽灵 21/泛音 20）。
-  static double _labelHalfWidth(NoteIr n) => TabLayout.inkHalf(n);
+  /// 本排版的 TabLayout.inkHalfOf（按本排版字号）。
+  double _labelHalfWidth(NoteIr n) => layout.inkHalfOf(n);
 
   static final Map<String, TextPainter> _textCache = {};
+  static final Map<String, TextPainter> _noteLabelCache = {};
 
   static TextPainter _cachedText(String s, TextStyle style) {
     final key = '$s|${style.fontSize}|${style.fontWeight}|'
@@ -1499,6 +1502,23 @@ class _ScorePainter extends CustomPainter {
     }
     TabViewDebug.lastPaintedTexts
         .add(TabPaintedText(sign, c.dx, c.dy, halfW, halfH));
+  }
+
+  /// 音符标签：与 TabLayout.inkHalf 共用同一个 tabTextSpan（单源——泛音
+  /// 括号分体后，测宽与绘制必须是同一个 TextSpan）。
+  void _noteLabel(Canvas canvas, NoteIr n, Offset at, TextStyle style) {
+    final label = TabLayout.tabLabel(n);
+    final key = '$label|${style.fontSize}|${style.fontWeight}|'
+        '${style.fontStyle}|${style.color?.toARGB32()}';
+    final tp = _noteLabelCache.putIfAbsent(
+        key,
+        () => TextPainter(
+              text: TabLayout.tabTextSpan(n, style),
+              textDirection: TextDirection.ltr,
+            )..layout());
+    TabViewDebug.lastPaintedTexts.add(TabPaintedText(
+        label, at.dx, at.dy, tp.width / 2, (style.fontSize ?? 14) * 0.36));
+    tp.paint(canvas, at - Offset(tp.width / 2, tp.height / 2));
   }
 
   void _text(Canvas canvas, String s, Offset at, TextStyle style) {
