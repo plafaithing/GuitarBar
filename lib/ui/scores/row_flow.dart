@@ -9,6 +9,10 @@ class RowFlowNote {
   final NoteIr note;
   double x;
   final double y;
+
+  /// 本小节"小节线保护"整小节右移量（0 = 未移）。整小节同量右移不占
+  /// 小节宽度，折行判定算"早拍音右移量"时要扣掉它。
+  double mShift = 0;
 }
 
 /// 行内音流排布（2026-11-27 抽取）：dup 错开 → 反复符号间距 → 行首贴线
@@ -528,6 +532,46 @@ List<RowFlowNote> buildRowFlow({
       final dist = (f.x - p.x).abs();
       if (dist >= gap) continue;
       shiftGroupLeft(crowdGroups[pk]!, gap - dist);
+    }
+  }
+  // 小节线保护（2026-12-29）：每个小节的标签墨缘距两侧竖线 ≥5px。拍位
+  // 从左线内 notePad（10px）起算，只够一位数；宽标签（`‹12›` 墨半 ~12）
+  // 落在拍首时墨缘会压到左竖线。整小节内容右移到左墨缘距线 ≥5px——
+  // **不压缩拍距**（小节内各音同量右移，间距与连线不变）。右移量取三个
+  // 上限的最小值，放不下就右移多少算多少：
+  //   ① 右墨缘距右线 ≥5px；② 有数字的音中心仍在右界内 12px（拥挤趟的界）；
+  //   ③ repeatEnd 小节保留 18px 净空（反复记号趟的口径 x+8 ≤ 右线−18）。
+  // 右侧标注（L.R./P.M./tr/技法字母）由 tab_view 绘制时自己收在右竖线内。
+  // 放在最后：拥挤链与左推趟的**小节内**结果原样保留，不参与它们的判定。
+  // 跨小节：右移后本小节右墨缘 ≤ 右线 −5px，邻小节左墨缘 ≥ 左线 +10 −
+  // 首音墨半，间隙 ≥ 15 − 墨半（现有最宽标签 12.65 → ≥2.3px，叠印判据 1px）。
+  for (final mi in row) {
+    var left = double.infinity;
+    var right = -double.infinity;
+    var maxX = -double.infinity;
+    var maxXAll = -double.infinity;
+    final g = <RowFlowNote>[];
+    for (final f in flow) {
+      if (f.mIdx != mi) continue;
+      g.add(f);
+      maxXAll = math.max(maxXAll, f.x);
+      final h = inkHalf(f.note);
+      if (h <= 0) continue; // 没有数字的延音延续音不画，不占墨位
+      left = math.min(left, f.x - h);
+      right = math.max(right, f.x + h);
+      maxX = math.max(maxX, f.x);
+    }
+    if (g.isEmpty || left == double.infinity) continue;
+    final mx = measureX(mi);
+    final mr = mx + measureWidth(mi);
+    var limit = math.min(mr - 5 - right, mr - 12 - maxX);
+    if (measures[mi].repeatEnd) limit = math.min(limit, mr - 26 - maxXAll);
+    final shift = math.min(mx + 5 - left, limit);
+    if (shift > 0) {
+      for (final f in g) {
+        f.x += shift;
+        f.mShift = shift;
+      }
     }
   }
   return flow;

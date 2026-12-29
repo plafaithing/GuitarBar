@@ -555,7 +555,7 @@ class _ScorePainter extends CustomPainter {
       _paintMarks(canvas, flow, rowTop, rowBottom, layoutWidth);
       // 探针音流镜像（残类定位用；纯记录，生产零行为差异）。
       TabViewDebug.lastFlow
-          .addAll(flow.map((f) => TabFlowDebug(f.mIdx, f.note, f.x, f.y)));
+          .addAll(flow.map((f) => TabFlowDebug(f.mIdx, f.note, f.x, f.y, f.mShift)));
       // 文字层（
       // T 椭圆同拍去重状态（和弦 tap 群一个 T）+ 相邻拍合并游标。
       final tapTDrawn = <String>{};
@@ -671,8 +671,11 @@ class _ScorePainter extends CustomPainter {
           canvas.drawCircle(
               Offset(fl.x + dotDx, fl.y - 12), 2, Paint()..color = fretText);
         }
+        // 标注不越过本小节右竖线（小节归属铁律）：贴右线时往左收。
+        final noteMr = layout.measureX(fl.mIdx, layoutWidth) +
+            layout.measureWidthAt(fl.mIdx, layoutWidth);
         if (n.trill) {
-          _text(canvas, 'tr', Offset(fl.x + 10, fl.y - 8),
+          _text(canvas, 'tr', Offset(math.min(fl.x + 10, noteMr - 7), fl.y - 8),
               TextStyle(
                   fontSize: 9,
                   fontStyle: FontStyle.italic,
@@ -680,7 +683,7 @@ class _ScorePainter extends CustomPainter {
         }
         final tech = n.technique;
         if (tech != null && tech != 'x' && tech != 'H') {
-          _text(canvas, tech, Offset(fl.x + 9, fl.y - 8),
+          _text(canvas, tech, Offset(math.min(fl.x + 9, noteMr - 6), fl.y - 8),
               TextStyle(fontSize: 9, color: pageNum));
         }
       }
@@ -711,6 +714,15 @@ class _ScorePainter extends CustomPainter {
   /// - 定滑
   /// - 延音 L.R. / 闷音 P.M.
   ///   走查
+  /// L.R./P.M. 段头标签的中心 x：默认在音右侧 16px；贴近本小节右竖线时
+  /// 往左收，右缘（半宽 18）不出右竖线——小节归属铁律。避让判定
+  /// （bandLabelXs）与绘制共用这一个口径。
+  double _bandLabelX(RowFlowNote f, double rowWidth) => math.min(
+      f.x + 16,
+      layout.measureX(f.mIdx, rowWidth) +
+          layout.measureWidthAt(f.mIdx, rowWidth) -
+          20);
+
   void _paintMarks(Canvas canvas, List<RowFlowNote> flow, double rowTop,
       double rowBottom, double rowWidth) {
     // rowWidth = 排版宽 layoutWidth（dsh 复测 P1 整改 2026-11-11：此前传
@@ -748,10 +760,10 @@ class _ScorePainter extends CustomPainter {
       final fn = flow[i];
       final prevSame = i > 0 ? _prevSameString(flow, i) : null;
       if (fn.note.letRing && prevSame?.note.letRing != true) {
-        bandLabelXs.add(fn.x + 16);
+        bandLabelXs.add(_bandLabelX(fn, rowWidth));
       }
       if (fn.note.palmMute && (i == 0 || !flow[i - 1].note.palmMute)) {
-        bandLabelXs.add(fn.x + 16);
+        bandLabelXs.add(_bandLabelX(fn, rowWidth));
       }
       if (fn.note.accent && fn.y <= rowTop + 1) {
         rowTopAccentXs.add(fn.x);
@@ -1201,10 +1213,16 @@ class _ScorePainter extends CustomPainter {
           // 文字避让（重叠探针实证：'L.R.' 实测 halfW=18 @fs9——相邻
           // 段 30px 间距也互撞）：与已画标签中心距 <38px 则跳过文字
           // ——虚线仍画（段线是主标记，标签只是注记）。
-          final lrCx = f.x + 16;
+          // 标签不越过本小节右竖线（小节归属铁律）：贴右线时往左收。
+          final lrCx = _bandLabelX(f, rowWidth);
           final lrCollide = bandPaintedXs.any((px) => (px - lrCx).abs() < 38) ||
               rowTopAccentXs.any((ax) => (ax - lrCx).abs() < 4.2 + 18) ||
-              rowTopStaccatoXs.any((ax) => (ax - lrCx).abs() < 2.0 + 18);
+              rowTopStaccatoXs.any((ax) => (ax - lrCx).abs() < 2.0 + 18) ||
+              // 往左收后可能压到已画的击勾弦字母 / "sl"：撞则不画文字，
+              // 虚线仍画（2026-12-29 全量探针 情非得以.gp4 实证）。
+              paintedLetters.any((p) =>
+                  (p.x - lrCx).abs() < 4.5 + 18 &&
+                  (p.y - (rowTop - 15)).abs() < 3.6 + 3.2);
           if (!lrCollide) {
             bandPaintedXs.add(lrCx);
             _text(canvas, 'L.R.', Offset(lrCx, rowTop - 15),
@@ -1228,10 +1246,13 @@ class _ScorePainter extends CustomPainter {
           // L.R.（与 L.R./其他 P.M. 标签共用带，相撞跳过）。
           _dashed(canvas, Offset(f.x + 4, rowTop - 11),
               Offset(segEnd.clamp(f.x + 4, endX), rowTop - 11));
-          final pmCx = f.x + 16;
+          final pmCx = _bandLabelX(f, rowWidth);
           final pmCollide = bandPaintedXs.any((px) => (px - pmCx).abs() < 38) ||
               rowTopAccentXs.any((ax) => (ax - pmCx).abs() < 4.2 + 18) ||
-              rowTopStaccatoXs.any((ax) => (ax - pmCx).abs() < 2.0 + 18);
+              rowTopStaccatoXs.any((ax) => (ax - pmCx).abs() < 2.0 + 18) ||
+              paintedLetters.any((p) =>
+                  (p.x - pmCx).abs() < 4.5 + 18 &&
+                  (p.y - (rowTop - 15)).abs() < 3.6 + 3.2);
           if (!pmCollide) {
             bandPaintedXs.add(pmCx);
             _text(canvas, 'P.M.', Offset(pmCx, rowTop - 15),
@@ -1593,13 +1614,16 @@ class TabViewDebug {
   static List<TabFlowDebug> lastFlow = <TabFlowDebug>[];
 }
 
-/// 探针捕获的单条音流元素（mIdx/终位 x,y/音符引用）。
+/// 探针捕获的单条音流元素（mIdx/终位 x,y/音符引用/整小节右移量）。
 class TabFlowDebug {
-  TabFlowDebug(this.mIdx, this.note, this.x, this.y);
+  TabFlowDebug(this.mIdx, this.note, this.x, this.y, this.mShift);
   final int mIdx;
   final NoteIr note;
   final double x;
   final double y;
+
+  /// 本小节"小节线保护"整小节右移量（0 = 未移）。
+  final double mShift;
 }
 
 /// 探针捕获的单条文字墨盒。
@@ -1741,11 +1765,21 @@ class _PlayheadPainter extends CustomPainter {
     if (!found) return;
     //
     // 音
+    // 整小节右移（小节线保护）要跟上：播放头按线性拍位走，被保护的小节
+    // 音整体右移了 mShift（lastFlow 里任一音的记录；谱面未画帧时为 0）。
+    var mShift = 0.0;
+    for (final f in TabViewDebug.lastFlow) {
+      if (f.mIdx == measure) {
+        mShift = f.mShift;
+        break;
+      }
+    }
     final x = xOff +
         layout.noteX(
             measure.clamp(0, rows.last.last),
             inMeasure,
-            lw);
+            lw) +
+        mShift;
     final y0 = layout.stringY(1, row) - 10;
     final y1 = layout.stringY(6, row) + 10;
     canvas.drawLine(Offset(x, y0), Offset(x, y1),

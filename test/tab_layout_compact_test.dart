@@ -137,7 +137,7 @@ ScoreIr lsaLike() {
 void main() {
   setUpAll(loadScoreFonts);
 
-  test('泛音括号分体：括号 0.72 倍字号常规字重，品数数字不缩', () {
+  test('泛音括号分体：括号 0.78 倍字号半粗字重，品数数字不缩', () {
     const base = TextStyle(fontSize: 14, fontWeight: FontWeight.w600);
     final span = TabLayout.tabTextSpan(h(0, 1, fret: 12), base) as TextSpan;
     expect(span.children, hasLength(3));
@@ -146,13 +146,13 @@ void main() {
     final right = span.children![2] as TextSpan;
     expect(left.text, '‹');
     expect(right.text, '›');
-    expect(left.style!.fontSize, closeTo(14 * 0.72, 1e-9));
-    expect(left.style!.fontWeight, FontWeight.w400);
-    expect(right.style!.fontSize, closeTo(14 * 0.72, 1e-9));
+    expect(left.style!.fontSize, closeTo(14 * 0.78, 1e-9));
+    expect(left.style!.fontWeight, FontWeight.w600);
+    expect(right.style!.fontSize, closeTo(14 * 0.78, 1e-9));
     expect(mid.text, '12');
     expect(mid.style!.fontSize, 14);
     expect(mid.style!.fontWeight, FontWeight.w600);
-    // 墨宽比整串同字号窄（微软雅黑下 27.6 → 24.2）。
+    // 墨宽比整串同字号窄（微软雅黑 14px 下 27.6 → 约 25.3）。
     expect(TabLayout.inkHalf(h(0, 1, fret: 12)) * 2,
         lessThan(TabLayout.textInkWidth('‹12›', 14)));
     // 非泛音：单段。
@@ -280,19 +280,48 @@ void main() {
     expect(TabLayout.inkHalf(harm), normal.inkHalfOf(harm));
   });
 
-  test('LSA 同结构：725 宽（11 寸竖屏 1.15x）13px 字号，主体段 3 小节一行，零叠字违例', () {
-    // 规格 2.4：maxWidth <= 760 用 13px 字号（可用宽 693px，3 个泛音小节
-    // 放得下）。14px 时这里放不下（带"拍首泛音 + 同弦紧邻音"的小节光
-    // 底线就要约 234px）。
+  test('LSA 同结构：725 宽（11 寸竖屏 1.15x）13px 字号，前两行 3 小节一行，零叠字违例', () {
+    // 规格 2.4：maxWidth <= 760 用 13px 字号（可用宽 693px）。14px 时这里
+    // 放不下（带"拍首泛音 + 同弦紧邻音"的小节光底线就要约 234px）。
+    // 2026-12-29 方案 A（括号 0.78 倍半粗）后第 3 行三个小节需
+    // 258.1 + 220.1 + 239.7 = 717.9px > 693px，物理放不下 → [3,3,2,2]。
     final l = TabLayout(lsaLike(), fontSize: TabLayout.fontSizeFor(725));
-    expect(l.rowsFor(725).map((r) => r.length), [3, 3, 3, 1]);
+    expect(l.rowsFor(725).map((r) => r.length), [3, 3, 2, 2]);
     expect(l.hasOverfullMeasure(725), isFalse);
   });
 
-  test('真实 LSA（应用曲库，存在时）：725 / 890 宽开篇段 3 小节一行，零叠字违例', () {
-    // 开篇"稀疏 + 泛音密集交替"段（m1–m15）稳定 3 小节一行；后面连续
-    // 16 分和弦的密集段按规则仍 2 小节一行（725 宽下 3 小节行由改动前的
-    // 5 行增至 11 行，总行数 48 → 44）。
+  test('边界行保底分配：725 宽第 4–6 小节所需宽度放得下就判舒适', () {
+    // 旧的"逐个抬高 + 余量按权重分"在边界上把邻小节挤成偏挤而放弃（这行
+    // 判偏挤 → 折成 2 小节）。保底分配下 284.2 + 188.0 + 220.1 = 692.3px
+    // ≤ 693px，三个小节都达到舒适标准。
+    final l = TabLayout(lsaLike(), fontSize: TabLayout.fontSizeFor(725));
+    final sol = l.solveRowForTest([3, 4, 5], 725);
+    expect(sol.why, isNull);
+    expect(sol.comfort, isTrue);
+    expect(l.flowCheckForTest([3, 4, 5], sol.widths, compact: true).tight,
+        isEmpty);
+  });
+
+  test('边界行保底分配：首轮就试保底分配（偏挤小节的所需宽度已在保底内）', () {
+    // 行首小节首音在第 0 拍（保底含贴线占宽），偏挤的那一对在后面、所需
+    // 宽度 220.1 低于保底宽度 226.9：只在"所需宽度高于保底"时才试分配的
+    // 话这行永远不会被试到；旧的逐个抬高又把邻小节挤成偏挤，仍判偏挤而折行。
+    final ms = lsaLike().tracks.first.measures;
+    final l = TabLayout(scoreOf([
+      m(0, [h(0, 1), h(2.0, 3), h(2.5, 4), h(3.5, 5)]),
+      m(1, ms[4].notes),
+      m(2, ms[2].notes),
+    ]), fontSize: TabLayout.fontSizeFor(671));
+    final sol = l.solveRowForTest([0, 1, 2], 671);
+    expect(sol.why, isNull);
+    expect(sol.comfort, isTrue);
+    expect(l.rowsFor(671).map((r) => r.length), [3]);
+  });
+
+  test('真实 LSA（应用曲库，存在时）：890 宽开篇段 3 小节一行；725 宽第 3 行物理放不下', () {
+    // 开篇"稀疏 + 泛音密集交替"段：890 宽稳定 3 小节一行；725 宽在 0.78 倍
+    // 半粗括号下第 3 行需 717.9px > 693px，物理放不下（3 小节行 11 → 9，
+    // 总行数 44 → 45）。后面连续 16 分和弦的密集段按规则仍 2 小节一行。
     final f = File(
         r'D:\workplace\code\GuitarBar\build\windows\x64\runner\Release\data\scores\102\source.gpx');
     if (!f.existsSync()) {
@@ -300,11 +329,15 @@ void main() {
       return;
     }
     final ir = parseScore(f.readAsBytesSync(), f.path)!;
-    for (final w in [725.0, 890.0]) {
-      final l = TabLayout(ir, fontSize: TabLayout.fontSizeFor(w));
-      expect(l.rowsFor(w).take(5).map((r) => r.length), [3, 3, 3, 3, 3],
-          reason: 'w=$w');
-      expect(l.hasOverfullMeasure(w), isFalse);
+    final first5 = <double, List<int>>{
+      725.0: [3, 3, 2, 3, 3],
+      890.0: [3, 3, 3, 3, 3],
+    };
+    for (final e in first5.entries) {
+      final l = TabLayout(ir, fontSize: TabLayout.fontSizeFor(e.key));
+      expect(l.rowsFor(e.key).take(5).map((r) => r.length), e.value,
+          reason: 'w=${e.key}');
+      expect(l.hasOverfullMeasure(e.key), isFalse);
     }
   });
 }

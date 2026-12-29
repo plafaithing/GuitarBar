@@ -178,8 +178,9 @@ class TabLayout {
 
   /// 音符标签的 TextSpan（2026-12-28 规格"泛音括号分体瘦身"）：测宽
   /// （[inkHalf]）与绘制（TabView）共用这一个构建逻辑——两处口径漂移即
-  /// 重叠（2026-11-16 探针实证）。泛音 `‹N›`：括号用 0.72 倍字号、常规
-  /// 字重，品数数字保持原字号与字重；其余音符单段。
+  /// 重叠（2026-11-16 探针实证）。泛音 `‹N›`：括号用 0.78 倍字号、半粗
+  /// 字重（2026-12-29 用户定方案 A：0.72 倍常规字重发浅看不清），品数
+  /// 数字保持原字号与字重；其余音符单段。
   static InlineSpan tabTextSpan(NoteIr n, TextStyle base) {
     final s = tabLabel(n);
     final b = base.copyWith(
@@ -189,7 +190,7 @@ class TabLayout {
     // 泛音延续音是裸数字——按 technique 拆会把它们错拆（一位数还会越界）。
     if (s.length >= 3 && s.startsWith('‹') && s.endsWith('›')) {
       final bracket = b.copyWith(
-          fontSize: (b.fontSize ?? 14) * 0.72, fontWeight: FontWeight.w400);
+          fontSize: (b.fontSize ?? 14) * 0.78, fontWeight: FontWeight.w600);
       return TextSpan(children: [
         TextSpan(text: s.substring(0, 1), style: bracket),
         TextSpan(text: s.substring(1, s.length - 1), style: b),
@@ -297,9 +298,9 @@ class TabLayout {
   /// 间距换成舒适口径（[comfortNeed]，即字边之间留出余量），容差与渲染
   /// 终位校验相同。**不设基准下限**：它只表示音列间距的需要——没有
   /// 拍对的小节只有两侧净空，不算"需要更多宽度"。只按线性拍位算，不含
-  /// 反复记号让位、行首贴线保护这类渲染时的小节内位移，所以只用于
-  /// 一处粗判：折行前的快速判断（各小节之和超过行宽就不必校验）。
-  /// 是否真的舒适以渲染终位校验为准。
+  /// 反复记号让位、行首贴线保护这类渲染时的小节内位移，所以只用于两处
+  /// 粗判：折行前的快速判断（各小节之和超过行宽就不必校验）与舒适步①的
+  /// 保底宽度（见 [_solveRowUncached]）。是否真的舒适以渲染终位校验为准。
   late final List<double> _comfyWidths = _computeMinWidths(comfort: true);
 
   /// 紧凑口径（余量 [comfortMarginCompact]）的舒适需求宽。
@@ -327,8 +328,8 @@ class TabLayout {
   /// 放不进一行（用户："m1,m2,m3 不在一行的原因…感觉 m4~m7 可以在一
   /// 行"；月下之恋 m8–m11 同理，四小节一行时十六分间距 12.4px 可接受）。
   /// 按墨宽后：一位数→一位数 ≥8.3px；泛音记号 2026-12-09 起写作
-  /// `‹12›`（墨半 ~13.8），`2`→`‹12›`、`‹12›`→`‹12›` 都是 ≥17.8px
-  ///（写作 `<12>` 时是 24px）。
+  /// `‹12›`（14px 下墨半 ~12.7，括号 0.78 倍半粗），`2`→`‹12›`、
+  /// `‹12›`→`‹12›` 都是 ≥16.7px（写作 `<12>` 时是 24px）。
   static double nearColNeed(NoteIr a, NoteIr b) =>
       math.max(inkHalf(a), inkHalf(b)) + nearColMargin;
 
@@ -698,10 +699,12 @@ class TabLayout {
     // 倒置 + 近似同列（小节内，非 grace 主音按 x 序相邻对）。
     final an = graceAsNormal;
     final byM = <int, List<RowFlowNote>>{};
+    final mShiftOf = <int, double>{};
     // 各小节各拍组有数字的音数（和弦列的加宽用）。
     final groupSize = <int, Map<double, int>>{};
     for (final f in flow) {
       (byM[f.mIdx] ??= []).add(f);
+      mShiftOf[f.mIdx] = f.mShift;
       if ((an || !f.note.grace) && !_inklessOf(f.note)) {
         final sizes = groupSize[f.mIdx] ??= {};
         sizes[f.note.beat] = (sizes[f.note.beat] ?? 0) + 1;
@@ -753,8 +756,10 @@ class TabLayout {
               // ÷ 拍差"折算会严重低估（Bluebird m21：缺口 48，实需
               // 117）。晚拍音被推到右侧的位移不算——小节加宽后它回到
               // 自身线性拍位；被左移的（小节线保护、装饰槽位）要算进去。
-              final shift = math.max(early.x - beatX(e.key, early.note.beat), 0) -
-                  math.min(late.x - beatX(e.key, late.note.beat), 0);
+              // 整小节右移量 ms 不算位移：它不占小节宽度。
+              final ms = mShiftOf[e.key] ?? 0;
+              final shift = math.max(early.x - ms - beatX(e.key, early.note.beat), 0) -
+                  math.min(late.x - ms - beatX(e.key, late.note.beat), 0);
               final want = (comfort + shift) / db.abs() * contentBeatsOf(e.key) +
                   notePad * 2;
               tightNeed[e.key] = math.max(tightNeed[e.key] ?? 0, want);
@@ -900,11 +905,59 @@ class TabLayout {
     // 偏挤小节最少的一次合法分配。给一个偏挤小节加宽会挤掉其他小节的
     // 富余宽度，可能让原本舒适的小节变偏挤——那样的分配不取代前一次。
     var legal = last;
-    // 偏挤的小节逐个抬到校验算出的所需宽度。行宽不够把某个小节抬到位
-    // 时，这一行就不可能让每个小节都舒适：该小节不再尝试，其余偏挤
-    // 小节照常抬（能给多少是多少）。
+    // 舒适步①（2026-12-29 用户定方案 A）：先按各小节各自所需宽度保底分配，
+    // 剩余宽度再按权重分。边界行上"逐个抬高 + 余量按权重分"会把邻小节
+    // 挤成偏挤而放弃（0.78 倍粗括号下 725 宽的 LSA 掉回 2 小节）。所需
+    // 宽度 = max(物理最小宽, 线性舒适宽) + 行首贴线占宽（首音在第 0 拍时）；
+    // 渲染终位校验仍判偏挤的小节再抬到校验算出的所需宽度。总额放不下就
+    // 放弃，仍走下面的逐个抬高。底线（不混淆 / 渲染违例）不在这一步动。
+    if (last.why == null && last.tight.isNotEmpty) {
+      final comfy = compact ? _comfyWidthsCompact : _comfyWidths;
+      var minBeat = double.infinity;
+      for (final n in measures[members.first].notes) {
+        if (n.beat < minBeat) minBeat = n.beat;
+      }
+      var floors = [
+        for (var c = 0; c < members.length; c++)
+          math.max(_minWidths[members[c]], comfy[members[c]]) +
+              (c == 0 && minBeat == 0 ? _headExtras[members[c]] : 0)
+      ];
+      // 每轮把上一轮校验里偏挤的小节抬到校验算出的所需宽度（+1px 逼近
+      // 余量：所需宽度按当前排布估算，抬到位后仍偏挤时下一轮按新排布
+      // 重算），再分配；偏挤小节变少的分配才取代 legal。首轮没有可抬的
+      // 小节、或抬高后放不下时退回初始保底宽度试一次——偏挤小节的所需
+      // 宽度可能已在保底宽度内，不试就永远不会被试到。
+      var cur = last;
+      for (var round = 0; round < 4; round++) {
+        final raised = [...floors];
+        var grew = false;
+        for (final mi in cur.tight) {
+          final c = members.indexOf(mi);
+          final want = (cur.tightNeed[mi] ?? 0) + 1;
+          if (want > raised[c] + 0.01) {
+            raised[c] = want;
+            grew = true;
+          }
+        }
+        if (!grew && round > 0) break;
+        final use =
+            round > 0 || sumOf(raised) <= avail + 0.5 ? raised : floors;
+        if (sumOf(use) > avail + 0.5) break;
+        final trial = _legalWidths(members, avail, [...use], compact);
+        if (trial.why != null) break;
+        cur = trial;
+        if (trial.tight.length < legal.tight.length) legal = trial;
+        if (trial.tight.isEmpty) break;
+        floors = use;
+      }
+    }
+    // 舒适步②：偏挤的小节逐个抬到校验算出的所需宽度（保底分配放不下时
+    // 的尽力而为）。行宽不够把某个小节抬到位时，这一行就不可能让每个
+    // 小节都舒适：该小节不再尝试，其余偏挤小节照常抬（能给多少是多少）。
     final stuck = <int>{};
-    for (var attempt = 0; attempt < 4 && last.why == null; attempt++) {
+    for (var attempt = 0;
+        attempt < 4 && last.why == null && legal.tight.isNotEmpty;
+        attempt++) {
       var budget = avail - sumOf(mins);
       var grew = false;
       for (final mi in last.tight) {
