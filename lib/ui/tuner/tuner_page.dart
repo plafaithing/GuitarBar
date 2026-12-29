@@ -2,10 +2,13 @@ import 'dart:async';
 import 'dart:io' show Platform, Process, ProcessStartMode;
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:provider/provider.dart';
 import 'package:record/record.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../audio/guitar_audition.dart';
 import '../../audio/mic_pitch_stream.dart';
@@ -87,11 +90,17 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   late final GuitarAudition _audition = widget.audition ?? GuitarAudition.I;
   _TunerMode _mode = _TunerMode.guitar;
   int? _lockedString;
+  // 用户希望开着采集（失败/切页不丢）；实际是否在监听看 _sub != null / _micOn。
+  bool _wantMic = false;
   bool _micOn = false;
   StreamSubscription<PitchEstimate?>? _sub;
   // 单例（关机序列引用同一实例）：_mic 字段已移除。
-  // 最近一次麦克风打开错误（诊断行常驻显示，避免 SnackBar 一闪而过）。
+  // 最近一次麦克风打开错误（页面内面板与诊断行共用；成功打开后清掉）。
   String? _lastError;
+  // 最近一次失败是否属于权限被拒（决定引导文案与设置入口）。
+  bool _micPermissionDenied = false;
+  // 设备列表轮询重入保护。
+  bool _refreshingDevices = false;
   // 输入设备（D2）：'' = 系统默认设备；选择持久化到 settings(key: micDeviceId)。
   List<InputDevice> _devices = [];
   String _selectedDeviceId = '';
@@ -209,6 +218,7 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
             }
           });
     } else {
+      _wantMic = true;
       unawaited(_initDevices());
       _devicePollTimer = Timer.periodic(const Duration(seconds: 2), (_) {
         unawaited(_refreshDevices());
@@ -267,9 +277,9 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   /// 按当前页签与用户意愿对齐采集状态（队列里执行，状态取执行时的那一刻）。
   Future<void> _syncMicWithTab() async {
     if (!widget.active) {
-      // 离开页签只停采集，_micOn 保留（记住用户想开着，回来再恢复）。
+      // 离开页签只停采集，_wantMic 保留（记住用户想开着，回来再恢复）。
       if (_sub != null) await _releaseMic();
-    } else if (_micOn && _sub == null) {
+    } else if (_wantMic && _sub == null) {
       await _startMic();
     }
   }
@@ -277,8 +287,9 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   Future<void> _releaseMic() async {
     final sub = _sub;
     _sub = null;
+    _micOn = false;
     // 先退订再停流：停流会关闭音高流触发 onDone，先把监听退掉，
-    // 避免 onDone 把 _micOn 误置为 false（离开页签不算用户关麦）。
+    // 避免 onDone 把状态误置。
     await sub?.cancel();
     try {
       await MicPitchStream.I.stop();
@@ -286,29 +297,60 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     _resetTracking();
   }
 
-  Future<void> _toggleMic() => _enqueueMic(() async {
-        if (_micOn) {
-          _micOn = false;
-          await _releaseMic();
-        } else {
-          await _startMic();
-        }
-        if (mounted) setState(() {});
+  Future<void> _retryMic() => _enqueueMic(() async {
+        if (!mounted || !widget.active) return;
+        _wantMic = true;
+        if (_sub != null) return;
+        await _startMic();
       });
 
-  Future<void> _startMic() async {
-    _micOn = true;
+  /// 权限被拒与设备类失败分开判断（权限类给系统设置引导，设备类给占用提示）。
+  static bool _isPermissionError(Object e) {
+    if (e is StateError) return e.message.contains('权限');
+    if (e is PlatformException) {
+      final text = '${e.code} ${e.message ?? ''}'.toLowerCase();
+      return text.contains('权限') ||
+          text.contains('permission') ||
+          text.contains('denied');
+    }
+    return false;
+  }
+
+  void _setMicFailure(String error, {required bool permission}) {
+    if (!mounted) return;
+    _micOn = false;
+    _lastError = error;
+    _micPermissionDenied = permission;
+    // 失败时不再显示「弹拨任意琴弦开始调音」，避免误导。
+    _showHint.value = false;
+    _hintTimer?.cancel();
+    _hintTimer = null;
+    _resetTracking();
+    if (mounted) setState(() {});
+  }
+
+  void _restartHint() {
+    _showHint.value = true;
+    _hintTimer?.cancel();
+    _hintTimer = Timer(const Duration(seconds: 2), () {
+      _showHint.value = false;
+    });
+  }
+
+  Future<bool> _startMic() async {
+    if (!mounted) return false;
+    if (_sub != null) return true;
     try {
       MicPitchStream.I.currentDeviceName = _deviceDisplayName(_selectedDeviceId);
       final stream = await MicPitchStream.I.start(
           deviceId: _selectedDeviceId.isEmpty ? null : _selectedDeviceId);
       // 等设备打开的这段时间里页面可能已经关掉或切走了：没人再监听这个流，
-      // 当场关掉麦克风（超时后切回页签会按 _micOn 重新打开）。
-      if (!mounted || !widget.active) {
+      // 当场关掉麦克风（回到页签会按 _wantMic 重新打开）。
+      if (!mounted || !widget.active || !_wantMic) {
         try {
           await MicPitchStream.I.stop();
         } catch (_) {}
-        return;
+        return false;
       }
       _sub = stream.listen(
         _onPitch,
@@ -318,35 +360,37 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
           if (mounted) setState(() {});
         },
         onDone: () {
-          if (mounted) setState(() => _micOn = false);
+          _sub = null;
+          _micOn = false;
           _resetTracking();
+          if (mounted && _wantMic && widget.active) {
+            // 采集流被外部结束（锁屏/切后台被系统停掉、设备端结束等）：
+            // 记为可重试的失败（显示面板与重试钮），设备轮询会自动重开。
+            _setMicFailure('麦克风采集中断', permission: false);
+          } else if (mounted) {
+            setState(() {});
+          }
         },
       );
+      _micOn = true;
+      final wasFailed = _lastError != null;
       _lastError = null; // 重开成功，清掉上次的错误
+      _micPermissionDenied = false;
+      if (wasFailed) _restartHint(); // 重试成功：恢复引导提示
       _clock
         ..reset()
         ..start();
+      if (mounted) setState(() {});
+      return true;
     } on StateError catch (e) {
-      _micOn = false;
-      _lastError = e.message;
-      if (mounted) {
-        setState(() {});
-        ScaffoldMessenger.of(context)
-            .showSnackBar(tipBar(Text(e.message)));
-      }
+      _setMicFailure(e.message, permission: _isPermissionError(e));
+      return false;
     } on Exception catch (e) {
       // 打开设备失败（权限/设备被占用/虚拟声卡异常等，多为 PlatformException）：
-      // 错误存入诊断行常驻显示，不让异常静默飞走。
-      _micOn = false;
-      _lastError = e.toString();
-      if (mounted) {
-        setState(() {});
-        ScaffoldMessenger.of(context).showSnackBar(tipBar(
-            Text('麦克风打开失败: $e'),
-            duration: const Duration(seconds: 5)));
-      }
+      // 页面内面板承载，不再用根 ScaffoldMessenger 弹底部提示。
+      _setMicFailure(e.toString(), permission: _isPermissionError(e));
+      return false;
     }
-    if (mounted) setState(() {});
   }
 
   /// 读取已保存设备 + 系统输入设备列表；保存的设备已消失则回系统默认。
@@ -363,34 +407,43 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
       _devices = devices;
       _selectedDeviceId = exists ? saved : '';
     });
-    // T2：打开软件即自动开始调音（持久化设备/系统默认；切换设备走
-    // _onDeviceChanged 的 stop→重开，无需再动）。
-    if (!mounted || _micOn) return;
-    if (!widget.active) {
-      // 还没回到调音器页：只记下"用户想开着"，回来时再打开。
-      _micOn = true;
+    // T2：打开软件即自动开始调音；用户意愿已在 initState 置真，离页回来再开。
+    // 轮询已先判过拒绝授权时不再启动（RC04：拒绝后不重复查权限）。
+    if (!_wantMic || _sub != null || !widget.active || _micPermissionDenied) {
       return;
     }
-    await _toggleMic();
+    await _enqueueMic(() async {
+      if (!mounted ||
+          !_wantMic ||
+          _sub != null ||
+          !widget.active ||
+          _micPermissionDenied) {
+        return;
+      }
+      await _startMic();
+    });
   }
 
-  /// 切换输入设备：立即持久化；若在监听则先停再用新设备重开。
+  /// 切换输入设备：立即持久化；若用户希望开着采集则停旧流、用新设备重开
+  /// （此前失败过也重开，换设备本身就是一种恢复尝试）。
   Future<void> _onDeviceChanged(String? deviceId) async {
     if (deviceId == null) return;
     setState(() => _selectedDeviceId = deviceId);
     final db = context.read<AppDatabase>();
     await db.into(db.settings).insertOnConflictUpdate(
         SettingsCompanion.insert(key: 'micDeviceId', value: deviceId));
-    if (!mounted || !_micOn) return;
+    if (!mounted || !_wantMic || !widget.active) return;
     await _enqueueMic(() async {
-      if (!mounted || !_micOn || !widget.active) return;
-      await _sub?.cancel();
-      _sub = null;
-      await MicPitchStream.I.stop();
+      if (!mounted || !_wantMic || !widget.active) return;
+      if (_sub != null) {
+        await _releaseMic();
+      } else {
+        try {
+          await MicPitchStream.I.stop();
+        } catch (_) {}
+      }
       if (!mounted) return;
-      _micOn = false;
       _resetTracking();
-      setState(() {});
       await _startMic();
     });
   }
@@ -423,6 +476,92 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
         'rundll32.exe', ['shell32.dll,Control_RunDLL', 'mmsys.cpl,,1'],
         mode: ProcessStartMode.detached).then<void>((_) {},
         onError: (Object _) {}));
+  }
+
+  /// 权限被拒时的系统授权引导（按平台给出路径）。
+  String _micPermissionGuide() {
+    if (Platform.isIOS) {
+      return '请在 系统设置 › GuitarBar › 麦克风 中开启后重试';
+    }
+    if (Platform.isWindows) {
+      return '请在 系统设置 › 隐私和安全性 › 麦克风 中允许应用访问麦克风后重试';
+    }
+    return '请在系统设置中允许 GuitarBar 访问麦克风后重试';
+  }
+
+  /// iOS 打开本应用设置页（失败静默：提示文字还在，不影响重试）。
+  Future<void> _openSystemSettings() async {
+    if (!Platform.isIOS) return;
+    try {
+      await launchUrl(Uri.parse('app-settings:'));
+    } catch (_) {}
+  }
+
+  /// 采集失败时的页面内面板：标题 + 平台引导 + 重试（设备类附简短原因）。
+  Widget _micErrorPanel(GuitarBarPalette p) {
+    final accent = p.negative;
+    final permission = _micPermissionDenied;
+    final reason =
+        permission || _lastError == null ? null : '原因：$_lastError';
+    return Container(
+      key: const Key('tuner-mic-error'),
+      constraints: const BoxConstraints(maxWidth: 520),
+      padding: const EdgeInsets.fromLTRB(12, 4, 4, 8),
+      decoration: BoxDecoration(
+          color: accent.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: accent.withValues(alpha: 0.28))),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            Icon(Icons.mic_off, size: 16, color: accent),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text('麦克风未开启',
+                  style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: p.ink)),
+            ),
+            TextButton(
+                key: const Key('tuner-mic-retry'),
+                onPressed: () => unawaited(_retryMic()),
+                style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 32),
+                    padding: const EdgeInsets.symmetric(horizontal: 8)),
+                child: Text('重试',
+                    style: TextStyle(fontSize: 12, color: p.dataHue))),
+          ]),
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: Text(
+                permission
+                    ? _micPermissionGuide()
+                    : '麦克风打开失败，请检查设备是否被占用后重试',
+                style: TextStyle(fontSize: 12, color: p.ink)),
+          ),
+          if (reason != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 2, right: 8),
+              child: Text(reason,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, color: p.muted)),
+            ),
+          if (permission && Platform.isIOS)
+            TextButton(
+                key: const Key('tuner-mic-open-settings'),
+                onPressed: () => unawaited(_openSystemSettings()),
+                style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 32),
+                    padding: const EdgeInsets.symmetric(horizontal: 8)),
+                child: Text('打开系统设置',
+                    style: TextStyle(fontSize: 12, color: p.dataHue))),
+        ],
+      ),
+    );
   }
 
   /// 系统降噪拦截的引导条：贴在设备栏上方，可以关掉。窗口窄的时候文字
@@ -656,22 +795,67 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   }
 
   /// 设备列表实时刷新（D4）：重新枚举输入设备，id 集合有变化才 setState；
-  /// 选中设备被拔则回退系统默认（监听中的流会自然 done，不强制切流）。
+  /// 选中设备被拔则回退系统默认并按实际打开结果提示；用户希望开着采集时
+  /// 若无监听则重新尝试打开（设备列表变化也可能是权限刚放行）。
   Future<void> _refreshDevices() async {
-    final devices = await MicPitchStream.I.listDevices();
-    if (!mounted) return;
-    if (devices.map((d) => d.id).toSet() == _devices.map((d) => d.id).toSet()) {
-      return; // 无变化不重建
-    }
-    final removed = _selectedDeviceId.isNotEmpty &&
-        !devices.any((d) => d.id == _selectedDeviceId);
-    setState(() {
-      _devices = devices;
-      if (removed) _selectedDeviceId = '';
-    });
-    if (removed) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          tipBar(Text('设备已移除，已回退系统默认')));
+    if (_refreshingDevices) return;
+    _refreshingDevices = true;
+    try {
+      final devices = await MicPitchStream.I.listDevices();
+      if (!mounted) return;
+      if (setEquals(devices.map((d) => d.id).toSet(),
+          _devices.map((d) => d.id).toSet())) {
+        // 设备列表没变，但采集可能被外部中断（后台/锁屏/设备端结束）后
+        // 还没恢复：只要用户希望开着、页签在前台、且不是权限被拒（避免
+        // 反复弹授权），就用轮询顺带自动重开。
+        if (_wantMic &&
+            widget.active &&
+            _sub == null &&
+            _lastError != null &&
+            !_micPermissionDenied) {
+          await _enqueueMic(() async {
+            if (!mounted || !widget.active || !_wantMic || _sub != null) {
+              return;
+            }
+            await _startMic();
+          });
+        }
+        return; // 无变化不重建
+      }
+      final removed = _selectedDeviceId.isNotEmpty &&
+          !devices.any((d) => d.id == _selectedDeviceId);
+      setState(() {
+        _devices = devices;
+        if (removed) _selectedDeviceId = '';
+      });
+      // 拒绝授权后不自动重开（RC04：避免轮询反复查权限）；点重试或切回
+      // 页签才会再试。
+      if (!_wantMic || !widget.active || _micPermissionDenied) return;
+      if (removed) {
+        await _enqueueMic(() async {
+          if (!mounted || !widget.active || !_wantMic) return;
+          if (_sub != null) {
+            await _releaseMic();
+          } else {
+            // 流可能已被设备端结束但底层状态未清干净：重开前先停干净。
+            try {
+              await MicPitchStream.I.stop();
+            } catch (_) {}
+          }
+          final ok = await _startMic();
+          if (ok && mounted && widget.active) {
+            ScaffoldMessenger.of(context).showSnackBar(
+                tipBar(const Text('设备已移除，已回退系统默认设备')));
+          }
+        });
+      } else if (_sub == null) {
+        await _enqueueMic(() async {
+          if (!mounted || !widget.active || !_wantMic || _sub != null) return;
+          await _startMic();
+        });
+      }
+    } finally {
+      _refreshingDevices = false;
     }
   }
 
@@ -714,8 +898,14 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     // 时 body 位于底部导航上方（Scaffold 自动扣除）。滚动内容底部预留
     // 96px；琴头网格区随屏幕自适应（0.52 系数）。
     return LayoutBuilder(builder: (context, viewport) {
-      final headHeight =
-          ((viewport.maxHeight - 170) * 0.52).clamp(280.0, 720.0);
+      // 矮窗口（Windows 最小窗口 900×620、iPad 分屏、放大文字后的手机高度）：
+      // 压缩网格与顶部间距，优先保住六弦琴头与音准反馈在首屏（2026-12-28
+      // 2.0 评审）。
+      final tight = viewport.maxHeight < 660;
+      final topPad = tight ? 10.0 : 24.0;
+      final headHeight = tight
+          ? (viewport.maxHeight * 0.38).clamp(170.0, 260.0)
+          : ((viewport.maxHeight - 170) * 0.52).clamp(280.0, 720.0);
       // 设备栏实际占位（2026-11-12 用户二轮：吉他和设备栏之间尽量减少
       // 空间、增大网格）：底偏移 12 + 下拉行 48（诊断行开启 +40）。
       // 旧预留 96 + 底距 24 → 吉他到设备栏 ~60px 空隙，收紧后 ~12px，
@@ -749,8 +939,9 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
       // 充空白——旧 0.14 系数 + 200 封顶在 pad 竖屏留 ~109px 底部空白）。
       // 剩余 = 视口 − 设备栏占位 − 滚动 padding(28: 顶24 底4) − 固定行区
       // (228) − 琴头。窗口矮时 clamp 下限 120 → 整页滚动（保底不溢出）。
-      final gaugeHeight =
-          (viewport.maxHeight - (devBarBottom + devAreaHeight + 12) - 28 - 228 - headHeight)
+      final gaugeHeight = tight
+          ? (viewport.maxHeight * 0.15).clamp(72.0, 110.0)
+          : (viewport.maxHeight - (devBarBottom + devAreaHeight + 12) - 28 - 228 - headHeight)
               .clamp(120.0, 480.0);
       return SizedBox(
         height: viewport.maxHeight,
@@ -758,7 +949,7 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
           Positioned.fill(
             bottom: devBarBottom + devAreaHeight + 12,
             child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(24, 24, 24, 4),
+              padding: EdgeInsets.fromLTRB(24, topPad, 24, 4),
               child: Column(children: [
         // 窄屏（360 宽）一行放不下时，右侧两个按钮折到下一行，不溢出。
         Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
@@ -795,7 +986,7 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
                   color: context.palette.ink)),
           ]),
         ]),
-        const SizedBox(height: 4),
+        SizedBox(height: tight ? 0 : 4),
         Row(children: [
           Expanded(
             child: Align(
@@ -842,7 +1033,7 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
             // 样式继承主题 SwitchTheme（positive 绿轨 + 白 thumb），零本地覆盖。
           ),
         ]),
-        const SizedBox(height: 8),
+        SizedBox(height: tight ? 4 : 8),
         // 网格区（T3/T4/T5）：调弦名行下方到琴头上方——小方格网格底 +
         // 中央参考竖线（基准）+ 固定目标环/小尖 + 随偏差滑动的指示线。
         // 2026-11-13 用户诉求：环/pill 组**垂直居中**于网格——网格区吃满
@@ -856,11 +1047,15 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
             _gaugeArea(height: gaugeHeight),
-            const SizedBox(height: 8),
+            SizedBox(height: tight ? 2 : 8),
             _statusPill(),
+            if (_lastError != null) ...[
+              const SizedBox(height: 8),
+              _micErrorPanel(context.palette),
+            ],
           ]),
         ]),
-        const SizedBox(height: 12),
+        SizedBox(height: tight ? 6 : 12),
         if (_mode == _TunerMode.guitar)
           SizedBox(
             height: headHeight,
@@ -955,7 +1150,7 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
                               color: context.palette.muted,
                               fontFeatures: const [FontFeature.tabularFigures()])),
                       if (_lastError != null)
-                        Text('err: $_lastError（重进调音页或重启应用重试）',
+                        Text('err: $_lastError',
                             style: TextStyle(
                                 fontSize: 12,
                                 color: context.palette.negative,
@@ -1171,6 +1366,8 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
                   }
                   final last = _lastNote;
                   if (last == null) {
+                    // 失败时提示文字不再显示，避免「弹拨琴弦」的误导。
+                    if (_lastError != null) return const SizedBox.shrink();
                     // 提示文字恒渲染（可见性由外层 AnimatedOpacity 管：
                     // _showHint false → opacity 0，文字带着内容淡出，壳随
                     // 文字宽收缩；弹弦即刻消失路径同款）。
@@ -1315,31 +1512,50 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
         behavior: SnackBarBehavior.floating));
   }
 
-  /// 「返回曲谱」：清会话 + 删未保存的暂存，重新打开该曲谱详情页。
+  /// 「返回曲谱」：删未保存的暂存（先清后结束会话：清理失败时保留会话
+  /// 与「返回曲谱」入口，可重试），再重新打开该曲谱详情页。
   /// 详情页重建时按当前调弦刷新左上角（watch TuningState）。
   /// 清理**先于**导航完成：详情页加载会读调弦状态，不让两者赛跑。
   ///
   /// 路由栈还原为 [主界面, 曲谱库, 详情页]（与用户原来进入的路径一致）
   /// ——只 push 详情页的话，用户在曲谱里按返回会直接回主界面、跳过曲谱库。
+  /// 「返回曲谱」进行中：防连点导致重复清理 / 重复导航。
+  bool _returning = false;
+
   Future<void> _returnToScore(
       BuildContext context, TuningState state, TuningJump jump) async {
     final id = jump.scoreId;
-    if (id == null) return;
+    if (id == null || _returning) return;
+    _returning = true;
+    try {
+      await state.clearStaging();
+    } catch (_) {
+      _returning = false;
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(tipBar(
+            const Text('返回曲谱失败，请重试'),
+            behavior: SnackBarBehavior.floating));
+      }
+      return; // 会话保留：还能再次点「返回曲谱」
+    }
     jump.end();
-    await state.clearStaging();
-    if (!context.mounted) return;
+    if (!context.mounted) {
+      _returning = false;
+      return;
+    }
     final nav = Navigator.of(context, rootNavigator: true);
     nav.push(MaterialPageRoute(builder: (_) => const ScoresPage()));
     // 连续两次 push 需隔一帧（Navigator 不允许在同一帧内对未就绪的路由
     // 再 push）；曲谱库的入场动画被详情页立即盖住，视觉上直达曲谱。
     await WidgetsBinding.instance.endOfFrame;
+    _returning = false;
     if (!context.mounted) return;
     nav.push(MaterialPageRoute(builder: (_) => ScoreDetailPage(scoreId: id)));
   }
 
   /// 预设面板「新建」后的联动（用户定稿）：用户新建的调弦与暂存**音高
-  /// 一致** = 用户自行保存了它 → 删暂存、当前切到用户新建的、底部提示。
-  /// 保存钮随暂存消失而消失（_jumpBar 按 staging 判定）。
+  /// 一致** = 用户自行保存了它 → 切到新建的、删暂存（同一事务），底部
+  /// 提示。保存钮随暂存消失而消失（_jumpBar 按 staging 判定）。
   Future<void> _afterCreate(
       BuildContext context, TuningState state, TuningPreset created) async {
     final s = state.staging;
@@ -1347,10 +1563,18 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     if (!presetMatchesMidis(created.strings, [for (final n in s.strings) n.midi])) {
       return;
     }
-    // 先切换再删暂存：反过来 clearStaging 会把 current 打回 Standard 一帧
-    //（闪一下）再 select。先 select 后，删暂存时 current 已不是它、不动。
-    await state.select(created);
-    await state.clearStaging();
+    try {
+      await state.reuseStaging(s, created);
+    } catch (_) {
+      // 事务回滚：暂存还在、当前预设没变。新建的预设已在列表里，用户
+      // 再选它一次即可重试（见 _selectPreset）。
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(tipBar(
+            Text('切换失败，请在调弦列表中选择「${created.name}」重试'),
+            behavior: SnackBarBehavior.floating));
+      }
+      return;
+    }
     if (!context.mounted) return;
     // 文案（2026-12-01 用户定稿）：说清"它取代了暂存、就是保存的调弦"
     // ——旧文案"已保存为你新建的"没说清这层。保存钮随暂存清掉而消失，
@@ -1361,7 +1585,39 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
         behavior: SnackBarBehavior.floating));
   }
 
+  /// 从预设面板选中 [t]（面板已关）：与当前暂存同音高时按「复用」的同一
+  /// 事务切换并清理（也是 _afterCreate 失败后的重试路径），否则普通切换。
+  Future<void> _selectPreset(TuningState state, TuningPreset t) async {
+    final s = state.staging;
+    // 选中的是暂存自己 → 只切换当前预设，不能走复用（复用会把"暂存"删掉
+    // 还把它设成当前，留下悬空引用）。
+    if (s != null &&
+        t.id != s.id &&
+        presetMatchesMidis(t.strings, [for (final n in s.strings) n.midi])) {
+      try {
+        await state.reuseStaging(s, t);
+      } catch (_) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(tipBar(
+              const Text('切换失败，请重试'),
+              behavior: SnackBarBehavior.floating));
+        }
+      }
+      return;
+    }
+    try {
+      await state.select(t);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(tipBar(
+            const Text('切换失败，请重试'),
+            behavior: SnackBarBehavior.floating));
+      }
+    }
+  }
+
   static bool _listEq(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
     for (var i = 0; i < a.length; i++) {
       if (a[i] != b[i]) return false;
     }
@@ -1385,7 +1641,7 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
           child: PresetSheet(
             state: state,
             onSelect: (t) {
-              state.select(t);
+              unawaited(_selectPreset(state, t));
               Navigator.pop(dialogContext);
             },
             // 新建成功后做"自建同调弦 = 用户自行保存"联动（_afterCreate）。

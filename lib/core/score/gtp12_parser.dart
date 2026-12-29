@@ -276,6 +276,7 @@ class _Gtp12Reader {
       timeSignature: '${mainSig[0]}/${mainSig[1]}',
       tuning: tuning,
       capo: 0,
+      stringCount: track.stringCount,
       capoApplied: false,
       tracks: [
         TrackIr(

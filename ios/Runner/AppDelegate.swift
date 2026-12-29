@@ -10,9 +10,12 @@ import AVFoundation
 //   guitarbar/ocr           available / recognize / recognizeLayout（Apple Vision）
 //   guitarbar/photo_picker  pickImages（PHPickerViewController，无需相册权限）
 //   guitarbar/audio_session activate（AVAudioSession，见下方注释）
+//   guitarbar/file_export   saveFile（UIDocumentPickerViewController 另存副本）
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var photoPickResult: FlutterResult?
+  private var fileExportResult: FlutterResult?
+  private var fileExportTempUrl: URL?
 
   override func application(
     _ application: UIApplication,
@@ -39,6 +42,76 @@ import AVFoundation
       .setMethodCallHandler { call, result in
         AppDelegate.handleAudioSession(call, result)
       }
+    FlutterMethodChannel(name: "guitarbar/file_export", binaryMessenger: messenger)
+      .setMethodCallHandler { [weak self] call, result in
+        self?.handleFileExport(call, result)
+      }
+  }
+
+  // MARK: - 文件导出面板（UIDocumentPickerViewController）
+
+  /// Dart 传 {name, bytes}：先把字节写到临时文件（文件名即用户看到的文件名），
+  /// 再弹系统导出面板另存副本（file_selector_ios 不支持 getSaveLocation）。
+  /// 取消回 false；只有选定目标且文件确认落盘才回 true；失败回 FlutterError。
+  private func handleFileExport(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    guard call.method == "saveFile" else {
+      result(FlutterMethodNotImplemented)
+      return
+    }
+    if fileExportResult != nil {
+      result(FlutterError(code: "busy", message: "文件导出面板已打开", details: nil))
+      return
+    }
+    guard let args = call.arguments as? [String: Any],
+          let name = args["name"] as? String,
+          let typed = args["bytes"] as? FlutterStandardTypedData else {
+      result(FlutterError(code: "bad_args", message: "缺少文件名或数据", details: nil))
+      return
+    }
+    // 路径来自 Dart，仍按不可信输入处理：只取文件名部分，拒绝空名/目录。
+    let safeName = (name as NSString).lastPathComponent
+    guard !safeName.isEmpty, safeName != ".", safeName != ".." else {
+      result(FlutterError(code: "bad_args", message: "文件名无效", details: nil))
+      return
+    }
+    guard let presenter = AppDelegate.topViewController(),
+          presenter.viewIfLoaded?.window != nil else {
+      result(FlutterError(code: "no_presenter", message: "无法打开文件导出面板", details: nil))
+      return
+    }
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
+    do {
+      try typed.data.write(to: url, options: .atomic)
+    } catch {
+      result(FlutterError(code: "write_failed", message: error.localizedDescription, details: nil))
+      return
+    }
+    let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+    picker.delegate = self
+    fileExportResult = result
+    fileExportTempUrl = url
+    presenter.present(picker, animated: true)
+    picker.presentationController?.delegate = self
+    // 弹出失败兜底：1 秒后仍未挂到任何视图控制器上就按失败收尾，避免
+    // Dart 侧永远等回调、后续导出一直 busy。
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self, weak picker] in
+      guard let self = self, self.fileExportResult != nil, let picker = picker else { return }
+      if picker.presentingViewController == nil && picker.viewIfLoaded?.window == nil {
+        self.finishFileExport(
+          FlutterError(code: "present_failed", message: "无法打开文件导出面板", details: nil))
+      }
+    }
+  }
+
+  /// 导出流程统一收尾：清理临时文件并只回调一次（重复回调无副作用）。
+  private func finishFileExport(_ value: Any?) {
+    guard let callback = fileExportResult else { return }
+    fileExportResult = nil
+    if let temp = fileExportTempUrl {
+      try? FileManager.default.removeItem(at: temp)
+      fileExportTempUrl = nil
+    }
+    callback(value)
   }
 
   // MARK: - 音频会话（AVAudioSession）
@@ -171,6 +244,35 @@ import AVFoundation
       controller = presented
     }
     return controller
+  }
+}
+
+extension AppDelegate: UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    // asCopy: true 时系统在回调前已把副本写入所选位置；确认目标确实存在
+    // 才算保存成功（不能把面板关闭当成写入成功）。
+    guard let dest = urls.first else {
+      finishFileExport(FlutterError(code: "export_failed", message: "未选择保存位置", details: nil))
+      return
+    }
+    let scoped = dest.startAccessingSecurityScopedResource()
+    let exists = FileManager.default.fileExists(atPath: dest.path)
+    if scoped { dest.stopAccessingSecurityScopedResource() }
+    if exists {
+      finishFileExport(true)
+    } else {
+      finishFileExport(FlutterError(code: "export_failed", message: "文件未写入所选位置", details: nil))
+    }
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    finishFileExport(false)
+  }
+
+  /// 面板被下滑关闭时不走 documentPickerWasCancelled，兜底回答 false，
+  /// 避免 Dart 侧一直等回调。
+  func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+    finishFileExport(false)
   }
 }
 

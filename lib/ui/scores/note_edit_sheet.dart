@@ -46,6 +46,7 @@ ScoreIr applyNoteEdit(ScoreIr ir, int measureIndex, int noteIndex, NoteIr note) 
       timeSignature: ir.timeSignature,
       tuning: ir.tuning,
       capo: ir.capo,
+      stringCount: ir.stringCount,
       tracks: tracks,
       unrecognizedPages: ir.unrecognizedPages);
 }
@@ -72,6 +73,7 @@ ScoreIr applyMeasureClear(ScoreIr ir, int measureIndex) {
       timeSignature: ir.timeSignature,
       tuning: ir.tuning,
       capo: ir.capo,
+      stringCount: ir.stringCount,
       tracks: tracks,
       unrecognizedPages: ir.unrecognizedPages);
 }

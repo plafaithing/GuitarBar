@@ -98,6 +98,7 @@ class _ScoresPageState extends State<ScoresPage> {
 
   @override
   void dispose() {
+    _searchFocus.removeListener(_onSearchFocusChanged);
     _searchCtrl.dispose();
     _searchFocus.dispose();
     _tuningSearchCtrl.dispose();
@@ -105,9 +106,18 @@ class _ScoresPageState extends State<ScoresPage> {
     super.dispose();
   }
 
+  /// 搜索框聚焦时把占位提示换成组合查询示例（平时只留一句短提示，窄屏
+  /// 不再被截成半句话）。
+  bool _searchFocused = false;
+  void _onSearchFocusChanged() {
+    if (_searchFocused == _searchFocus.hasFocus) return;
+    setState(() => _searchFocused = _searchFocus.hasFocus);
+  }
+
   @override
   void initState() {
     super.initState();
+    _searchFocus.addListener(_onSearchFocusChanged);
     _initRepo();
   }
 
@@ -1102,7 +1112,10 @@ class _ScoresPageState extends State<ScoresPage> {
                           focusNode: _searchFocus,
                           style: TextStyle(fontSize: 14, color: p.ink),
                           decoration: InputDecoration(
-                            hintText: '搜曲名、拼音、调弦或类型（空格组合，如：押尾 dadgad）',
+                            // 短提示；聚焦后再给组合查询示例（窄屏不截断）。
+                            hintText: _searchFocused
+                                ? '空格组合多条件，如：押尾 dadgad'
+                                : '搜索曲谱、拼音或调弦',
                             hintStyle: TextStyle(fontSize: 13, color: p.muted),
                             prefixIcon: Icon(Icons.search, size: 18, color: p.muted),
                             isDense: true,
@@ -1194,16 +1207,7 @@ class _ScoresPageState extends State<ScoresPage> {
                                   padding: EdgeInsets.all(40),
                                   child: CircularProgressIndicator())))
                     else if (scores.isEmpty)
-                      Expanded(
-                        child: Center(
-                          child: Column(mainAxisSize: MainAxisSize.min, children: [
-                            Icon(Icons.library_music_outlined, size: 48, color: p.muted),
-                            const SizedBox(height: 12),
-                            Text('还没有曲谱，点右上角导入图片或 PDF',
-                                style: TextStyle(fontSize: 14, color: p.muted)),
-                          ]),
-                        ),
-                      )
+                      Expanded(child: _emptyLibrary(p))
                     else if (filtered.isEmpty)
                       Expanded(
                         child: Center(
@@ -1260,6 +1264,53 @@ class _ScoresPageState extends State<ScoresPage> {
             ),
           );
         }),
+      ),
+    );
+  }
+
+  /// 空曲谱库：说明支持哪些格式 + 一个直接的导入入口（iPad 区分文件和
+  /// 照片：文件收 GTP/PDF，图片走照片 App）。
+  Widget _emptyLibrary(GuitarBarPalette p) {
+    final busy = _busy;
+    final ios = Platform.isIOS;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Icon(Icons.library_music_outlined, size: 48, color: p.muted),
+          const SizedBox(height: 12),
+          Text('Guitar Pro 可播放，图片和 PDF 可阅读',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 14, color: p.muted)),
+          const SizedBox(height: 16),
+          if (ios)
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: [
+                FilledButton.icon(
+                  key: const Key('scores-empty-import-file'),
+                  onPressed: busy ? null : _importFile,
+                  icon: const Icon(Icons.upload_file, size: 18),
+                  label: const Text('导入第一份曲谱（文件）'),
+                ),
+                OutlinedButton.icon(
+                  key: const Key('scores-empty-import-photo'),
+                  onPressed: busy ? null : _importImagesAsScores,
+                  icon: const Icon(Icons.photo_library_outlined, size: 18),
+                  label: const Text('从照片导入图片'),
+                ),
+              ],
+            )
+          else
+            FilledButton.icon(
+              key: const Key('scores-empty-import'),
+              onPressed: busy ? null : _importFile,
+              icon: const Icon(Icons.upload_file, size: 18),
+              label: const Text('导入第一份曲谱'),
+            ),
+        ]),
       ),
     );
   }

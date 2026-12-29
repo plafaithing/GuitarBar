@@ -51,7 +51,8 @@ Future<void> _tapCell(WidgetTester tester, int s, int f) async {
   final rect = tester.getRect(paint);
   final p = _painter(tester);
   await tester.tapAt(rect.topLeft +
-      Offset(FretboardPainter.cellX(f, p.frets, p.width),
+      Offset(
+          FretboardPainter.cellX(f, p.frets, p.width, startFret: p.startFret),
           FretboardPainter.stringY(5 - s, p.height)));
 }
 
@@ -568,5 +569,170 @@ void main() {
         of: find.text('IV'), matching: find.byType(InkWell)));
     expect(chordInk.onTap, isNotNull);
     expect(chordInk.mouseCursor, SystemMouseCursors.click);
+  });
+
+  test('局部窗口命中与几何：窗口内各品同心、窗口外不命中、品距放大', () {
+    const width = 360.0, height = 186.0;
+    const start = 4, end = 8;
+    final left =
+        FretboardPainter.fretX(start - 1, end, width, startFret: start);
+    final right = FretboardPainter.fretX(end, end, width, startFret: start);
+    expect(FretboardPainter.hitCell(Offset(left - 1, 100), end, width, height,
+        startFret: start), isNull);
+    expect(FretboardPainter.hitCell(Offset(right + 1, 100), end, width, height,
+        startFret: start), isNull);
+    for (var f = start; f <= end; f++) {
+      final cx = FretboardPainter.cellX(f, end, width, startFret: start);
+      expect(
+          FretboardPainter.hitCell(Offset(cx, 100), end, width, height,
+              startFret: start)?.$2,
+          f,
+          reason: '$f 品格中心命中 $f');
+    }
+    final localStep =
+        FretboardPainter.cellX(8, end, width, startFret: start) -
+            FretboardPainter.cellX(7, end, width, startFret: start);
+    final fullStep = FretboardPainter.cellX(15, 15, width) -
+        FretboardPainter.cellX(14, 15, width);
+    expect(localStep, greaterThan(fullStep * 2), reason: '局部品距明显更大');
+  });
+
+  testWidgets('窄屏默认局部把位：切换可见、窗口随把位变化、切回完整恢复', (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(360, 900), audition: audition);
+    expect(find.text('局部把位'), findsOneWidget);
+    expect(find.text('完整'), findsOneWidget);
+    // 默认局部：全部 0–15 按开放 0–4 窗口显示，标签说明当前窗口。
+    var p = _painter(tester);
+    expect(p.startFret, 0);
+    expect(p.frets, 4);
+    expect(find.byKey(const ValueKey('fretboard-window-label')), findsOneWidget);
+    expect(find.text('0–4 品'), findsOneWidget);
+
+    // 局部视图的试听走法只在可见窗口 0–4 内取格（与高亮一致，不播窗口外）。
+    final expected = scaleWalkCells(p.grid, 0, 4);
+    await tester.tap(find.byTooltip('音阶上行试听'));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays.length, expected.length, reason: '试听走法按可见窗口 0–4');
+    expect(fake.plays.length, lessThan(scaleWalkCells(p.grid, 0, 15).length));
+    await tester.tap(find.byTooltip('停止试听'));
+    await tester.pump();
+    await _settleAudio(tester);
+    expect(tester.takeException(), isNull);
+
+    // 选“中把位 4–8”：局部窗口 4–8。
+    await tester.tap(find.text('全部 0–15'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('中把位 4–8').last);
+    await tester.pumpAndSettle();
+    p = _painter(tester);
+    expect(p.startFret, 4);
+    expect(p.frets, 8);
+    expect(p.posLo, 4);
+    expect(p.posHi, 8);
+    expect(find.text('4–8 品'), findsOneWidget);
+
+    // 切回完整：显示 0–15，把位淡化仍按 4–8。
+    await tester.tap(find.text('完整'));
+    await tester.pumpAndSettle();
+    p = _painter(tester);
+    expect(p.startFret, 0);
+    expect(p.frets, 15);
+    expect(p.posLo, 4);
+    expect(p.posHi, 8);
+    expect(find.byKey(const ValueKey('fretboard-window-label')), findsNothing);
+    audition.stop('fretboard');
+    await _settleAudio(tester);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('窄屏完整视图：连续点 12–15 品各自命中，不误触相邻品', (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(360, 900), audition: audition);
+    await tester.tap(find.text('完整'));
+    await tester.pumpAndSettle();
+    for (final f in [12, 13, 14, 15]) {
+      fake.plays.clear();
+      final paint = find.byWidgetPredicate(
+          (w) => w is CustomPaint && w.painter is FretboardPainter);
+      final rect = tester.getRect(paint);
+      final cur = _painter(tester);
+      expect(cur.startFret, 0);
+      expect(cur.frets, 15);
+      await tester.tapAt(rect.topLeft +
+          Offset(
+              FretboardPainter.cellX(f, cur.frets, cur.width,
+                  startFret: cur.startFret),
+              FretboardPainter.stringY(5 - 0, cur.height)));
+      await tester.pump();
+      expect(fake.plays.length, 1);
+      expect(soundingMidiOf(fake.plays.single, 440), closeTo(40 + f, 1e-6),
+          reason: '点 $f 品发出 6 弦 $f 品音高');
+      expect(_painter(tester).ringCell, (0, f));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+    }
+    audition.stop('fretboard');
+    await _settleAudio(tester);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('宽屏不显示视图切换；旋转保留根音/音阶/把位/视图模式/选中和弦',
+      (tester) async {
+    final fake = FakeAuditionPlayer();
+    final audition = fakeAudition(fake);
+    await _pumpPage(tester, const Size(360, 1400), audition: audition);
+    // 窄屏改根音 D、音阶自然小调、把位 4–8、选 IV 和弦。
+    await tester.tap(find.text('C').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('D').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('大调'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('自然小调').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('全部 0–15'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('中把位 4–8').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('iv'));
+    await tester.pump();
+    await tester.pump();
+    var p = _painter(tester);
+    expect(p.rootPc, 2);
+    expect(p.startFret, 4);
+    expect(p.frets, 8);
+    expect(p.chordTones, isNotNull);
+
+    // 旋转到宽屏：始终完整、不显示切换，其余状态保留。
+    await tester.binding.setSurfaceSize(const Size(900, 1000));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('fretboard-view-toggle')), findsNothing);
+    p = _painter(tester);
+    expect(p.rootPc, 2);
+    expect(p.startFret, 0);
+    expect(p.frets, 15);
+    expect(p.posLo, 4);
+    expect(p.posHi, 8);
+    expect(p.chordTones, isNotNull, reason: '旋转保留选中和弦');
+
+    // 转回窄屏：恢复局部视图与选中态。
+    await tester.binding.setSurfaceSize(const Size(360, 1400));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('fretboard-view-toggle')), findsOneWidget);
+    p = _painter(tester);
+    expect(p.rootPc, 2);
+    expect(p.startFret, 4);
+    expect(p.frets, 8);
+    expect(p.posLo, 4);
+    expect(p.posHi, 8);
+    expect(p.chordTones, isNotNull);
+    expect(find.text('局部把位'), findsOneWidget);
+    audition.stop('fretboard');
+    await _settleAudio(tester);
+    expect(tester.takeException(), isNull);
   });
 }

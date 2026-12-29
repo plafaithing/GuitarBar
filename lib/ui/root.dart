@@ -176,10 +176,36 @@ class _RootPageState extends State<RootPage>
   /// 别的页签**进入**调音器，不触发清理。
   void _selectTab(int i) {
     if (_tab == 0 && i != 0 && _jump.active) {
-      _jump.end();
-      unawaited(context.read<TuningState>().clearStaging());
+      unawaited(_leaveJumpTuner());
     }
     setState(() => _tab = i);
+  }
+
+  /// 离开调音器页签的清理进行中：防快速连切导致两次清理并发。
+  bool _leavingJump = false;
+
+  /// 离开调音器页签：先清未保存的暂存，成功后再结束会话。清理失败时会话
+  /// 保留（回到调音器页仍有保存/返回入口可重试），不会出现"会话已结束、
+  /// 暂存却还留在库里"的不一致。
+  Future<void> _leaveJumpTuner() async {
+    if (_leavingJump) return;
+    _leavingJump = true;
+    try {
+      final tuning = context.read<TuningState>();
+      try {
+        await tuning.clearStaging();
+      } catch (_) {
+        if (mounted) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(tipBar(
+              const Text('未保存的调弦清理失败，请回到调音器重试'),
+              behavior: SnackBarBehavior.floating));
+        }
+        return;
+      }
+      _jump.end();
+    } finally {
+      _leavingJump = false;
+    }
   }
 
   @override

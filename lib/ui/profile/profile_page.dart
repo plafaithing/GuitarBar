@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Directory;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,12 +13,16 @@ import '../../data/database.dart';
 import '../../state/practice_timer.dart';
 import '../../state/shortcut_settings.dart';
 import '../../state/theme_settings.dart';
+import '../../state/tuning_state.dart';
 import '../../ui/theme.dart';
 import '../../ui/tip_bar.dart';
 
 /// 个人中心：练琴打卡（计时/统计/热力图/补卡）+ 外观/调试/播放设置 + 数据导出/导入。
 class ProfilePage extends StatefulWidget {
-  const ProfilePage({super.key});
+  const ProfilePage({super.key, this.dataRoot});
+
+  /// 恢复前快照的落盘目录（测试注入；生产不传，走 resolveDataRoot）。
+  final Directory? dataRoot;
 
   @override
   State<ProfilePage> createState() => _ProfilePageState();
@@ -49,6 +54,9 @@ class _ProfilePageState extends State<ProfilePage> {
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeSettingsState>();
     final p = context.palette;
+    // 窄屏（< 900）由 RootPage 顶栏提供「个人中心」标题，正文不再重复；
+    // 宽屏（侧栏导航）才在正文里显示页标题。
+    final showPageTitle = MediaQuery.sizeOf(context).width >= 900;
     // 宽屏约束（2026-12 规格书 2.6.3）：内容最宽 960 居中，与其他页面
     // 宽屏规范一致；窄屏不受影响。
     return Padding(
@@ -60,10 +68,16 @@ class _ProfilePageState extends State<ProfilePage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('个人中心', style: Theme.of(context).textTheme.titleLarge),
-            const SizedBox(height: 16),
+            if (showPageTitle) ...[
+              Text('个人中心', style: Theme.of(context).textTheme.titleLarge),
+              const SizedBox(height: 16),
+            ],
+            _groupLabel(p, '练习'),
+            const SizedBox(height: 8),
             _practicePanel(p),
             const SizedBox(height: 24),
+            _groupLabel(p, '偏好设置'),
+            const SizedBox(height: 8),
             // 设置分组（surface 面板）。
             _panel(p, Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -177,6 +191,16 @@ class _ProfilePageState extends State<ProfilePage> {
                     onChanged: (_) => theme.toggleDebugDiagnostics(),
                   ),
                 ]),
+                // OCR 诊断（排查"识别不出调弦"用）：属于调试工具，放在调试
+                // 模式下方，不再和数据导出/导入混在一起。
+                Row(children: [
+                  Expanded(
+                    child: Text('查看最近一次页面识别引擎吐出的文字',
+                        style: TextStyle(fontSize: 12, color: p.muted)),
+                  ),
+                  TextButton(
+                      onPressed: _showOcrDiag, child: const Text('OCR 诊断')),
+                ]),
                 const Divider(),
                 const SizedBox(height: 4),
                 // 循环间预备拍（2026-12-02 用户需求，用户选定放设置页）：
@@ -215,6 +239,8 @@ class _ProfilePageState extends State<ProfilePage> {
             const SizedBox(height: 24),
             _shortcutsPanel(p),
             const SizedBox(height: 24),
+            _groupLabel(p, '数据管理'),
+            const SizedBox(height: 8),
             _dataPanel(p),
           ],
         ),
@@ -226,40 +252,21 @@ class _ProfilePageState extends State<ProfilePage> {
 
   // ---- 打卡区 ----
 
+  Widget _groupLabel(GuitarBarPalette p, String text) => Text(text,
+      style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.4,
+          color: p.muted));
+
   Widget _practicePanel(GuitarBarPalette p) {
     return _panel(p, Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(children: [
-          // 主按钮：running 时展示实时计时（每秒随 Consumer 重建）。
-          Consumer<PracticeTimer>(builder: (_, t, _) {
-            return Expanded(
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    FilledButton.icon(
-                      // 用户反馈：positive 绿太突兀 → 浅色钮（白底墨字/暗板
-                      // 深底浅字，随 palette 自适应）；running 只变图标/文字。
-                      style: FilledButton.styleFrom(
-                          backgroundColor: context.palette.surface,
-                          foregroundColor: context.palette.ink,
-                          side: BorderSide(color: context.palette.border)),
-                      // 停止时不足 30 秒的提示走统一的函数：只在按下的地方用
-                      // 提示条出一次，不在卡片里长挂一行字。
-                      onPressed: () => unawaited(
-                          t.running ? stopPracticeWithTip(context, t) : t.start()),
-                      icon: Icon(t.running ? Icons.stop : Icons.play_arrow),
-                      label: Text(t.running
-                          ? '停止（${_mmss(t.elapsedSeconds)}）'
-                          : '开始练习'),
-                    ),
-                  ]),
-            );
-          }),
-        ]),
-        const SizedBox(height: 16),
         // watch：表级响应式——停止落库/补卡/导入的任何变更自动重发，
-        // 统计与热力图零手动刷新。
+        // 统计与热力图零手动刷新。主计时入口由全局顶栏按钮 / 侧栏计时卡
+        // 提供（全页仅一处「开始练习」）；这里统计区显示本次练习的当前
+        // 时长（计时中可在此停止，走同一套不足 30 秒确认）。
         StreamBuilder<List<PracticeSession>>(
           stream: _db.select(_db.practiceSessions).watch(),
           builder: (context, snap) {
@@ -327,7 +334,7 @@ class _ProfilePageState extends State<ProfilePage> {
     // 今日、本周与热力图用同一份"每天多少分钟"（minutesPerDay），三处的
     // 数字才对得上。
     final minutes = minutesPerDay(rows);
-    final stats = [
+    final baseStats = [
       ('今日（分）', (minutes[today0] ?? 0).toString()),
       ('连续（天）', streakDays(practiceDays(rows), now).toString()),
       (
@@ -344,17 +351,44 @@ class _ProfilePageState extends State<ProfilePage> {
             .toStringAsFixed(1)
       ),
     ];
-    // 窄宽度下四列放不下（复核实测 360 宽溢出 23px 的一处）——自动换行
-    // 成两行两列；宽屏仍一行四列均匀分布。
+    // 窄宽度下放不下（复核实测 360 宽溢出 23px 的一处）——自动换行；
+    // 宽屏仍一行均匀分布。「本次」在前面，显示正在进行的练习时长。
     return LayoutBuilder(builder: (ctx, box) {
-      final cols = [
-        for (final s in stats)
+      final statCols = [
+        for (final s in baseStats)
           Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(s.$1, style: TextStyle(fontSize: 12, color: p.muted)),
             // KPI 数值：displaySmall = 30/400 + tabular figures（主题角色内置）。
             Text(s.$2, style: Theme.of(context).textTheme.displaySmall),
           ]),
       ];
+      // 本练习时长：计时中每秒随 Consumer 重建；计时中可在此停止。
+      final currentCol = Consumer<PracticeTimer>(builder: (_, t, _) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(mainAxisSize: MainAxisSize.min, children: [
+            Text('本次', style: TextStyle(fontSize: 12, color: p.muted)),
+            if (t.running) ...[
+              const SizedBox(width: 6),
+              TextButton(
+                onPressed: () => unawaited(stopPracticeWithTip(context, t)),
+                style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 24),
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    visualDensity: VisualDensity.compact),
+                child: const Text('停止'),
+              ),
+            ],
+          ]),
+          Text(
+            t.running ? _mmss(t.elapsedSeconds) : '0:00',
+            style: Theme.of(context).textTheme.displaySmall?.copyWith(
+                color: t.running ? p.dataHue : null,
+                fontFeatures: const [FontFeature.tabularFigures()]),
+          ),
+        ]);
+      });
+      final cols = [currentCol, ...statCols];
       if (box.maxWidth < 500) {
         return Wrap(spacing: 24, runSpacing: 12, children: cols);
       }
@@ -453,7 +487,7 @@ class _ProfilePageState extends State<ProfilePage> {
                 return Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('悬停查看单日',
+                      Text('点选日期查看详情',
                           style:
                               TextStyle(fontSize: 12, color: p.muted)),
                       const SizedBox(height: 4),
@@ -698,6 +732,7 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Widget _dataPanel(GuitarBarPalette p) {
+    // 导出（只读）与导入（覆盖现有数据）分成两组、拉开距离，避免误点。
     // 窄宽度下按钮行放不下（复核实测 360 宽溢出 23px）——上下排布；
     // 宽屏左右排布。
     return _panel(p, LayoutBuilder(builder: (ctx, box) {
@@ -711,29 +746,40 @@ class _ProfilePageState extends State<ProfilePage> {
             Text('JSON 备份（打卡/调弦/设置）或整库归档包（含曲谱与页图）',
                 style: TextStyle(fontSize: 12, color: p.muted)),
           ]);
-      final buttons = Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          crossAxisAlignment: WrapCrossAlignment.center,
+      final buttons = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            OutlinedButton(
-                onPressed: _exportData, child: const Text('导出 JSON')),
-            OutlinedButton(
-                onPressed: () => unawaited(_importData()),
-                child: const Text('导入 JSON')),
-            // 整库归档（2026-12 规格书 2.6.4）：含曲谱源文件与页图，
-            // 供 Windows → iPad 完整迁移。
-            OutlinedButton(
-                onPressed: () => unawaited(_exportZip()),
-                child: const Text('导出归档包')),
-            OutlinedButton(
-                onPressed: () => unawaited(_importZip()),
-                child: const Text('导入归档包')),
-            // 看最近一次页面识别引擎实际吐出的文字（排查"识别不出调弦"用）。
-            OutlinedButton(
-                onPressed: _showOcrDiag, child: const Text('OCR 诊断')),
+            Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  OutlinedButton(
+                      onPressed: _exportData, child: const Text('导出 JSON')),
+                  // 整库归档（2026-12 规格书 2.6.4）：含曲谱源文件与页图，
+                  // 供 Windows → iPad 完整迁移。
+                  OutlinedButton(
+                      onPressed: () => unawaited(_exportZip()),
+                      child: const Text('导出归档包')),
+                ]),
+            const SizedBox(height: 10),
+            Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text('导入会覆盖现有数据',
+                      style: TextStyle(fontSize: 12, color: p.negative)),
+                  OutlinedButton(
+                      onPressed: () => unawaited(_importData()),
+                      child: const Text('导入 JSON')),
+                  OutlinedButton(
+                      onPressed: () => unawaited(_importZip()),
+                      child: const Text('导入归档包')),
+                ]),
           ]);
-      // 阈值按 5 个按钮的总宽取：iPad 竖屏 + 界面缩放 130% 时面板内宽约
+      // 阈值按按钮组的总宽取：iPad 竖屏 + 界面缩放 130% 时面板内宽约
       // 557px，放进 Row 会溢出（走查实测约 45px）。
       if (box.maxWidth < 660) {
         return Column(
@@ -744,7 +790,7 @@ class _ProfilePageState extends State<ProfilePage> {
               buttons,
             ]);
       }
-      return Row(children: [
+      return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Expanded(child: textCol),
         buttons,
       ]);
@@ -752,21 +798,74 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _exportData() async {
-    final ok = await exportToFile(_db);
-    if (mounted && ok) {
-      showTip(context, Text('已导出'));
+    try {
+      final ok = await exportToFile(_db);
+      if (mounted && ok) {
+        showTip(context, Text('已导出'));
+      }
+    } on PlatformException catch (e) {
+      if (e.code == 'busy') return; // 导出面板已打开：忽略重复点击
+      if (mounted) showTip(context, Text('导出失败: $e'));
+    } catch (e) {
+      if (mounted) showTip(context, Text('导出失败: $e'));
     }
   }
 
-  /// 导入 JSON 备份：backup.dart 契约——失败会抛异常（事务整体回滚，
-  /// 数据库保持原状），此处 catch 并向用户提示失败原因；取消选择静默返回。
+  /// 导入 JSON 备份：选文件 → 解析校验 → 确认对话框（列明影响范围）→
+  /// 写恢复前快照 → 事务替换 → 刷新调弦/主题/快捷键状态 → 提示。
+  /// 取消选择或取消确认都静默返回，不改数据。
   Future<void> _importData() async {
     try {
-      final ok = await importFromFile(_db);
-      if (ok && mounted) {
-        showTip(context, Text('导入完成'));
-        // 导入替换练习记录表 → watch 流自动重发，统计/热力图同步刷新。
-      }
+      final parsed = await pickBackupFile();
+      if (parsed == null || !mounted) return;
+      final curSessions =
+          (await _db.select(_db.practiceSessions).get()).length;
+      final curPresets = (await _db.select(_db.tuningPresets).get()).length;
+      final curSettings = (await _db.select(_db.settings).get()).length;
+      if (!mounted) return;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('导入 JSON 备份'),
+          content: Text(
+            '将覆盖现有数据：\n'
+            '打卡记录 $curSessions 条（备份含 ${parsed.sessionCount} 条）\n'
+            '自定义调弦 $curPresets 个（备份含 ${parsed.presetCount} 个）\n'
+            '设置项 $curSettings 项（备份含 ${parsed.settingCount} 项）\n\n'
+            '导入前会自动保存当前数据快照（backup-prerestore-<时间戳>.json）。'
+            '${parsed.currentFallback ? '\n当前调弦在备份中无对应记录，导入后将回退为标准调弦。' : ''}',
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('确认导入')),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+      final report =
+          await importJsonWithSnapshot(_db, parsed, dataRoot: widget.dataRoot);
+      if (!mounted) return;
+      // 导入替换了 settings/预设：同步各依赖状态（打卡流由 drift watch 刷新）。
+      final tuning = context.read<TuningState?>();
+      final theme = context.read<ThemeSettingsState?>();
+      final shortcuts = context.read<ShortcutSettings?>();
+      if (tuning != null) await tuning.load();
+      if (theme != null) await theme.load();
+      if (shortcuts != null) await shortcuts.load();
+      if (!mounted) return;
+      showTip(
+          context,
+          Text([
+            '导入完成',
+            if (report.snapshotName != null)
+              '恢复前数据已存为 ${report.snapshotName}',
+            if (report.currentFallback) '当前调弦已回退为标准调弦',
+            '侧栏折叠与麦克风设备选择重启后生效',
+          ].join('；')));
     } catch (e) {
       if (mounted) showTip(context, Text('导入失败: $e'));
     }
@@ -778,6 +877,9 @@ class _ProfilePageState extends State<ProfilePage> {
       if (mounted && ok) {
         showTip(context, Text('已导出归档包'));
       }
+    } on PlatformException catch (e) {
+      if (e.code == 'busy') return; // 导出面板已打开：忽略重复点击
+      if (mounted) showTip(context, Text('导出失败: $e'));
     } catch (e) {
       if (mounted) showTip(context, Text('导出失败: $e'));
     }

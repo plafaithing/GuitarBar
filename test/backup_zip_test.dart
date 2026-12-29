@@ -276,4 +276,89 @@ void main() {
     expect(
         Directory(p.join(dataRoot.path, 'scores.incoming')).existsSync(), isFalse);
   });
+
+  test('RC05 空曲谱包恢复：活动目录不留旧文件，留底里仍有，再次导出不夹带', () async {
+    // 空库（没有曲谱文件）导出。
+    final zip = await buildArchive(db, dataRoot: dataRoot);
+    final dest = await Directory.systemTemp.createTemp('gb-zip-empty-');
+    addTearDown(() => dest.deleteSync(recursive: true));
+    final old = File(p.join(dest.path, 'scores', '1', 'recordings', 'old.wav'))
+      ..createSync(recursive: true);
+    old.writeAsStringSync('test');
+
+    await restoreArchive(zip, dataRoot: dest);
+    expect(Directory(p.join(dest.path, 'scores.incoming')).existsSync(), isTrue,
+        reason: '没有曲谱文件也建空暂存目录');
+    await applyPendingRestore(dest);
+
+    expect(old.existsSync(), isFalse, reason: '活动目录无旧文件');
+    expect(Directory(p.join(dest.path, 'scores')).existsSync(), isTrue);
+    final backups = dest
+        .listSync()
+        .whereType<Directory>()
+        .where((d) => p.basename(d.path).startsWith('backup-preimport-'))
+        .toList();
+    expect(backups, hasLength(1));
+    expect(
+        File(p.join(backups.single.path, 'scores', '1', 'recordings', 'old.wav'))
+            .existsSync(),
+        isTrue,
+        reason: '恢复前留底仍含旧文件');
+
+    // 再次导出不应夹带旧录音。
+    final restored = AppDatabase(
+        NativeDatabase(File(p.join(dest.path, 'guitarbar.sqlite'))));
+    addTearDown(restored.close);
+    final zip2 = await buildArchive(restored, dataRoot: dest);
+    final names = ZipDecoder()
+        .decodeBytes(zip2)
+        .files
+        .where((f) => f.isFile)
+        .map((f) => f.name)
+        .toList();
+    expect(names, ['guitarbar.sqlite']);
+  });
+
+  test('RC05 曲谱目录切换失败：已换入的库文件回滚，暂存保留，解除占用后可重试',
+      () async {
+    final zip = await buildArchive(db, dataRoot: dataRoot);
+    final dest = await Directory.systemTemp.createTemp('gb-zip-rollback-');
+    addTearDown(() => dest.deleteSync(recursive: true));
+    final activeDb = File(p.join(dest.path, 'guitarbar.sqlite'))
+      ..writeAsBytesSync([1]);
+    final keep = File(p.join(dest.path, 'scores', '1', 'keep.txt'))
+      ..createSync(recursive: true);
+    keep.writeAsStringSync('keep');
+    await restoreArchive(zip, dataRoot: dest);
+
+    // 占住活动曲谱目录里的一个文件：Windows 下目录内有文件被占用（不共享
+    // 删除）时目录不能改名，曲谱目录这一项换入失败。
+    final lock = AppDatabase(
+        NativeDatabase(File(p.join(dest.path, 'scores', '1', 'lock.db'))));
+    try {
+      await lock.customStatement('PRAGMA user_version');
+
+      await expectLater(
+          applyPendingRestore(dest), throwsA(isA<FileSystemException>()));
+
+      // 库文件这一项已经换入过 → 必须回滚回旧库；活动曲谱目录原样。
+      expect(activeDb.readAsBytesSync(), [1]);
+      expect(keep.readAsStringSync(), 'keep');
+      // 暂存与完成标记保留：下次启动再试。
+      expect(File(p.join(dest.path, 'guitarbar.sqlite.incoming')).existsSync(),
+          isTrue);
+      expect(Directory(p.join(dest.path, 'scores.incoming')).existsSync(),
+          isTrue);
+      expect(File(p.join(dest.path, 'guitarbar.restore-ready')).existsSync(),
+          isTrue);
+    } finally {
+      await lock.close();
+    }
+
+    // 解除占用后重试成功：活动目录换成包内容（空）。
+    await applyPendingRestore(dest);
+    expect(keep.existsSync(), isFalse);
+    expect(File(p.join(dest.path, 'guitarbar.sqlite')).readAsBytesSync(),
+        isNot([1]));
+  }, testOn: 'windows');
 }

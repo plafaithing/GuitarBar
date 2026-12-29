@@ -635,4 +635,130 @@ void main() {
     expect(find.text('保存调弦'), findsNothing);
     expect(find.text('返回曲谱'), findsOneWidget);
   });
+
+  testWidgets('R04 返回曲谱清理失败：保留会话与入口，重试后正常返回', (tester) async {
+    final id = await insertScore('我的曲子', _odd);
+    await pumpApp(tester);
+    await pushScore(tester, id);
+    await tester.tap(find.textContaining('E2 - A2 - D3'));
+    await settleRoute(tester);
+    expect(jump.active, isTrue);
+    final stagedId = int.parse(tuning.staging!.id.substring('custom-'.length));
+    await db.customStatement(
+        "CREATE TRIGGER fail_del BEFORE DELETE ON tuning_presets "
+        "WHEN OLD.id = $stagedId BEGIN SELECT RAISE(ABORT, '模拟删除失败'); END");
+    await tester.tap(find.text('返回曲谱'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(jump.active, isTrue, reason: '清理失败：会话保留');
+    expect(find.byType(ScoreDetailPage), findsNothing, reason: '未离开调音器页');
+    expect(find.text('返回曲谱'), findsOneWidget, reason: '入口还在，可重试');
+    expect(find.textContaining('返回曲谱失败'), findsOneWidget);
+    expect(tuning.staging?.name, '我的曲子-暂存');
+    await db.customStatement('DROP TRIGGER fail_del');
+    await tester.tap(find.text('返回曲谱'));
+    await settleRoute(tester);
+    expect(jump.active, isFalse);
+    expect(tuning.staging, isNull);
+    expect(find.byType(ScoreDetailPage), findsOneWidget);
+  });
+
+  testWidgets('R04 新建同音高预设后清理失败：事务回滚保留暂存，再从列表选中即重试成功',
+      (tester) async {
+    const gbNotes = ['D2', 'A2', 'D3', 'Gb3', 'B3', 'D4'];
+    final id = await insertScore('夜航曲', gbNotes);
+    await pumpApp(tester);
+    await pushScore(tester, id);
+    await tester.tap(find.textContaining('调弦 D2 - A2 - D3 - Gb3 - B3 - D4'));
+    await settleRoute(tester);
+    final staged = tuning.staging!;
+    final stagedId = int.parse(staged.id.substring('custom-'.length));
+    await db.customStatement(
+        "CREATE TRIGGER fail_del BEFORE DELETE ON tuning_presets "
+        "WHEN OLD.id = $stagedId BEGIN SELECT RAISE(ABORT, '模拟删除失败'); END");
+
+    await tester.tap(find.text('夜航曲-暂存'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('新建'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('preset-name')), '手动夜航');
+    Future<void> pick(int stringNumber, String keyId) async {
+      await tester.tap(find.byKey(ValueKey('string-$stringNumber')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ValueKey('piano-$keyId')));
+      await tester.pumpAndSettle();
+    }
+
+    await pick(6, 'D');
+    await pick(3, 'F#');
+    await pick(1, 'D');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+
+    // 切换 + 清理同一事务：清理失败 → 当前预设与暂存都保持提交前状态。
+    expect(tuning.staging?.id, staged.id, reason: '暂存保留');
+    expect(tuning.current.id, staged.id, reason: '当前预设未变');
+    expect(tuning.custom.map((t) => t.name).toSet(), {'夜航曲-暂存', '手动夜航'});
+    expect(find.textContaining('切换失败'), findsOneWidget);
+    expect(find.text('保存调弦'), findsOneWidget, reason: '暂存还在，保存入口还在');
+
+    // 撤掉故障后，在仍打开的调弦列表里选中新建的预设 → 同一事务重试成功。
+    await db.customStatement('DROP TRIGGER fail_del');
+    await tester.tap(find.text('手动夜航'));
+    await tester.pumpAndSettle();
+    final created = tuning.custom.single;
+    expect(created.name, '手动夜航');
+    expect(tuning.current.id, created.id);
+    expect(tuning.staging, isNull);
+    expect(tuning.custom, hasLength(1));
+    expect(find.text('保存调弦'), findsNothing);
+  });
+
+  testWidgets('R04 预设面板里点选暂存自己：只切换，不删除暂存、不悬空', (tester) async {
+    final id = await insertScore('我的曲子', _odd);
+    await pumpApp(tester);
+    await pushScore(tester, id);
+    await tester.tap(find.textContaining('E2 - A2 - D3'));
+    await settleRoute(tester);
+    expect(tuning.staging?.name, '我的曲子-暂存');
+    expect(tuning.current.id, tuning.staging!.id);
+
+    // 打开预设面板，直接点带「未保存」的暂存行。
+    await tester.tap(find.text('我的曲子-暂存'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('我的曲子-暂存').last);
+    await tester.pumpAndSettle();
+
+    expect(tuning.staging?.name, '我的曲子-暂存', reason: '暂存不能被删掉');
+    expect(tuning.current.id, tuning.staging!.id, reason: '当前仍指向存在的暂存');
+    expect(tuning.custom, hasLength(1));
+    expect((await db.select(db.tuningPresets).get()), hasLength(1));
+    expect(find.text('保存调弦'), findsOneWidget, reason: '保存入口仍在');
+    // 库里 currentTuning 指向的预设有对应行（不悬空）。
+    final cur = (await (db.select(db.settings)
+              ..where((t) => t.key.equals('currentTuning')))
+            .getSingleOrNull())
+        ?.value;
+    expect(cur, tuning.staging!.id);
+    // 暂存是会话内临时状态（load 会清残留暂存），这里只核对库内指向一致。
+    final rowIds = [for (final r in await db.select(db.tuningPresets).get()) 'custom-${r.id}'];
+    expect(rowIds, contains(cur));
+  });
+
+  testWidgets('RC01 历史五弦记录：点调弦不跳转、不建暂存、无断言，提示原因',
+      (tester) async {
+    final id = await insertScore('老谱', ['B1', 'E2', 'A2', 'D3', 'G3']);
+    await pumpApp(tester);
+    await pushScore(tester, id);
+    await tester.tap(find.textContaining('B1 - E2'));
+    await settleRoute(tester);
+
+    expect(tester.takeException(), isNull);
+    expect(find.byType(ScoreDetailPage), findsOneWidget, reason: '留在原页');
+    expect(tuning.staging, isNull);
+    expect(tuning.custom, isEmpty);
+    expect(await db.select(db.tuningPresets).get(), isEmpty);
+    expect(find.textContaining('不是六根有效音名'), findsOneWidget);
+    expect(jump.active, isFalse);
+  });
 }

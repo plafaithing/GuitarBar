@@ -260,4 +260,32 @@ void main() {
     expect(jump.active, isTrue);
     await teardownTree(tester);
   });
+
+  testWidgets('R04 切页签清理暂存失败：会话保留，故障撤销后再切页即清理', (tester) async {
+    tester.view.physicalSize = const Size(820, 1000);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await pumpRoot(tester);
+    await tuning.applyScoreTuning('我的曲子', _odd);
+    jump.begin(1);
+    await settle(tester);
+    final stagedId = int.parse(tuning.staging!.id.substring('custom-'.length));
+    await db.customStatement(
+        "CREATE TRIGGER fail_del BEFORE DELETE ON tuning_presets "
+        "WHEN OLD.id = $stagedId BEGIN SELECT RAISE(ABORT, '模拟删除失败'); END");
+
+    await tapTab(tester, '个人中心');
+    expect(jump.active, isTrue, reason: '清理失败：会话保留');
+    expect(tuning.staging, isNotNull);
+    expect(find.textContaining('清理失败'), findsOneWidget);
+
+    await db.customStatement('DROP TRIGGER fail_del');
+    await tapTab(tester, '调音器');
+    expect(find.text('返回曲谱'), findsOneWidget, reason: '回到调音器仍可重试');
+    await tapTab(tester, '工具箱');
+    expect(jump.active, isFalse, reason: '清理成功后会话结束');
+    expect(tuning.staging, isNull);
+    await teardownTree(tester);
+  });
 }

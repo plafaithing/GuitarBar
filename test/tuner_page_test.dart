@@ -1,12 +1,15 @@
 // 调音页的读数与动画（2026-12-11 稳定性升级）：设计文档的 TW-01 至 TW-04。
 // 音高来自注入的假流（每帧 43ms），时钟也由测试控制，不需要麦克风。
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:record/record.dart';
 import 'package:guitarbar/audio/guitar_audition.dart';
 import 'package:guitarbar/audio/mic_pitch_stream.dart';
 import 'package:guitarbar/audio/pitch_detector.dart';
@@ -110,7 +113,168 @@ Future<double> _settledX(_Feed feed, WidgetTester tester, PitchEstimate e,
 double _midX(WidgetTester tester) =>
     tester.getRect(find.byType(TunerPage)).center.dx;
 
+// —— R03：真实 `_startMic` 路径（权限/设备失败与恢复）的接缝夹具 ——
+const _wasapiChannel = EventChannel('guitarbar/wasapi_capture');
+
+/// 替换权限、设备枚举与 WASAPI 通道，记录开/停流次数，不碰真实设备。
+class _MicHarness {
+  bool permitted = true;
+  List<InputDevice> devices = [];
+  bool failDevice = false;
+  int permissionCalls = 0;
+  int listens = 0;
+  int cancels = 0;
+  int active = 0;
+  int maxActive = 0;
+  final openedDeviceIds = <String>[];
+
+  void install() {
+    final mic = MicPitchStream.I;
+    mic.hasPermissionForTest = () async {
+      permissionCalls++;
+      return permitted;
+    };
+    mic.listDevicesForTest = () async => List.of(devices);
+    mic.recordStreamForTest = (config) async {
+      if (failDevice) {
+        throw PlatformException(code: 'open_failed', message: '设备被占用');
+      }
+      return const Stream<Uint8List>.empty();
+    };
+    final m = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    m.setMockMethodCallHandler(
+        const MethodChannel('com.llfbandit.record/messages'),
+        (call) async => null);
+    m.setMockStreamHandler(_wasapiChannel, _FakeWasapi(this));
+  }
+
+  void uninstall() {
+    final mic = MicPitchStream.I;
+    mic.hasPermissionForTest = null;
+    mic.listDevicesForTest = null;
+    mic.recordStreamForTest = null;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(_wasapiChannel, null);
+  }
+}
+
+class _FakeWasapi extends MockStreamHandler {
+  _FakeWasapi(this.mic);
+  final _MicHarness mic;
+  int _open = 0;
+
+  @override
+  void onListen(Object? arguments, MockStreamHandlerEventSink events) {
+    _open++;
+    mic.listens++;
+    mic.openedDeviceIds.add((arguments as Map)['deviceId'] as String? ?? '');
+    mic.active++;
+    if (mic.active > mic.maxActive) mic.maxActive = mic.active;
+    if (mic.failDevice) {
+      events.success(const {'type': 'error'});
+    } else {
+      events.success(const {
+        'type': 'format',
+        'sampleRate': 48000,
+        'channels': 1,
+        'format': 'float32',
+        'raw': true,
+      });
+    }
+  }
+
+  @override
+  void onCancel(Object? arguments) {
+    if (_open <= 0) return;
+    _open--;
+    mic.cancels++;
+    mic.active--;
+  }
+}
+
+class _RealFeed {
+  final active = ValueNotifier<bool>(true);
+  int now = 0;
+  late TuningState tuning;
+}
+
+Future<void> _flush(WidgetTester tester, {int rounds = 12}) async {
+  for (var i = 0; i < rounds; i++) {
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 4)));
+    await tester.pump(const Duration(milliseconds: 10));
+  }
+}
+
+Future<void> _waitFor(
+    WidgetTester tester, bool Function() ready) async {
+  for (var i = 0; i < 30 && !ready(); i++) {
+    await _flush(tester, rounds: 2);
+  }
+}
+
+Future<_RealFeed> _pumpMicTuner(WidgetTester tester,
+    {String? savedDeviceId}) async {
+  tester.view.physicalSize = const Size(900, 1400);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  final db = AppDatabase(NativeDatabase.memory());
+  addTearDown(db.close);
+  if (savedDeviceId != null) {
+    await db.into(db.settings).insertOnConflictUpdate(
+        SettingsCompanion.insert(key: 'micDeviceId', value: savedDeviceId));
+  }
+  final tuning = TuningState(db);
+  await tuning.load();
+  final feed = _RealFeed()..tuning = tuning;
+  addTearDown(feed.active.dispose);
+  await tester.pumpWidget(MultiProvider(
+    providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<TuningState>.value(value: tuning),
+      ChangeNotifierProvider<TuningJump>.value(value: TuningJump()),
+      ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
+    ],
+    child: MaterialApp(
+      theme: GuitarBarTheme.light(),
+      home: Scaffold(
+        body: ValueListenableBuilder<bool>(
+          valueListenable: feed.active,
+          builder: (_, active, _) => TunerPage(
+              active: active,
+              nowMs: () => feed.now,
+              gridFlow: Duration.zero),
+        ),
+      ),
+    ),
+  ));
+  await _flush(tester);
+  return feed;
+}
+
+Future<void> _cleanupMic(WidgetTester tester) async {
+  unawaited(MicPitchStream.I.stop());
+  for (var i = 0; i < 40 && MicPitchStream.I.captureMode.isNotEmpty; i++) {
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 5)));
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+  await tester.pumpWidget(const SizedBox.shrink());
+  await tester.pump(const Duration(seconds: 5));
+  await _flush(tester);
+}
+
 void main() {
+  setUp(() {
+    // 录音插件的平台通道打桩：AudioRecorder 构造/停止都走它，测试环境
+    // 不连真实设备（R03 用例在此基础上再替换权限/流/设备枚举）。
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+            const MethodChannel('com.llfbandit.record/messages'),
+            (call) async => null);
+  });
+
   testWidgets('TW-01 断音期间目标环留在原地，不弹回中轴', (tester) async {
     final feed = await _pumpTuner(tester);
     // A2 偏低约 56 音分：指针位置限制在 -50。
@@ -696,5 +860,356 @@ void main() {
     await feed.play(tester, _note('E2', 30), 6);
     expect(buttonColor(0), green);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('R03 权限被拒：页面内面板不显示弹拨提示，重试仍在拒保持、放行后恢复',
+      (tester) async {
+    final mic = _MicHarness()..permitted = false;
+    mic.install();
+    try {
+      await _pumpMicTuner(tester);
+      await _waitFor(
+          tester, () => find.byKey(const Key('tuner-mic-error')).evaluate().isNotEmpty);
+      expect(find.byKey(const Key('tuner-mic-error')), findsOneWidget);
+      expect(find.text('麦克风未开启'), findsOneWidget);
+      expect(find.byKey(const Key('tuner-mic-retry')), findsOneWidget);
+      if (Platform.isWindows) {
+        expect(find.textContaining('隐私和安全性 › 麦克风'), findsOneWidget);
+      }
+      expect(find.text('弹拨任意琴弦开始调音'), findsNothing,
+          reason: '失败时不能误导用户去弹琴');
+      expect(find.byType(SnackBar), findsNothing, reason: '失败不弹根 SnackBar');
+      expect(mic.permissionCalls, 1);
+      expect(mic.listens, 0);
+
+      // 仍拒绝时点重试：保持面板，不打开流。
+      await tester.tap(find.byKey(const Key('tuner-mic-retry')));
+      await _flush(tester);
+      expect(find.byKey(const Key('tuner-mic-error')), findsOneWidget);
+      expect(mic.permissionCalls, 2);
+      expect(mic.listens, 0);
+      expect(find.text('弹拨任意琴弦开始调音'), findsNothing);
+
+      // 系统已授权后点重试：面板消失、进入监听、恢复提示。
+      mic.permitted = true;
+      await tester.tap(find.byKey(const Key('tuner-mic-retry')));
+      await _waitFor(tester,
+          () => find.byKey(const Key('tuner-mic-error')).evaluate().isEmpty);
+      await _flush(tester);
+      expect(find.byKey(const Key('tuner-mic-error')), findsNothing);
+      expect(MicPitchStream.I.captureMode, 'wasapi-raw');
+      expect(mic.listens, 1);
+      expect(find.text('弹拨任意琴弦开始调音'), findsOneWidget);
+    } finally {
+      await _cleanupMic(tester);
+      mic.uninstall();
+    }
+  });
+
+  testWidgets('R03 权限被拒后切页再回：自动重试，失败保持面板、放行后恢复且不弹底栏提示',
+      (tester) async {
+    final mic = _MicHarness()..permitted = false;
+    mic.install();
+    try {
+      final feed = await _pumpMicTuner(tester);
+      await _waitFor(tester, () => mic.permissionCalls >= 1);
+      expect(find.byKey(const Key('tuner-mic-error')), findsOneWidget);
+
+      // 切到别的页签：不采集、不弹提示。
+      feed.active.value = false;
+      await _flush(tester);
+      expect(MicPitchStream.I.captureMode, isEmpty);
+      expect(find.byType(SnackBar), findsNothing);
+
+      // 回来仍被拒：自动重试失败，面板保持。
+      feed.active.value = true;
+      await _flush(tester);
+      expect(mic.permissionCalls, 2);
+      expect(find.byKey(const Key('tuner-mic-error')), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+
+      // 放行后切走再回来：自动重试成功，面板消失、进入监听。
+      feed.active.value = false;
+      await _flush(tester);
+      mic.permitted = true;
+      feed.active.value = true;
+      await _waitFor(tester,
+          () => find.byKey(const Key('tuner-mic-error')).evaluate().isEmpty);
+      await _flush(tester);
+      expect(find.byKey(const Key('tuner-mic-error')), findsNothing);
+      expect(MicPitchStream.I.captureMode, 'wasapi-raw');
+      expect(mic.listens, 1);
+      expect(find.byType(SnackBar), findsNothing);
+    } finally {
+      await _cleanupMic(tester);
+      mic.uninstall();
+    }
+  });
+
+  testWidgets('R03 设备被占用：设备类文案与原因，可重试恢复', (tester) async {
+    final mic = _MicHarness()..failDevice = true;
+    mic.install();
+    try {
+      await _pumpMicTuner(tester);
+      await _waitFor(
+          tester, () => find.byKey(const Key('tuner-mic-error')).evaluate().isNotEmpty);
+      expect(find.text('麦克风未开启'), findsOneWidget);
+      expect(find.text('麦克风打开失败，请检查设备是否被占用后重试'), findsOneWidget);
+      expect(find.textContaining('原因：'), findsOneWidget);
+      expect(find.textContaining('隐私和安全性'), findsNothing,
+          reason: '设备类失败不应给权限引导');
+      expect(find.text('弹拨任意琴弦开始调音'), findsNothing);
+      expect(find.byType(SnackBar), findsNothing);
+
+      mic.failDevice = false;
+      await tester.tap(find.byKey(const Key('tuner-mic-retry')));
+      await _waitFor(tester,
+          () => find.byKey(const Key('tuner-mic-error')).evaluate().isEmpty);
+      await _flush(tester);
+      expect(find.byKey(const Key('tuner-mic-error')), findsNothing);
+      expect(MicPitchStream.I.captureMode, 'wasapi-raw');
+    } finally {
+      await _cleanupMic(tester);
+      mic.uninstall();
+    }
+  });
+
+  testWidgets('R03 设备被移除：回退默认并重启成功才提示回退成功', (tester) async {
+    final mic = _MicHarness()
+      ..devices = [InputDevice(id: 'dev-a', label: 'USB 麦')];
+    mic.install();
+    try {
+      await _pumpMicTuner(tester, savedDeviceId: 'dev-a');
+      await _waitFor(tester, () => mic.openedDeviceIds.isNotEmpty);
+      await _flush(tester);
+      expect(mic.openedDeviceIds, ['dev-a']);
+
+      // 拔出设备：回退系统默认并重新打开采集，成功才提示。
+      mic.devices = [];
+      await tester.pump(const Duration(seconds: 2));
+      await _waitFor(tester, () => mic.openedDeviceIds.length >= 2);
+      await _flush(tester);
+      expect(mic.openedDeviceIds, ['dev-a', '']);
+      expect(mic.maxActive, 1, reason: '旧流先停再开新流，始终最多一条');
+      expect(mic.active, 1);
+      expect(find.byKey(const Key('tuner-mic-error')), findsNothing);
+      expect(find.text('设备已移除，已回退系统默认设备'), findsOneWidget);
+    } finally {
+      await _cleanupMic(tester);
+      mic.uninstall();
+    }
+  });
+
+  testWidgets('R03 设备被移除后默认设备打不开：走失败面板，不提示回退成功', (tester) async {
+    final mic = _MicHarness()
+      ..devices = [InputDevice(id: 'dev-a', label: 'USB 麦')];
+    mic.install();
+    try {
+      await _pumpMicTuner(tester, savedDeviceId: 'dev-a');
+      await _waitFor(tester, () => mic.openedDeviceIds.isNotEmpty);
+      await _flush(tester);
+      expect(mic.openedDeviceIds, ['dev-a']);
+
+      mic
+        ..devices = []
+        ..failDevice = true;
+      await tester.pump(const Duration(seconds: 2));
+      await _waitFor(
+          tester, () => find.byKey(const Key('tuner-mic-error')).evaluate().isNotEmpty);
+      expect(mic.openedDeviceIds, ['dev-a', '']);
+      expect(find.text('设备已移除，已回退系统默认设备'), findsNothing);
+      expect(find.byKey(const Key('tuner-mic-error')), findsOneWidget);
+      expect(find.text('麦克风打开失败，请检查设备是否被占用后重试'), findsOneWidget);
+    } finally {
+      await _cleanupMic(tester);
+      mic.uninstall();
+    }
+  });
+
+  testWidgets('R03 始终最多一条采集流，离页停止、回来恢复', (tester) async {
+    final mic = _MicHarness();
+    mic.install();
+    try {
+      final feed = await _pumpMicTuner(tester);
+      await _waitFor(tester, () => MicPitchStream.I.captureMode.isNotEmpty);
+      expect(MicPitchStream.I.captureMode, 'wasapi-raw');
+      expect(mic.listens, 1);
+      expect(mic.active, 1);
+      expect(mic.maxActive, 1);
+
+      feed.active.value = false;
+      await _waitFor(tester, () => MicPitchStream.I.captureMode.isEmpty);
+      await _flush(tester);
+      expect(MicPitchStream.I.captureMode, isEmpty);
+      expect(mic.active, 0);
+      expect(mic.cancels, 1);
+
+      feed.active.value = true;
+      await _waitFor(tester, () => MicPitchStream.I.captureMode.isNotEmpty);
+      await _flush(tester);
+      expect(MicPitchStream.I.captureMode, 'wasapi-raw');
+      expect(mic.listens, 2);
+      expect(mic.active, 1);
+      expect(mic.maxActive, 1);
+    } finally {
+      await _cleanupMic(tester);
+      mic.uninstall();
+    }
+  });
+
+  testWidgets('R03 采集流被外部结束：显示中断面板，设备轮询自动重开恢复', (tester) async {
+    final mic = _MicHarness();
+    mic.install();
+    try {
+      await _pumpMicTuner(tester);
+      await _waitFor(tester, () => MicPitchStream.I.captureMode.isNotEmpty);
+      expect(find.byKey(const Key('tuner-mic-error')), findsNothing);
+
+      // 模拟后台/锁屏时系统停掉采集（root 生命周期里调 stop）。
+      unawaited(MicPitchStream.I.stop());
+      await _flush(tester);
+      expect(find.byKey(const Key('tuner-mic-error')), findsOneWidget);
+      expect(find.text('麦克风未开启'), findsOneWidget);
+      expect(find.textContaining('弹拨任意琴弦开始调音'), findsNothing);
+
+      // 不点重试：2 秒设备轮询发现"用户想开着但没有流"就自动重开。
+      await tester.pump(const Duration(seconds: 2));
+      await _waitFor(tester, () => MicPitchStream.I.captureMode.isNotEmpty);
+      await _flush(tester);
+      expect(find.byKey(const Key('tuner-mic-error')), findsNothing,
+          reason: '自动重开成功后清除失败面板');
+      expect(mic.active, 1, reason: '仍然只有一条采集流');
+    } finally {
+      await _cleanupMic(tester);
+      mic.uninstall();
+    }
+  });
+
+  testWidgets('RC04 权限被拒后静置十秒：权限只查一次，设备不变不重建；点重试可恢复',
+      (tester) async {
+    final mic = _MicHarness()..permitted = false;
+    mic.install();
+    try {
+      await _pumpMicTuner(tester);
+      await _waitFor(tester,
+          () => find.byKey(const Key('tuner-mic-error')).evaluate().isNotEmpty);
+      expect(mic.permissionCalls, 1);
+
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(seconds: 2));
+        await _flush(tester);
+      }
+      expect(mic.permissionCalls, 1, reason: '设备不变时轮询不重复查权限');
+      expect(mic.listens, 0);
+
+      // 设备列表变了（多了一个）但仍在拒绝：也不自动重开。
+      mic.devices = [InputDevice(id: 'dev-b', label: '新设备')];
+      await tester.pump(const Duration(seconds: 2));
+      await _flush(tester);
+      expect(mic.permissionCalls, 1);
+      expect(mic.listens, 0);
+
+      // 放行后点重试：恢复采集。
+      mic.permitted = true;
+      await tester.tap(find.byKey(const Key('tuner-mic-retry')));
+      await _waitFor(tester,
+          () => find.byKey(const Key('tuner-mic-error')).evaluate().isEmpty);
+      await _flush(tester);
+      expect(mic.listens, 1);
+    } finally {
+      await _cleanupMic(tester);
+      mic.uninstall();
+    }
+  });
+
+  testWidgets('RC04 启动时设备枚举慢于首个轮询：轮询已判拒绝后不再重复查权限',
+      (tester) async {
+    final mic = _MicHarness()
+      ..permitted = false
+      ..devices = [InputDevice(id: 'dev-a', label: 'USB 麦')];
+    mic.install();
+    // 首次枚举（_initDevices）卡住，直到首个轮询走完"设备变化"分支。
+    final gate = Completer<void>();
+    var first = true;
+    MicPitchStream.I.listDevicesForTest = () async {
+      if (first) {
+        first = false;
+        await gate.future;
+      }
+      return List.of(mic.devices);
+    };
+    try {
+      await _pumpMicTuner(tester);
+      await tester.pump(const Duration(seconds: 2));
+      await _waitFor(tester, () => mic.permissionCalls >= 1);
+      expect(find.byKey(const Key('tuner-mic-error')), findsOneWidget);
+      gate.complete();
+      await _flush(tester);
+      expect(mic.permissionCalls, 1, reason: '_initDevices 完成后不再启动');
+      expect(mic.listens, 0);
+    } finally {
+      if (!gate.isCompleted) gate.complete();
+      await _cleanupMic(tester);
+      mic.uninstall();
+    }
+  });
+
+  testWidgets('2.0 矮窗口（360×660，文字 150%）：首屏保留六弦与音准反馈', (tester) async {
+    await loadScoreFonts();
+    tester.view.physicalSize = const Size(360, 660);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    final tuning = TuningState(db);
+    await tuning.load();
+    final feed = StreamController<PitchEstimate?>();
+    addTearDown(feed.close);
+    await tester.pumpWidget(MultiProvider(
+      providers: [
+        Provider<AppDatabase>.value(value: db),
+        ChangeNotifierProvider<TuningState>.value(value: tuning),
+        ChangeNotifierProvider<TuningJump>.value(value: TuningJump()),
+        ChangeNotifierProvider(create: (_) => ThemeSettingsState(db)..load()),
+      ],
+      child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: const TextScaler.linear(1.5)),
+            child: child!),
+        home: Scaffold(
+          appBar: AppBar(title: const Text('调音器')),
+          body: TunerPage(
+              pitchStream: feed.stream,
+              nowMs: () => 0,
+              gridFlow: Duration.zero),
+          bottomNavigationBar: NavigationBar(
+            selectedIndex: 0,
+            destinations: const [
+              NavigationDestination(icon: Icon(Icons.music_note), label: '调音器'),
+              NavigationDestination(
+                  icon: Icon(Icons.home_repair_service), label: '工具箱'),
+              NavigationDestination(icon: Icon(Icons.person), label: '个人中心'),
+            ],
+          ),
+        ),
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.takeException(), isNull);
+    // 底部导航之上是首屏可见区域（body 高 660−56−80 = 524）。
+    final body = tester.getRect(find.byType(TunerPage));
+    for (var i = 0; i < 6; i++) {
+      final rect = tester.getRect(find.byKey(ValueKey('string-button-$i')));
+      expect(rect.top, greaterThanOrEqualTo(body.top), reason: '第 ${i + 1} 弦在首屏内');
+      expect(rect.bottom, lessThanOrEqualTo(body.bottom),
+          reason: '第 ${i + 1} 弦按钮不被底部设备栏/导航挤出首屏');
+    }
+    // 音准反馈（目标环 + 状态胶囊）也在首屏。
+    expect(tester.getRect(_ring).bottom, lessThanOrEqualTo(body.bottom));
+    expect(find.text('弹拨任意琴弦开始调音'), findsOneWidget);
   });
 }

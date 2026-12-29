@@ -178,6 +178,14 @@ class MicPitchStream {
   Future<Stream<Uint8List>> Function(RecordConfig config)?
       recordStreamForTest;
 
+  /// 测试接缝：非空时用它替代录音插件的权限检查（调音页权限拒绝/恢复路径）。
+  @visibleForTesting
+  Future<bool> Function()? hasPermissionForTest;
+
+  /// 测试接缝：非空时用它替代录音插件的设备枚举（设备拔出/列表变化路径）。
+  @visibleForTesting
+  Future<List<InputDevice>> Function()? listDevicesForTest;
+
   PitchWindower _windower =
       PitchWindower(windowSamples: 4096, hopSamples: 2048);
   StreamSubscription<Uint8List>? _rawSub;
@@ -276,7 +284,8 @@ class MicPitchStream {
   String callbackErrSt = '';
 
   /// 系统输入设备列表（供调音页设备选择器）。
-  Future<List<InputDevice>> listDevices() => _rec.listInputDevices();
+  Future<List<InputDevice>> listDevices() =>
+      listDevicesForTest?.call() ?? _rec.listInputDevices();
 
   Future<Stream<PitchEstimate?>> start({String? deviceId}) async {
     if (_busy || _rawSub != null || _wasapiSub != null) {
@@ -288,7 +297,10 @@ class MicPitchStream {
     // 同一次监听"，停止或重新开始之后，旧会话迟到的工作一律作废。
     final session = ++_session;
     try {
-      if (recordStreamForTest == null && !await _rec.hasPermission()) {
+      final permitted = hasPermissionForTest != null
+          ? await hasPermissionForTest!()
+          : recordStreamForTest != null || await _rec.hasPermission();
+      if (!permitted) {
         throw StateError('麦克风权限被拒绝');
       }
       _out ??= StreamController<PitchEstimate?>();
@@ -649,14 +661,28 @@ class MicPitchStream {
 
   Future<void> stop() async {
     noteRecorderStopped();
-    await _wasapiSub?.cancel();
+    // 停止是清理路径：底层某一步（设备已拔出/平台通道异常）抛错也必须
+    // 把状态清干净，否则残留 captureMode/_out 会让后续重新打开失败。
+    try {
+      await _wasapiSub?.cancel();
+    } catch (_) {}
     _wasapiSub = null;
     _wasapiReady = false;
-    await _rawSub?.cancel();
+    try {
+      await _rawSub?.cancel();
+    } catch (_) {}
     _rawSub = null;
-    await _rec.stop();
-    await _out?.close();
+    if (recordStreamForTest == null) {
+      try {
+        await _rec.stop();
+      } catch (_) {}
+    }
+    // close() 在没有监听者时可能一直不完成：停止不等它，状态立即复位。
+    final out = _out;
     _out = null;
+    if (out != null) {
+      unawaited(out.close().catchError((Object _) {}));
+    }
     _busy = false;
     _formatLocked = false;
     _rotating = false;

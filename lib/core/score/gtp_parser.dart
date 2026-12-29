@@ -154,14 +154,18 @@ ScoreIr parseGpif(String xml, {String? sourceName}) {
 
   var tuning = const <String>[];
   var capo = 0;
+  int? stringCount;
   final properties = _child(track, 'Properties');
   if (properties != null) {
     for (final prop in properties.findElements('Property')) {
       switch (prop.getAttribute('name')) {
         case 'Tuning':
           final pitches = _childText(prop, 'Pitches')?.trim() ?? '';
+          // 声明弦数按 Pitches 的项数算（不按解析成功的音高数）——RC01。
+          final tokens = pitches.split(_ws).where((s) => s.isNotEmpty).toList();
+          stringCount = tokens.length;
           tuning = [
-            for (final s in pitches.split(_ws))
+            for (final s in tokens)
               if (int.tryParse(s) case final midi?) Note(midi).name,
           ];
           break;
@@ -314,6 +318,7 @@ ScoreIr parseGpif(String xml, {String? sourceName}) {
     timeSignature: timeSignature,
     tuning: tuning,
     capo: capo,
+    stringCount: stringCount,
     capoApplied: false, // gpif fret = 绝对品（制谱基准 同款），发声时加 capo
     tracks: [
       TrackIr(name: trackName.isEmpty ? '主旋律' : trackName, measures: measures),

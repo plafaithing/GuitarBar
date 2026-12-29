@@ -2554,6 +2554,66 @@ void main() {
     expect(session.results, [null]);
   });
 
+  // 窄屏键盘边缘渐隐
+  testWidgetsWithSemantics('边缘渐隐：窄屏键盘按滚动位置显示左右渐隐，滚到末尾右渐隐消失并点到 B',
+      (tester) async {
+    await pumpEditor(tester, size: const Size(360, 700));
+    expect(find.byKey(const ValueKey('piano-fade-left')), findsNothing);
+    expect(find.byKey(const ValueKey('piano-fade-right')), findsOneWidget);
+    expect(
+        tester
+            .widget<IgnorePointer>(
+                find.byKey(const ValueKey('piano-fade-right')))
+            .ignoring,
+        isTrue,
+        reason: '渐隐层不拦截点击热区');
+    final scroll = find.descendant(
+        of: find.byKey(const Key('piano-keys')),
+        matching: find.byType(SingleChildScrollView));
+    await tester.drag(scroll, const Offset(-300, 0));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('piano-fade-right')), findsNothing);
+    expect(find.byKey(const ValueKey('piano-fade-left')), findsOneWidget);
+    await tapPiano(tester, 'B');
+    expect(stringName(tester, 6), 'B1');
+    await tester.drag(scroll, const Offset(300, 0));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('piano-fade-left')), findsNothing);
+    expect(find.byKey(const ValueKey('piano-fade-right')), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgetsWithSemantics('宽屏键盘不滚动时无边缘渐隐', (tester) async {
+    await pumpEditor(tester);
+    expect(find.byKey(const ValueKey('piano-fade-left')), findsNothing);
+    expect(find.byKey(const ValueKey('piano-fade-right')), findsNothing);
+  });
+
+  // 首次点弦提示
+  testWidgetsWithSemantics('首次提示「再点选中弦可换八度」：展开八度后消失，重置恢复',
+      (tester) async {
+    await pumpEditor(tester);
+    expect(find.byKey(const Key('octave-hint')), findsOneWidget);
+    expect(find.text('再点选中弦可换八度'), findsOneWidget);
+    // 点别的弦只选中，不展开八度：提示仍在。
+    await tapString(tester, 3);
+    expect(find.byKey(const Key('octave-hint')), findsOneWidget);
+    // 点当前弦展开八度：提示消失。
+    await tapString(tester, 3);
+    expect(find.byKey(const ValueKey('octave-G3')), findsOneWidget);
+    expect(find.byKey(const Key('octave-hint')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('octave-G3')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('octave-hint')), findsNothing);
+    // 重置按首次处理：提示恢复。
+    await tester.tap(find.byTooltip('重置'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('octave-hint')), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+  });
+
   // 非 lockNotes 编辑态保存中拦截关闭 / 取消 / 返回 / 遮罩 / 连点
   testWidgetsWithSemantics('编辑态保存中拦截关闭/取消/返回/遮罩，连点只写一次',
       (tester) async {

@@ -69,6 +69,7 @@ class _FretboardPageState extends State<FretboardPage>
   ScaleType _scale = ScaleType.major;
   bool _showSolfege = false;
   int _posIdx = 0; // 把位范围（规格 2.5）
+  bool _localView = true; // 窄屏视图模式：局部把位 / 完整（宽屏始终完整）
   bool _scaleUpRunning = false; // 上行试听进行中（按钮开关态）
   int _stepMs = 380; // 试听步进间隔：慢 520 / 中 380 / 快 250（清单 2.1）
   int? _selectedChordIdx; // 右卡选中的顺阶和弦下标（清单 2.3），null = 未选
@@ -222,16 +223,20 @@ class _FretboardPageState extends State<FretboardPage>
     _strumChord(state, voicings.first);
   }
 
-  /// 音阶上行试听（清单 1.2 重做）：按钮为开关。启动时只取当前把位内的
-  /// 音阶格生成唯一走法（同音单格），一次排好整段采样序列，随后步进高亮
+  /// 试听走法可用的可见品窗口（由 build 按窄屏局部/完整视图更新）：走法
+  /// 只在看得见的窗口里取格，避免局部视图下声音继续播到窗口外。
+  int _walkLo = 0;
+  int _walkHi = 15;
+
+  /// 音阶上行试听（清单 1.2 重做）：按钮为开关。启动时只取当前可见窗口内
+  /// 的音阶格生成唯一走法（同音单格），一次排好整段采样序列，随后步进高亮
   /// 当前格；停止时撤销未起播的调度音。
   void _toggleScaleUp(TuningState state, List<List<int?>> grid) {
     if (_scaleUpRunning) {
       _stopScaleUp(); // 强制停播时机①：再点一次即停
       return;
     }
-    final range = _posRanges[_posIdx];
-    final cells = scaleWalkCells(grid, range.$2, range.$3);
+    final cells = scaleWalkCells(grid, _walkLo, _walkHi);
     if (cells.isEmpty) return;
     _scaleUpRunning = true;
     final session = ++_scaleSession;
@@ -326,7 +331,26 @@ class _FretboardPageState extends State<FretboardPage>
       child: Scaffold(
       backgroundColor: Colors.transparent,
       appBar: AppBar(title: const Text('指板音阶')),
-      body: Padding(
+      body: LayoutBuilder(builder: (context, pageC) {
+        // 窄屏（布局宽 < 600）：提供「局部把位 / 完整」视图切换，默认局部
+        // 把位（每格更宽、优先可点）；宽屏始终完整 0–15 品。
+        final narrow = pageC.maxWidth < 600;
+        final showLocal = narrow && _localView;
+        final range = _posRanges[_posIdx];
+        // 局部窗口：全部 0–15 在局部视图按开放把位 0–4 显示；其余按所选
+        // 把位窗口。
+        final (winLo, winHi) = showLocal
+            ? (range.$2 == 0 && range.$3 == _frets
+                ? (0, 4)
+                : (range.$2, range.$3))
+            : (0, _frets);
+        // 试听走法 = 把位范围与可见窗口的交集：完整视图按所选把位（把位
+        // 外淡化的格不播），局部视图再限制在当前显示的窗口内。
+        _walkLo = math.max(range.$2, winLo);
+        _walkHi = math.min(range.$3, winHi);
+        final posLo = showLocal ? winLo : range.$2;
+        final posHi = showLocal ? winHi : range.$3;
+        return Padding(
         // 水平 0：指板图**横向占满**（2026-11-23 用户澄清——琴颈拉长
         // 是横向；控件行/信息卡各自带水平边距）。窄屏（360）内容超一
         // 屏高，包一层滚动防 RenderFlex 溢出（规格交付标准 3）。
@@ -412,6 +436,25 @@ class _FretboardPageState extends State<FretboardPage>
                     setState(() => _posIdx = v!);
                   },
                 ),
+                // 窄屏视图切换：局部把位窗口 vs 完整 0–15 品；宽屏不显示。
+                if (narrow)
+                  SegmentedButton<bool>(
+                    key: const ValueKey('fretboard-view-toggle'),
+                    segments: const [
+                      ButtonSegment(value: true, label: Text('局部把位')),
+                      ButtonSegment(value: false, label: Text('完整')),
+                    ],
+                    selected: {_localView},
+                    showSelectedIcon: false,
+                    onSelectionChanged: (s) {
+                      _stopScaleUp();
+                      setState(() => _localView = s.first);
+                    },
+                  ),
+                if (showLocal)
+                  Text('$winLo–$winHi 品',
+                      key: const ValueKey('fretboard-window-label'),
+                      style: TextStyle(fontSize: 12, color: palette.muted)),
                 // 音阶上行试听（清单 1.2）：开关态——播放中换停止图标、
                 // dataHue 色、tooltip"停止试听"，点按立即停。
                 IconButton(
@@ -454,8 +497,9 @@ class _FretboardPageState extends State<FretboardPage>
               return GestureDetector(
                 onTapUp: (d) {
                   // 品距几何反查（hitCell 与 painter 同款几何）。
-                  final hit = FretboardPainter.hitCell(
-                      d.localPosition, _frets, c.maxWidth, c.maxHeight);
+                  final hit = FretboardPainter.hitCell(d.localPosition, winHi,
+                      c.maxWidth, c.maxHeight,
+                      startFret: winLo);
                   if (hit != null) {
                     _showRing(hit.$1, hit.$2);
                     _tapCell(state, hit.$1, hit.$2);
@@ -465,7 +509,8 @@ class _FretboardPageState extends State<FretboardPage>
                   size: Size(c.maxWidth, c.maxHeight),
                   painter: FretboardPainter(
                       grid: grid,
-                      frets: _frets,
+                      frets: winHi,
+                      startFret: winLo,
                       width: c.maxWidth,
                       height: c.maxHeight,
                       showSolfege: _showSolfege,
@@ -474,8 +519,8 @@ class _FretboardPageState extends State<FretboardPage>
                       stringNames: [
                         for (final n in tuning) _pcNames[n.pitchClass]
                       ],
-                      posLo: _posRanges[_posIdx].$2,
-                      posHi: _posRanges[_posIdx].$3,
+                      posLo: posLo,
+                      posHi: posHi,
                       chordTones: selTones,
                       chordRootPc: sel?.rootPc,
                       pulsePc: _pulsePc,
@@ -517,7 +562,8 @@ class _FretboardPageState extends State<FretboardPage>
           ),
         ]),
         ),
-      ),
+      );
+      }),
       ),
     );
   }
@@ -757,6 +803,7 @@ class FretboardPainter extends CustomPainter {
   FretboardPainter(
       {required this.grid,
       required this.frets,
+      this.startFret = 0,
       required this.width,
       required this.height,
       required this.showSolfege,
@@ -776,6 +823,7 @@ class FretboardPainter extends CustomPainter {
         super(repaint: ringT); // 亮环动画每帧驱动重绘
   final List<List<int?>> grid;
   final int frets;
+  final int startFret; // 局部视图窗口起始品（0 = 完整视图，含空弦列）
   final double width, height;
   final bool showSolfege;
   final int rootPc;
@@ -811,22 +859,34 @@ class FretboardPainter extends CustomPainter {
   /// 音符圆徽章的半径（清单 2.1：指板舒展时 10.2，矮屏 9.5）。
   static double badgeRadiusOf(double height) => height >= 200 ? 10.2 : 9.5;
 
-  /// 品 f 的品线 x（真实几何：f=0 = 琴枕）。**scaleLen 按 frets 缩放**
-  /// ——末品线距右缘 15px（2026-11-23 用户定值：留一点空白 + 整体
-  /// 按比例重排——缩放几何自动重布品线）。
-  static double fretX(int f, int frets, double width) {
+  /// 窗口相对品数：完整视图（startFret=0）含空弦列，为 frets 段；局部
+  /// 窗口（startFret>0）每一品各占一段，共 frets-startFret+1 段。
+  static int _relFrets(int frets, int startFret) =>
+      startFret == 0 ? frets : frets - startFret + 1;
+
+  static double _lineX(int rel, int relFrets, double width) {
     const rightMargin = 20.0; // 0.5cm ≈ 20 logical px（用户定值 2026-11-23）
     final avail = width - _nameColW - rightMargin;
-    final span = 1 - math.pow(2, -frets / 12);
+    final span = 1 - math.pow(2, -relFrets / 12);
     final scaleLen = avail / span;
-    return _nameColW + scaleLen * (1 - math.pow(2, -f / 12));
+    return _nameColW + scaleLen * (1 - math.pow(2, -rel / 12));
+  }
+
+  /// 品丝 f 的 x（真实几何：f=0 = 琴枕）。**按窗口段数缩放**——末品线距
+  /// 右缘 20px；完整视图与旧版一致，局部窗口放大到窗口内品距。
+  static double fretX(int f, int frets, double width, {int startFret = 0}) {
+    final rel = startFret == 0 ? f : f - (startFret - 1);
+    return _lineX(rel, _relFrets(frets, startFret), width);
   }
 
   /// 品 f 的圆徽章 / 品号所在的 x：f ≥ 1 在品格正中，0 品在琴枕左侧
   ///（徽章画在弦名和琴枕之间，不压琴枕线）。
-  static double cellX(int f, int frets, double width) => f == 0
-      ? fretX(0, frets, width) - 17
-      : (fretX(f - 1, frets, width) + fretX(f, frets, width)) / 2;
+  static double cellX(int f, int frets, double width, {int startFret = 0}) {
+    if (f == 0 && startFret == 0) return fretX(0, frets, width) - 17;
+    return (fretX(f - 1, frets, width, startFret: startFret) +
+            fretX(f, frets, width, startFret: startFret)) /
+        2;
+  }
 
   /// 弦 s 的弦线 y（1 弦最上——与曲谱页同惯例）。
   static double stringY(int s, double height) {
@@ -835,13 +895,27 @@ class FretboardPainter extends CustomPainter {
     return numRowH + (s + 0.5) * strH;
   }
 
-  /// 命中反查：返回 (tuning 弦索引, fret)，指板右端之外返回 null。
+  /// 命中反查：返回 (tuning 弦索引, fret)，指板显示窗口之外返回 null。
   /// 行映射：显示行 row（0=顶=1 弦）→ tuning 索引 5-row（tuning[0]=6 弦）。
-  /// 品位按"落在哪个品格里"判定，与圆徽章同心：琴枕左侧 = 空弦（0 品）。
-  static (int, int)? hitCell(Offset pos, int frets, double width, double height) {
+  /// 完整视图按"落在哪个品格里"判定，琴枕左侧 = 空弦（0 品）；局部窗口
+  /// 按窗口品丝边界判定，窗口左右之外不命中。
+  static (int, int)? hitCell(Offset pos, int frets, double width, double height,
+      {int startFret = 0}) {
     final numRowH = _numRowHOf(height);
     final strH = (height - numRowH) / 6;
     final row = ((pos.dy - numRowH) ~/ strH).clamp(0, 5);
+    if (startFret > 0) {
+      final leftX =
+          fretX(startFret - 1, frets, width, startFret: startFret);
+      final endX = fretX(frets, frets, width, startFret: startFret);
+      if (pos.dx < leftX || pos.dx > endX) return null;
+      for (var f = startFret; f < frets; f++) {
+        if (pos.dx <= fretX(f, frets, width, startFret: startFret)) {
+          return (5 - row, f);
+        }
+      }
+      return (5 - row, frets);
+    }
     var f = 0;
     while (f < frets && pos.dx > fretX(f, frets, width)) {
       f++;
@@ -852,9 +926,10 @@ class FretboardPainter extends CustomPainter {
 
   /// 格中心：圆徽章、点击亮环、试听高亮共用这一个位置（弦 s 画在第 5-s
   /// 行）。
-  static Offset _cellCenter(
-          int s, int f, int frets, double width, double height) =>
-      Offset(cellX(f, frets, width), stringY(5 - s, height));
+  static Offset _cellCenter(int s, int f, int frets, double width,
+          double height, {int startFret = 0}) =>
+      Offset(cellX(f, frets, width, startFret: startFret),
+          stringY(5 - s, height));
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -864,8 +939,10 @@ class FretboardPainter extends CustomPainter {
     final numRowH = _numRowHOf(height);
     final badgeR = badgeRadiusOf(height);
     final strH = (height - numRowH) / 6;
-    final nutX = fretX(0, frets, width);
-    final endX = fretX(frets, frets, width);
+    final nutX = startFret == 0
+        ? fretX(0, frets, width)
+        : fretX(startFret - 1, frets, width, startFret: startFret);
+    final endX = fretX(frets, frets, width, startFret: startFret);
 
     // 1. 指板木色底 + 琴颈上下收边。
     canvas.drawRRect(
@@ -887,29 +964,36 @@ class FretboardPainter extends CustomPainter {
       ..strokeWidth = 0.8;
     final inlayY = numRowH + strH * 3;
     for (final f in NeckColors.marks) {
-      if (f > frets) continue;
-      final cx = cellX(f, frets, width);
+      if (f < startFret || f > frets) continue;
+      final cx = cellX(f, frets, width, startFret: startFret);
       for (final y in f == 12 ? [inlayY - 14, inlayY + 14] : [inlayY]) {
         canvas.drawCircle(Offset(cx, y), 4, inlayFill);
         canvas.drawCircle(Offset(cx, y), 4, inlayRing);
       }
     }
 
-    // 3. 品丝（1px）与琴枕（粗线）。
+    // 3. 品丝（1px）与琴枕（粗线）；局部窗口左边界画一条收边线。
     final fretPaint = Paint()
       ..color = neck.fret
       ..strokeWidth = 1;
-    for (var f = 1; f <= frets; f++) {
-      final x = fretX(f, frets, width);
+    if (startFret > 0) {
+      canvas.drawLine(Offset(nutX, numRowH), Offset(nutX, height), edgePaint);
+      for (var f = startFret; f <= frets; f++) {
+        final x = fretX(f, frets, width, startFret: startFret);
+        canvas.drawLine(Offset(x, numRowH), Offset(x, height), fretPaint);
+      }
+    } else {
+      for (var f = 1; f <= frets; f++) {
+        final x = fretX(f, frets, width);
+        canvas.drawLine(Offset(x, numRowH), Offset(x, height), fretPaint);
+      }
       canvas.drawLine(
-          Offset(x, numRowH), Offset(x, height), fretPaint);
+          Offset(nutX, numRowH),
+          Offset(nutX, height),
+          Paint()
+            ..color = p.ink
+            ..strokeWidth = 3.8);
     }
-    canvas.drawLine(
-        Offset(nutX, numRowH),
-        Offset(nutX, height),
-        Paint()
-          ..color = p.ink
-          ..strokeWidth = 3.8);
 
     // 4. 琴弦（上面是 1 弦：从 1 弦到 6 弦由细到粗）+ 左侧弦名。
     for (var row = 0; row < 6; row++) {
@@ -925,9 +1009,10 @@ class FretboardPainter extends CustomPainter {
     }
 
     // 5. 品号（品格正中，与下面的圆徽章上下对齐；有品记的品加粗）。
-    for (var f = 1; f <= frets; f++) {
+    for (var f = startFret == 0 ? 1 : startFret; f <= frets; f++) {
       final mark = NeckColors.marks.contains(f);
-      _label(canvas, '$f', Offset(cellX(f, frets, width), numRowH / 2),
+      _label(canvas, '$f',
+          Offset(cellX(f, frets, width, startFret: startFret), numRowH / 2),
           fontSize: 10.5,
           color: mark ? p.ink : p.muted,
           weight: mark ? FontWeight.w700 : FontWeight.w500);
@@ -938,14 +1023,16 @@ class FretboardPainter extends CustomPainter {
     // elapsed=0 恰是全亮起点，判掉会漏掉第一帧）。
     final t = ringT.value;
     for (var s = 0; s < 6; s++) {
-      for (var f = 0; f <= frets; f++) {
+      for (var f = startFret == 0 ? 0 : startFret; f <= frets; f++) {
+        if (f >= grid[s].length) continue;
         final midi = grid[s][f];
         if (midi == null) continue;
         final pc = midi % 12;
         final isRoot = pc == rootPc;
         final inPos = f >= posLo && f <= posHi;
         final inChord = chordTones?.contains(pc) ?? false;
-        final center = _cellCenter(s, f, frets, width, height);
+        final center =
+            _cellCenter(s, f, frets, width, height, startFret: startFret);
         // 唱名模式（规格 2.5）：平行大调内的音用唱名；特征音一律显示
         // 带升降号的音级（♭3/♭7/♭5），不中途混回英文音名。
         final label = showSolfege
@@ -989,10 +1076,10 @@ class FretboardPainter extends CustomPainter {
     // 点击亮环（规格 2.5）：琥珀 dataHue 圆环套在徽章外圈，350ms 淡出。
     // 结束态由状态监听清 ringCell，不会留残环。
     final cell = ringCell;
-    if (cell != null) {
+    if (cell != null && cell.$2 >= startFret && cell.$2 <= frets) {
       final (s, f) = cell;
       canvas.drawCircle(
-          _cellCenter(s, f, frets, width, height),
+          _cellCenter(s, f, frets, width, height, startFret: startFret),
           badgeR + 3 + 3 * t,
           Paint()
             ..color = p.dataHue.withValues(alpha: (1 - t) * 0.85)
@@ -1002,10 +1089,10 @@ class FretboardPainter extends CustomPainter {
     // 试听高亮（清单 1.2）：当前发声格的 dataHue 指示环，**不淡出**——
     // 与 350ms 即散的点击脉冲不同，保持到下一音切换或停止。
     final hi = scaleHiCell;
-    if (hi != null) {
+    if (hi != null && hi.$2 >= startFret && hi.$2 <= frets) {
       final (s, f) = hi;
       canvas.drawCircle(
-          _cellCenter(s, f, frets, width, height),
+          _cellCenter(s, f, frets, width, height, startFret: startFret),
           badgeR + 3.7,
           Paint()
             ..color = p.dataHue.withValues(alpha: 0.85)
@@ -1074,6 +1161,7 @@ class FretboardPainter extends CustomPainter {
   bool shouldRepaint(FretboardPainter old) =>
       !listEquals(old.grid, grid) ||
       old.frets != frets ||
+      old.startFret != startFret ||
       old.width != width ||
       old.height != height ||
       old.showSolfege != showSolfege ||

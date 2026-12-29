@@ -63,10 +63,11 @@ class _NoteRef {
 
 /// 音轨头（只留 IR 需要的字段）。
 class _Track {
-  _Track(this.name, this.tunings, this.capo);
+  _Track(this.name, this.tunings, this.capo, this.stringCount);
   final String name;
   final List<int> tunings; // MIDI，高→低（与文件存储一致），长度 = stringCount
   final int capo;
+  final int stringCount; // 音轨头声明的弦数（RC01 校验用）
 }
 
 /// 小节头（跨音轨共享）。
@@ -301,6 +302,7 @@ class _Gp5Reader {
       timeSignature: '${mainSig.numerator}/${mainSig.denominator}',
       tuning: tuning,
       capo: track.capo,
+      stringCount: track.stringCount,
       capoApplied: false, // fret = 绝对品，发声时由渲染器 +capo
       tracks: [
         TrackIr(
@@ -393,7 +395,7 @@ class _Gp5Reader {
         _intByteSizeString(); // RSE effect 名
         _intByteSizeString(); // RSE effect 类别
       }
-      tracks.add(_Track(name, tunings, capo));
+      tracks.add(_Track(name, tunings, capo, stringCount));
     }
     _skip(_isV50 ? 2 : 1); // 全部音轨后的固定空字节
     return tracks;

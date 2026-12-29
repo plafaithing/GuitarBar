@@ -6,7 +6,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/audio/guitar_audition.dart';
 import 'package:guitarbar/audio/sample_bank.dart';
 import 'package:guitarbar/audio/sample_tuning.dart';
+import 'package:guitarbar/core/music/builtin_tunings.dart';
 import 'package:guitarbar/core/music/fingering.dart' show ChordVoicing;
+import 'package:guitarbar/core/music/tuning.dart' as music;
 import 'package:guitarbar/data/database.dart';
 import 'package:guitarbar/state/tuning_state.dart';
 import 'package:guitarbar/ui/theme.dart';
@@ -20,21 +22,22 @@ import 'font_setup.dart';
 
 void main() {
   Future<void> pumpPage(WidgetTester tester, Size size,
-      {GuitarAudition? audition}) async {
+      {GuitarAudition? audition, AppDatabase? db, TuningState? tuning}) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
     addTearDown(() {
       tester.view.resetPhysicalSize();
       tester.view.resetDevicePixelRatio();
     });
-    final db = AppDatabase(NativeDatabase.memory());
-    addTearDown(db.close);
-    final tuning = TuningState(db);
+    final database = db ?? AppDatabase(NativeDatabase.memory());
+    if (db == null) addTearDown(database.close);
+    final t = tuning ?? TuningState(database);
     // 预设加载完成再挂页面（对齐 chord_browse_test 的先例）。
-    await tuning.load();
+    if (tuning == null) await t.load();
     await tester.pumpWidget(MultiProvider(
       providers: [
-        ChangeNotifierProvider<TuningState>.value(value: tuning),
+        Provider<AppDatabase>.value(value: database),
+        ChangeNotifierProvider<TuningState>.value(value: t),
       ],
       child: MaterialApp(
           theme: GuitarBarTheme.light(),
@@ -531,5 +534,214 @@ void main() {
     await tester.tap(find.byKey(const Key('rev-open-5')));
     await tester.pumpAndSettle();
     expect(find.textContaining('C · E · G'), findsWidgets);
+  });
+
+  testWidgets('首次打开浏览即展示 C 大三和弦指法；记住选择，再次打开恢复', (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    await pumpPage(tester, const Size(900, 1400), db: db);
+    // 不用先选根音：默认 C 大三的指法卡直接出来。
+    expect(find.byType(ChordVoicingCard), findsWidgets);
+    expect(find.textContaining('C  大三'), findsWidgets);
+    // 换到根音 F → 记住选择。
+    await tester.tap(find.byKey(const Key('chord-root')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('根音 F').last);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('F  大三'), findsWidgets);
+    final row = await (db.select(db.settings)
+          ..where((t) => t.key.equals('chordBrowse')))
+        .getSingle();
+    expect(row.value, '三和弦||5');
+
+    // 模拟重新进入页面：同一个库，恢复上次选的 F。
+    await tester.pumpWidget(const SizedBox.shrink());
+    await pumpPage(tester, const Size(900, 1400), db: db);
+    await tester.pumpAndSettle();
+    expect(find.byType(ChordVoicingCard), findsWidgets);
+    expect(find.textContaining('F  大三'), findsWidgets);
+    expect(find.textContaining('C  大三'), findsNothing,
+        reason: '记住的是上次选的根音 F');
+  });
+
+  testWidgets('切换调弦后浏览结果同步重算', (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    final tuning = TuningState(db);
+    await tuning.load();
+    await pumpPage(tester, const Size(900, 1400), db: db, tuning: tuning);
+    expect(find.byType(ChordVoicingCard), findsWidgets);
+    await tuning.select(builtinTunings.firstWhere((t) => t.name == 'Open D'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byType(ChordVoicingCard), findsWidgets,
+        reason: '换调弦后按新调弦重算指法');
+  });
+
+  // ---- RC02：调弦变化按逐弦音高判断（同 ID 改音 / 只改名 / 换预设）----
+
+  const raised = ['F2', 'A#2', 'D#3', 'G#3', 'C4', 'F4']; // 标准调弦升半音
+
+  /// 一张指法卡在当前调弦下各弦的音级。
+  Set<int> pitchClassesOf(ChordVoicingCard card, TuningState t) => {
+        for (var i = 0; i < 6; i++)
+          if (card.voicing.frets[i] != null)
+            (t.current.strings[i].midi + card.voicing.frets[i]!) % 12
+      };
+
+  ChordVoicingCard firstCard(WidgetTester tester) => tester
+      .widget<ChordVoicingCard>(find.byType(ChordVoicingCard).first);
+
+  /// 自定义标准调弦 'one' 并选中，挂页面。
+  Future<(AppDatabase, TuningState, music.TuningPreset)> pumpCustom(
+      WidgetTester tester, FakeAuditionPlayer fake) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    final tuning = TuningState(db);
+    await tuning.load();
+    final p = await tuning
+        .addCustom('one', ['E2', 'A2', 'D3', 'G3', 'B3', 'E4']);
+    await tuning.select(p);
+    await pumpPage(tester, const Size(1150, 900),
+        db: db, tuning: tuning, audition: fakeAudition(fake));
+    return (db, tuning, p);
+  }
+
+  testWidgets('RC02 浏览：同 ID 改音高 → 停旧试听并重算；只改名不动浏览位置',
+      (tester) async {
+    final fake = FakeAuditionPlayer();
+    final (_, tuning, p) = await pumpCustom(tester, fake);
+    final before = firstCard(tester);
+    expect(pitchClassesOf(before, tuning), {0, 4, 7});
+    await tester.tap(find.text('同时').first);
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays, isNotEmpty);
+
+    // 同一 ID 下六弦全部升半音：旧试听停掉，指法按新调弦重算。
+    await tuning.updateCustom(p, name: 'one', notes: raised);
+    await tester.pumpAndSettle();
+    expect(fake.stopped, isNotEmpty, reason: '旧试听被停掉');
+    final changed = firstCard(tester);
+    expect(identical(changed, before), isFalse, reason: '按新调弦重算');
+    expect(pitchClassesOf(changed, tuning), {0, 4, 7},
+        reason: 'C 大三在新调弦下只含 0、4、7');
+
+    // 新试听事件的 MIDI 逐弦核对。
+    fake.plays.clear();
+    await tester.tap(find.text('同时').first);
+    await tester.pump();
+    await tester.pump();
+    final expected = {
+      for (var i = 0; i < 6; i++)
+        if (changed.voicing.frets[i] != null)
+          tuning.current.strings[i].midi + changed.voicing.frets[i]!
+    };
+    final sounded = {
+      for (final pl in fake.plays)
+        if (sampleFileOf(pl.sample) != null)
+          soundingMidiOf(pl, 440).round()
+    };
+    expect(sounded, expected);
+    expect({for (final m in sounded) m % 12}, {0, 4, 7});
+
+    // 只改名：不重算，浏览位置不动。
+    await tuning.updateCustom(tuning.current, name: 'renamed');
+    await tester.pumpAndSettle();
+    expect(identical(firstCard(tester).voicing, changed.voicing), isTrue);
+    expect(find.text('renamed'), findsOneWidget);
+
+    // 换预设：重算。
+    await tuning.select(builtinTunings.firstWhere((t) => t.name == 'Open D'));
+    await tester.pumpAndSettle();
+    expect(pitchClassesOf(firstCard(tester), tuning), {0, 4, 7});
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('RC02 输入：同 ID 改音高重算、只改名不重算、换预设重算', (tester) async {
+    final fake = FakeAuditionPlayer();
+    final (_, tuning, p) = await pumpCustom(tester, fake);
+    await tester.tap(find.text('输入'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'C');
+    await tester.tap(find.text('查询'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ChordVoicingCard), findsWidgets);
+    final before = firstCard(tester);
+    expect(pitchClassesOf(before, tuning), {0, 4, 7});
+
+    await tuning.updateCustom(p, name: 'one', notes: raised);
+    await tester.pumpAndSettle();
+    final changed = firstCard(tester);
+    expect(identical(changed, before), isFalse);
+    expect(pitchClassesOf(changed, tuning), {0, 4, 7});
+
+    await tuning.updateCustom(tuning.current, name: 'renamed');
+    await tester.pumpAndSettle();
+    expect(identical(firstCard(tester).voicing, changed.voicing), isTrue);
+
+    await tuning.select(builtinTunings.firstWhere((t) => t.name == 'Open D'));
+    await tester.pumpAndSettle();
+    expect(pitchClassesOf(firstCard(tester), tuning), {0, 4, 7});
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('RC02 反查：同 ID 改音高后按新调弦重算并停旧试听；只改名不变',
+      (tester) async {
+    final fake = FakeAuditionPlayer();
+    final (_, tuning, p) = await pumpCustom(tester, fake);
+    await tester.tap(find.text('反查'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('试试：开放 C 和弦'));
+    await tester.pumpAndSettle();
+    expect(find.text('C'), findsWidgets);
+    await tester.tap(find.byKey(const Key('rev-play')));
+    await tester.pump();
+    await tester.pump();
+    expect(fake.plays, isNotEmpty);
+
+    // 同一按法 x32010 在升半音的调弦下是升 C。
+    await tuning.updateCustom(p, name: 'one', notes: raised);
+    await tester.pumpAndSettle();
+    expect(fake.stopped, isNotEmpty, reason: '旧试听被停掉');
+    expect(find.text('当前按法：x32010'), findsOneWidget);
+    expect(find.text('C#'), findsOneWidget);
+    expect(find.text('C'), findsNothing);
+
+    await tuning.updateCustom(tuning.current, name: 'renamed');
+    await tester.pumpAndSettle();
+    expect(find.text('C#'), findsOneWidget, reason: '只改名不重置');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('RC02 输入：结果为空时换调弦也重算；生成不出时清空旧卡片',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    final tuning = TuningState(db);
+    await tuning.load();
+    // 六弦同音：生成不出 C 大三（所需跨度超过 3 品）。
+    final p = await tuning
+        .addCustom('allE', ['E2', 'E2', 'E2', 'E2', 'E2', 'E2']);
+    await tuning.select(p);
+    await pumpPage(tester, const Size(1150, 900), db: db, tuning: tuning);
+    await tester.tap(find.text('输入'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'C');
+    await tester.tap(find.text('查询'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ChordVoicingCard), findsNothing);
+
+    // 切回标准调弦：按上次查询重算，指法出现。
+    await tuning.select(builtinTunings.first);
+    await tester.pumpAndSettle();
+    expect(find.byType(ChordVoicingCard), findsWidgets);
+    expect(pitchClassesOf(firstCard(tester), tuning), {0, 4, 7});
+
+    // 再切回生成不出的调弦：旧卡片清空。
+    await tuning.select(p);
+    await tester.pumpAndSettle();
+    expect(find.byType(ChordVoicingCard), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 }

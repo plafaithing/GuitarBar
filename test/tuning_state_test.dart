@@ -54,6 +54,22 @@ void main() {
     expect(s2.custom.single.name, '好预设');
   });
 
+  test('RC01 load：超长八度 / 非六根弦的脏行跳过，不打断加载、不进预设列表', () async {
+    await db.into(db.tuningPresets).insert(TuningPresetsCompanion.insert(
+        name: '超长八度', notes: 'E2,A2,D3,G3,B3,E99999999999999999999'));
+    final five = await db.into(db.tuningPresets).insert(
+        TuningPresetsCompanion.insert(name: '五弦', notes: 'B1,E2,A2,D3,G3'));
+    await db.into(db.tuningPresets).insert(
+        TuningPresetsCompanion.insert(name: '正常', notes: 'D2,A2,D3,G3,B3,E4'));
+    // 当前预设指向那条五弦脏行 → 回退标准。
+    await db.into(db.settings).insertOnConflictUpdate(
+        SettingsCompanion.insert(key: 'currentTuning', value: 'custom-$five'));
+    final s = TuningState(db);
+    await s.load(); // 不抛
+    expect(s.custom.map((t) => t.name), ['正常']);
+    expect(s.current.name, 'Standard');
+  });
+
   // ---- 调弦直达（2026-12-01）：暂存生命周期 + 编辑 ----
 
   // 内置 20 组都没有的调弦（E 弦升半音的变体）。
@@ -290,5 +306,133 @@ void main() {
         '另起个名字', ['Db2', 'Ab2', 'E3', 'Ab3', 'B3', 'E4']);
     expect(hit?.id, preset.id, reason: '等音写法按实际音高判断为同音高');
     expect(hit?.name, '升号调弦');
+  });
+
+  // ---- R04：曲谱直达调音器的事务一致性 ----
+
+  // 与内置 20 组、odd 都不冲突的另一组调弦。
+  const odd2 = ['D2', 'A2', 'D3', 'G3', 'B3', 'F#4'];
+
+  Future<void> blockCurrentTuning() async {
+    await db.customStatement(
+        "CREATE TRIGGER block_cur_ins BEFORE INSERT ON settings "
+        "WHEN NEW.key = 'currentTuning' "
+        "BEGIN SELECT RAISE(ABORT, '模拟切换失败'); END");
+    await db.customStatement(
+        "CREATE TRIGGER block_cur_upd BEFORE UPDATE ON settings "
+        "WHEN NEW.key = 'currentTuning' "
+        "BEGIN SELECT RAISE(ABORT, '模拟切换失败'); END");
+  }
+
+  Future<void> unblockCurrentTuning() async {
+    await db.customStatement('DROP TRIGGER block_cur_ins');
+    await db.customStatement('DROP TRIGGER block_cur_upd');
+  }
+
+  test('R04 首次直达：切换当前预设失败 → 不留暂存，库与内存都不变', () async {
+    final s = TuningState(db);
+    await s.load();
+    await blockCurrentTuning();
+    await expectLater(s.applyScoreTuning('曲名', odd), throwsA(anything));
+    expect(s.staging, isNull, reason: '内存里没有暂存');
+    expect(s.custom, isEmpty);
+    expect(s.current.name, 'Standard');
+    expect(await db.select(db.tuningPresets).get(), isEmpty,
+        reason: '库里也不能留下没有会话的暂存');
+    final settings = await db.select(db.settings).get();
+    expect(settings.where((r) => r.key == 'currentTuning'), isEmpty);
+  });
+
+  test('R04 删除旧暂存失败 → 新暂存也没写入，旧暂存与当前预设保持原样', () async {
+    final s = TuningState(db);
+    await s.load();
+    await s.applyScoreTuning('旧曲', odd);
+    final oldId = int.parse(s.staging!.id.substring('custom-'.length));
+    await db.customStatement(
+        "CREATE TRIGGER fail_del BEFORE DELETE ON tuning_presets "
+        "WHEN OLD.id = $oldId BEGIN SELECT RAISE(ABORT, '模拟删除失败'); END");
+    await expectLater(s.applyScoreTuning('新曲', odd2), throwsA(anything));
+    final rows = await db.select(db.tuningPresets).get();
+    expect(rows.map((r) => r.name), ['旧曲-暂存']);
+    expect(s.staging?.name, '旧曲-暂存');
+    expect(s.current.id, 'custom-$oldId');
+    expect(s.custom.map((t) => t.name), ['旧曲-暂存']);
+    // 重试（撤掉故障）后一切正常。
+    await db.customStatement('DROP TRIGGER fail_del');
+    expect(await s.applyScoreTuning('新曲', odd2), isTrue);
+    expect(s.staging?.name, '新曲-暂存');
+    expect((await db.select(db.tuningPresets).get()).single.name, '新曲-暂存');
+  });
+
+  test('R04 写入新暂存失败 → 旧暂存未被删，当前预设不变', () async {
+    final s = TuningState(db);
+    await s.load();
+    await s.applyScoreTuning('旧曲', odd);
+    await db.customStatement(
+        "CREATE TRIGGER fail_ins BEFORE INSERT ON tuning_presets "
+        "BEGIN SELECT RAISE(ABORT, '模拟插入失败'); END");
+    await expectLater(s.applyScoreTuning('新曲', odd2), throwsA(anything));
+    expect((await db.select(db.tuningPresets).get()).single.name, '旧曲-暂存');
+    expect(s.staging?.name, '旧曲-暂存');
+    expect(s.current.name, '旧曲-暂存');
+  });
+
+  test('R04 命中预设时切换失败 → 旧暂存保留、当前预设不变', () async {
+    final s = TuningState(db);
+    await s.load();
+    await s.applyScoreTuning('旧曲', odd);
+    await blockCurrentTuning();
+    await expectLater(
+        s.applyScoreTuning('曲名', ['D2', 'A2', 'D3', 'G3', 'B3', 'E4']),
+        throwsA(anything));
+    expect((await db.select(db.tuningPresets).get()).single.name, '旧曲-暂存');
+    expect(s.staging?.name, '旧曲-暂存');
+    expect(s.current.name, '旧曲-暂存');
+    await unblockCurrentTuning();
+    expect(await s.applyScoreTuning('曲名', ['D2', 'A2', 'D3', 'G3', 'B3', 'E4']),
+        isFalse);
+    expect(s.staging, isNull);
+    expect(s.current.name, 'Drop D');
+  });
+
+  test('R04 并发两次 clearStaging：幂等，不因零行抛错', () async {
+    final s = TuningState(db);
+    await s.load();
+    await s.applyScoreTuning('曲名', odd);
+    await Future.wait([s.clearStaging(), s.clearStaging()]);
+    expect(s.staging, isNull);
+    expect(s.current.name, 'Standard');
+    expect(await db.select(db.tuningPresets).get(), isEmpty);
+  });
+
+  test('RC01 直达：不是六根有效音名 → 动库前抛错，旧暂存与当前预设不变', () async {
+    final s = TuningState(db);
+    await s.load();
+    await s.applyScoreTuning('旧曲', odd);
+    final before = s.current;
+    final bad = <List<String>>[
+      ['B1', 'E2', 'A2', 'D3', 'G3'], // 五弦
+      [...odd, 'E4'], // 七弦
+      ['bad', ...odd.skip(1)], // 非法音名
+      [...odd.take(5), 'E99999999999999999999'], // 八度数字超长
+    ];
+    for (final notes in bad) {
+      await expectLater(s.applyScoreTuning('新曲', notes), throwsArgumentError);
+    }
+    expect(s.staging?.name, '旧曲-暂存');
+    expect(s.current.id, before.id);
+    expect(await db.select(db.tuningPresets).get(), hasLength(1),
+        reason: '没有写入任何新暂存');
+  });
+
+  test('RC01 直达：没有旧暂存时非法调弦也不写库、不改当前预设', () async {
+    final s = TuningState(db);
+    await s.load();
+    await expectLater(
+        s.applyScoreTuning('曲名', ['B1', 'E2', 'A2', 'D3', 'G3']),
+        throwsArgumentError);
+    expect(s.staging, isNull);
+    expect(s.current.name, 'Standard');
+    expect(await db.select(db.tuningPresets).get(), isEmpty);
   });
 }

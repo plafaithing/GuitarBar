@@ -170,6 +170,26 @@ void main() {
     expect(row.tuning, 'C#2,G#2,E3,G#3,B3,E4');
   });
 
+  test('导入 PDF：同名异音的自定义调弦不覆盖内置预设（内置优先），暂存不参与识别', () async {
+    // 自定义与内置 Drop D 同名、音高不同（同音高会被查重拦下，同名放行）。
+    await db.into(db.tuningPresets).insert(TuningPresetsCompanion.insert(
+        name: 'Drop D', notes: 'D2,A2,D3,G3,B3,F#4'));
+    // 暂存调弦（"曲名-暂存"）不是正式预设，不应被识别成调弦。
+    await db.into(db.tuningPresets).insert(TuningPresetsCompanion.insert(
+        name: '夜航-暂存', notes: 'C#2,G#2,E3,G#3,B3,E4'));
+    final pdf = File('${tmp.path}/same.pdf')..writeAsBytesSync([1, 2, 3]);
+    final row = await ScoreRepository(db, ScoreFiles(tmp),
+            rasterizer: const FakeRasterizer(firstPage: 'Tuning: Drop D'))
+        .importScore(title: '同名', source: pdf);
+    expect(row.tuning, 'D2,A2,D3,G3,B3,E4', reason: '内置优先');
+
+    final pdf2 = File('${tmp.path}/staging.pdf')..writeAsBytesSync([1, 2, 3]);
+    final row2 = await ScoreRepository(db, ScoreFiles(tmp),
+            rasterizer: const FakeRasterizer(firstPage: 'Tuning: 夜航-暂存'))
+        .importScore(title: '暂存不认', source: pdf2);
+    expect(row2.tuning, isNull, reason: '暂存不参与预设名识别');
+  });
+
   test('tryPrefillSheetMeta：未设置过的 PDF 预填，返回写入与否', () async {
     final pdf = File('${tmp.path}/later.pdf')..writeAsBytesSync([1, 2, 3]);
     // 导入时没有文字层（三项留空），详情页首次打开时兜底识别。

@@ -52,28 +52,30 @@ class TuningState extends ChangeNotifier {
       ];
     }
     final rows = allRows;
-    // 逐行容错：单个脏行（非法音名）只跳过该行，不打断整个 load
-    // （a4 有 tryParse 兜底，预设行同样不能让启动后预设区永久不可用）。
+    // 逐行容错：单个脏行只跳过该行，不打断整个 load（a4 有 tryParse 兜底，
+    // 预设行同样不能让启动后预设区永久不可用）。脏行 = 非法音名、超长八度，
+    // 或不是六根弦（RC01：六弦以外进不了调音器）。
     final presets = <TuningPreset>[];
     for (final r in rows) {
-      try {
-        presets.add(TuningPreset(
-            id: 'custom-${r.id}',
-            name: r.name,
-            strings: r.notes.split(',').map(Note.parse).toList(),
-            group: TuningGroup.custom));
-      } on ArgumentError {
-        // 非法音名行：跳过。
-      }
+      final names = r.notes.split(',');
+      if (!isSixStringTuning(names)) continue;
+      presets.add(TuningPreset(
+          id: 'custom-${r.id}',
+          name: r.name,
+          strings: names.map(Note.parse).toList(),
+          group: TuningGroup.custom));
     }
     custom = presets;
     final cur = await (_db.select(_db.settings)
             ..where((t) => t.key.equals('currentTuning')))
         .getSingleOrNull();
-    if (cur != null) {
-      current = [...builtinTunings, ...custom]
-          .firstWhere((t) => t.id == cur.value, orElse: () => current);
-    }
+    // 设置缺失或指向已不存在的预设（如导入回退/删除过）一律回退 Standard，
+    // 不留着上一次内存里的旧对象。
+    current = cur == null
+        ? builtinTunings.first
+        : [...builtinTunings, ...custom].firstWhere(
+            (t) => t.id == cur.value,
+            orElse: () => builtinTunings.first);
     notifyListeners();
   }
 
@@ -115,10 +117,16 @@ class TuningState extends ChangeNotifier {
   Future<void> updateCustom(TuningPreset t,
       {required String name, List<String>? notes}) async {
     final dbId = int.parse(t.id.substring('custom-'.length));
-    await (_db.update(_db.tuningPresets)..where((x) => x.id.equals(dbId))).write(
-        TuningPresetsCompanion(
+    final changed = await (_db.update(_db.tuningPresets)
+            ..where((x) => x.id.equals(dbId)))
+        .write(TuningPresetsCompanion(
             name: Value(name),
             notes: notes == null ? const Value.absent() : Value(notes.join(','))));
+    if (changed == 0) {
+      // 行已不存在（如别处恢复/删除过）：按库重载，内存不能假装改成功。
+      await load();
+      throw StateError('调弦已不存在，已重新加载');
+    }
     final next = TuningPreset(
         id: t.id,
         name: name,
@@ -176,25 +184,62 @@ class TuningState extends ChangeNotifier {
   }
 
   /// 调弦直达入口（2026-12-01）：让"当前调弦"等于 [notesLowToHigh]。
-  /// 已有匹配预设 → 选用它，返回 false（未建暂存）；未匹配 → 清掉旧暂存、
-  /// 建 "曲名-暂存" 并选为当前，返回 true。随后调音器页显示保存/返回钮。
+  /// 已有匹配预设 → 选用它，返回 false（未建暂存）；未匹配 → 建
+  /// "曲名-暂存" 并选为当前，返回 true。随后调音器页显示保存/返回钮。
+  ///
+  /// 旧暂存清理、新暂存写入和当前预设切换放进同一个数据库事务，任一步
+  /// 失败都回滚；提交成功后才更新内存并通知。失败时抛出，数据库与内存
+  /// 都保持提交前的样子（不会留下没有会话的暂存）。
+  ///
+  /// RC01：不是六根有效音名（历史脏数据、非法音名）时在动库之前就抛
+  /// ArgumentError——旧暂存、当前预设与会话都保持原样。
   Future<bool> applyScoreTuning(String title, List<String> notes) async {
+    if (!isSixStringTuning(notes)) {
+      throw ArgumentError('曲谱调弦需为六根弦的有效音名');
+    }
     final hit = findPreset(notes);
+    final old = staging;
+    final oldDbId =
+        old == null ? null : int.parse(old.id.substring('custom-'.length));
+    int? newId;
+    await _db.transaction(() async {
+      if (oldDbId != null) {
+        await (_db.delete(_db.tuningPresets)..where((t) => t.id.equals(oldDbId)))
+            .go();
+      }
+      if (hit != null) {
+        await _save('currentTuning', hit.id);
+        return;
+      }
+      newId = await _db.into(_db.tuningPresets).insert(TuningPresetsCompanion
+          .insert(name: '$title$stagingSuffix', notes: notes.join(',')));
+      await _save('currentTuning', 'custom-$newId');
+    });
+    final kept = [
+      for (final c in custom)
+        if (c.id != old?.id) c
+    ];
     if (hit != null) {
-      await clearStaging();
-      await select(hit);
+      custom = kept;
+      current = hit;
+      notifyListeners();
       return false;
     }
-    await clearStaging();
-    final t = await addCustom('$title$stagingSuffix', notes);
-    await select(t);
+    final t = TuningPreset(
+        id: 'custom-$newId',
+        name: '$title$stagingSuffix',
+        strings: notes.map(Note.parse).toList(),
+        group: TuningGroup.custom);
+    custom = [...kept, t];
+    current = t;
+    notifyListeners();
     return true;
   }
 
-  /// 复用已有预设（暂存转正撞上同音高正式预设）：把"当前预设 = [to]"和
-  /// "删除暂存 [staging]"放进同一个数据库事务，任一步失败都回滚；提交
-  /// 成功后才更新内存并通知。失败时抛出，当前预设与暂存保持提交前的样子，
-  /// 由调用方提示重试。
+  /// 把当前预设切到 [to] 并删除暂存 [staging]（暂存转正撞上同音高预设的
+  /// 复用、以及新建同音高预设后的联动共用）：同一数据库事务，任一步失败
+  /// 都回滚；提交成功后才更新内存并通知。失败时抛出，当前预设与暂存保持
+  /// 提交前的样子，由调用方提示重试。
   Future<void> reuseStaging(TuningPreset staging, TuningPreset to) async {
     final dbId = int.parse(staging.id.substring('custom-'.length));
     await _db.transaction(() async {
@@ -208,15 +253,28 @@ class TuningState extends ChangeNotifier {
   }
 
   /// 清除暂存（如有）：删库 + 从列表移除；当前选中的是它则回 Standard。
+  /// 幂等：行已被并发的另一次清理删掉（deleteCustom 重载后抛 StateError）
+  /// 时视为已完成，不向上报错。
   Future<void> clearStaging() async {
     final s = staging;
     if (s == null) return;
-    await deleteCustom(s);
+    try {
+      await deleteCustom(s);
+    } on StateError {
+      // 已不存在：deleteCustom 已重新加载状态。
+    }
   }
 
   Future<void> deleteCustom(TuningPreset t) async {
     final dbId = int.parse(t.id.substring('custom-'.length));
-    await (_db.delete(_db.tuningPresets)..where((x) => x.id.equals(dbId))).go();
+    final removed =
+        await (_db.delete(_db.tuningPresets)..where((x) => x.id.equals(dbId)))
+            .go();
+    if (removed == 0) {
+      // 行已不存在：重载后抛出，避免内存与库分叉。
+      await load();
+      throw StateError('调弦已不存在，已重新加载');
+    }
     custom = custom.where((x) => x.id != t.id).toList();
     if (current.id == t.id) current = builtinTunings.first;
     notifyListeners();

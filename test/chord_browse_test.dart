@@ -55,10 +55,12 @@ void main() {
     expect(find.text('Cm'), findsOneWidget);
   });
 
-  testWidgets('浏览模式：未选根音时提示，不显示指法卡', (tester) async {
+  testWidgets('浏览模式：首次打开默认展示 C 大三示例（无需先选根音）', (tester) async {
     await pumpPage(tester);
-    expect(find.textContaining('选定根音后显示指法'), findsOneWidget);
-    expect(find.byType(Card), findsNothing);
+    // 2.0 评审：默认即出 C 大三指法卡（可试听），不再空等选根音。
+    expect(find.byType(Card), findsWidgets);
+    expect(find.textContaining('C  大三'), findsWidgets);
+    expect(find.textContaining('选定根音后显示指法'), findsNothing);
   });
 
   testWidgets('浏览模式：三个下拉统一为紧凑 GbarDropdown，换选项照常出结果', (tester) async {
@@ -66,9 +68,10 @@ void main() {
     // V1.4 精修 2：浏览模式三个下拉都是统一控件（无浮动标签）。
     // GbarDropdown 带泛型，用谓词匹配各实例化。
     expect(find.byWidgetPredicate((w) => w is GbarDropdown), findsNWidgets(3));
-    // 换大类：默认选它的第一个子类（七和弦 → 属七）。
+    // 换大类：默认选它的第一个子类（七和弦 → 属七）；根音已默认 C，
+    // 直接按新子类出 C7 指法卡。
     await pickDropdown(tester, key: 'chord-cat', item: '七和弦');
-    expect(find.textContaining('属七'), findsOneWidget);
+    expect(find.textContaining('属七'), findsWidgets);
     // 选根音照常出指法卡（卡片标题"和弦名  中文类型  指法 N"富文本）。
     await pickDropdown(tester, key: 'chord-root', item: '根音 C');
     expect(find.byType(Card), findsWidgets);

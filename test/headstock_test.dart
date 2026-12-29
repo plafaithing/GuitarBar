@@ -100,6 +100,40 @@ void main() {
     });
   });
 
+  testWidgets('RC01 长度保护：非六弦标签不崩，缺的弦显示为空且不可点', (tester) async {
+    final taps = <int>[];
+    await tester.pumpWidget(MaterialApp(
+      theme: GuitarBarTheme.light(),
+      home: Scaffold(
+        body: Center(
+          child: SizedBox(
+            width: 660,
+            height: 524,
+            child: GuitarHeadstock(
+              labels: const ['B1', 'E2', 'A2', 'D3', 'G3'],
+              hitIndex: -1,
+              lockedIndex: null,
+              hasPitch: false,
+              cents: 0,
+              onTapString: taps.add,
+            ),
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    for (var i = 0; i < 6; i++) {
+      expect(find.byKey(ValueKey('string-button-$i')), findsOneWidget);
+    }
+    await tester.tap(find.byKey(const ValueKey('string-button-5')));
+    await tester.pump();
+    expect(taps, isEmpty, reason: '空弦钮不可点');
+    await tester.tap(find.byKey(const ValueKey('string-button-0')));
+    await tester.pump();
+    expect(taps, [0]);
+  });
+
   testWidgets('渲染预览图（供人工比对参考图）', (tester) async {
     final dir = Directory('${Directory.systemTemp.path}/guitarbar-shots');
     if (!dir.existsSync()) dir.createSync(recursive: true);

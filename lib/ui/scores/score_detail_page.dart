@@ -774,6 +774,7 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
   /// 数据，用仓库 tuning 列（V1.4 3.3 参数卡"去调音器照着调"同入口）。
   Future<void> _jumpToTuner() async {
     if (_jumping) return;
+    final scoreId = _currentScoreId;
     List<String>? notes;
     var title = _row?.title ?? '曲谱';
     final ir = _ir;
@@ -789,16 +790,34 @@ class _ScoreDetailPageState extends State<ScoreDetailPage>
       }
     }
     if (notes == null || notes.isEmpty) return;
-    _jumping = true;
-    try {
-      await context.read<TuningState>().applyScoreTuning(title, notes);
-    } catch (_) {
-      _jumping = false; // 库操作失败：页面还在，允许重试
-      rethrow;
+    // RC01：历史脏数据（不是六根有效音名）不发起跳转，留在原页并提示。
+    if (!isSixStringTuning(notes)) {
+      showTip(context, const Text('曲谱调弦不是六根有效音名，无法用于调音器'));
+      return;
     }
-    if (!mounted) return;
+    _jumping = true;
+    final tuning = context.read<TuningState>();
+    final bool staged;
+    try {
+      staged = await tuning.applyScoreTuning(title, notes);
+    } catch (_) {
+      // 数据库操作失败（事务已回滚）：留在原曲谱页，允许重试。
+      _jumping = false;
+      if (mounted) showTip(context, const Text('进入调音器失败，请重试'));
+      return;
+    }
+    if (!mounted || _currentScoreId != scoreId) {
+      // 异步期间页面已退出或已换了曲谱：这次请求不再发起跳转；若是本次
+      // 新建的暂存，顺手清掉，避免留下没有会话的暂存。换谱时页面还活着，
+      // 必须复位 _jumping，否则新曲谱的「去调音器」会一直被挡。
+      _jumping = false;
+      if (staged) {
+        unawaited(tuning.clearStaging().catchError((Object _) {}));
+      }
+      return;
+    }
     // 成功路径页面即将 pop，_jumping 无需复位。
-    context.read<TuningJump>().begin(_currentScoreId);
+    context.read<TuningJump>().begin(scoreId);
     // 回主界面；RootPage 监听到会话即切调音器页签。路由栈是
     // [主界面, 曲谱库, 详情页]（曲谱库在工具箱页签里 push 进来）——必须
     // **popUntil 回到第一层**：只 pop 一层会停在曲谱库，它还盖在主界面

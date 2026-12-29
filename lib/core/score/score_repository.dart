@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../data/database.dart';
 import '../music/builtin_tunings.dart';
 import '../music/note.dart';
+import '../music/tuning.dart' show stagingTuningSuffix;
 import 'gp34_parser.dart';
 import 'practice_state.dart';
 import 'score_ir.dart';
@@ -19,6 +20,31 @@ import 'ocr_text.dart';
 import 'pdf_meta_parser.dart';
 import 'pdf_raster.dart';
 import 'score_files.dart';
+
+/// 导入被拒（RC01）：目标音轨已确认不是六弦吉他，或调弦数据损坏。
+/// toString 只给中文原因——单文件提示与批量清单直接显示它。
+class ScoreRejectedException implements Exception {
+  const ScoreRejectedException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+/// 解析结果能否按六弦吉他入库（RC01）；返回拒绝原因（null = 可入库）：
+/// - 目标音轨声明的弦数不是 6 → 已确认非六弦，报实际弦数；
+/// - 声明 6 弦但有效音高不足 6 个（部分损坏）→ 解析失败，不说成别的乐器；
+/// - 没声明弦数 / 调弦整体缺失 → 未识别到调弦，不拒绝。
+String? _rejectReason(ScoreIr ir) {
+  final declared = ir.stringCount;
+  if (declared == null || declared <= 0) return null;
+  if (declared != 6) {
+    return '检测到 $declared 弦曲谱，目前仅支持六弦吉他，未导入';
+  }
+  if (ir.tuning.isNotEmpty && ir.tuning.length != 6) {
+    return '调弦数据损坏：声明 6 弦但只有 ${ir.tuning.length} 根有有效音高，解析失败，未导入';
+  }
+  return null;
+}
 
 /// 曲谱库门面：DB 行 + 文件层的组合操作。UI 只经此访问曲谱。
 class ScoreRepository {
@@ -174,6 +200,9 @@ class ScoreRepository {
           _ => throw const FormatException(
               '不支持的 Guitar Pro 版本串（文件头无法识别）'),
         };
+        // 统一校验目标音轨的弦数（RC01）：不通过就抛，走下面的失败清理。
+        final reason = _rejectReason(ir);
+        if (reason != null) throw ScoreRejectedException(reason);
         await (_db.update(_db.scores)..where((s) => s.id.equals(id))).write(
             ScoresCompanion(
                 irJson: Value(jsonEncode(ir.toJson())),
@@ -212,6 +241,10 @@ class ScoreRepository {
   /// 弦）：内置 + 用户自定义（TuningPresets 表）。音名统一走 Note.name
   ///（升号写法）——与 findPreset 的匹配口径一致，预填后曲谱库才能直接
   /// 显示预设名。单个脏行跳过，不打断（TuningState.load 同款容错）。
+  ///
+  /// 同名冲突时**内置优先**（与 findPreset 一致；2026-12-28 评审：此前
+  /// 自定义同名会覆盖内置值）；暂存（`-暂存`）不参与——它是调音器的临时
+  /// 调弦，不代表正式预设名。
   Future<Map<String, String>> _knownTunings() async {
     final rows = await _db.select(_db.tuningPresets).get();
     final map = <String, String>{
@@ -219,10 +252,14 @@ class ScoreRepository {
         t.name: t.strings.map((n) => n.name).join(','),
     };
     for (final r in rows) {
+      if (r.name.endsWith(stagingTuningSuffix)) continue;
       try {
-        map[r.name] = r.notes.split(',').map(Note.parse).map((n) => n.name).join(',');
+        final names = r.notes.split(',').map(Note.parse).map((n) => n.name).toList();
+        if (names.length == 6) map.putIfAbsent(r.name, () => names.join(','));
       } on ArgumentError {
         // 非法音名行：跳过。
+      } on FormatException {
+        // 八度数字超出整数范围：同样按脏行跳过。
       }
     }
     return map;
@@ -389,6 +426,7 @@ class ScoreRepository {
       return null; // 源文件异常：保留旧缓存（重解析失败不比旧数据差）
     }
     if (ir == null) return null;
+    if (_rejectReason(ir) != null) return null; // 不支持的结果不覆盖旧数据
     await updateIrJson(id, jsonEncode(ir.toJson()));
     await (_db.update(_db.scores)..where((s) => s.id.equals(id))).write(
         ScoresCompanion(tuning: Value(ir.tuning.join(','))));

@@ -27,6 +27,7 @@ class ScoreIr {
     required this.tracks,
     this.capoApplied = false,
     this.unrecognizedPages = const [],
+    this.stringCount,
   });
 
   final int version;
@@ -36,6 +37,11 @@ class ScoreIr {
   // 低→高：index 0 = 6弦（E2）……index 5 = 1弦（E4）；与 Note.parse 对齐
   final List<String> tuning;
   final int capo;
+
+  /// 目标音轨**声明**的弦数（RC01）：Guitar Pro 各分支从音轨头原样读出，
+  /// 不受无效音高过滤影响（避免七弦被过滤成六弦）。null = 未声明（非 GP
+  /// 来源、旧缓存或 gpif 没写 Tuning）。
+  final int? stringCount;
 
   /// fret 是否已含 capo 补偿（2026-10-31 语义定案）：
   /// - gpx 通道：fret = 绝对品（制谱基准 同款），capoApplied = false，
@@ -55,6 +61,7 @@ class ScoreIr {
         'timeSignature': timeSignature,
         'tuning': tuning,
         'capo': capo,
+        'stringCount': stringCount,
         'capoApplied': capoApplied,
         'tracks': [for (final t in tracks) t.toJson()],
         'unrecognizedPages': unrecognizedPages,
@@ -70,6 +77,7 @@ class ScoreIr {
             for (final s in l) s as String
         ],
         capo: (j['capo'] as num?)?.toInt() ?? 0,
+        stringCount: (j['stringCount'] as num?)?.toInt(),
         capoApplied: j['capoApplied'] as bool? ?? false,
         tracks: [
           if (j['tracks'] case final List l)

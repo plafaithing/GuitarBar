@@ -38,10 +38,11 @@ class _NoteRef {
 }
 
 class _Track {
-  _Track(this.name, this.tunings, this.capo);
+  _Track(this.name, this.tunings, this.capo, this.stringCount);
   final String name;
   final List<int> tunings; // MIDI，高→低（文件存储序）
   final int capo;
+  final int stringCount; // 音轨头声明的弦数（RC01 校验用）
 }
 
 class _MeasureHeader {
@@ -231,6 +232,7 @@ class _Gp34Reader {
       timeSignature: '${mainSig.numerator}/${mainSig.denominator}',
       tuning: tuning,
       capo: track.capo,
+      stringCount: track.stringCount,
       capoApplied: false,
       tracks: [
         TrackIr(
@@ -312,7 +314,7 @@ class _Gp34Reader {
       final capo = _i32();
       _skip(4); // color
       // GP3/GP4 无 flags2/RSE/循环后 skip（GP5 专属）。
-      tracks.add(_Track(name, tunings, capo));
+      tracks.add(_Track(name, tunings, capo, stringCount));
     }
     return tracks;
   }

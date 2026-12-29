@@ -122,7 +122,13 @@ Future<void> confirmDeletePreset(
       ],
     ),
   );
-  if (ok == true) await state.deleteCustom(t);
+  if (ok == true) {
+    try {
+      await state.deleteCustom(t);
+    } on StateError {
+      // 已不存在（别的入口已删）：deleteCustom 已重载状态，不算失败。
+    }
+  }
 }
 
 class _PianoKey {
@@ -205,6 +211,7 @@ class _PresetEditorState extends State<PresetEditor>
   late List<int> _notes;
   int _selectedIndex = 0;
   bool _octaveOpen = false;
+  bool _octaveHintSeen = false;
   bool _quickOpen = false;
   bool _flats = false;
   bool _soundOn = false;
@@ -350,6 +357,7 @@ class _PresetEditorState extends State<PresetEditor>
       _notes = List<int>.from(standardTuningMidis);
       _selectedIndex = 0;
       _octaveOpen = false;
+      _octaveHintSeen = false;
       _quickText.clear();
       _quickError = null;
       _nameError = null;
@@ -386,6 +394,7 @@ class _PresetEditorState extends State<PresetEditor>
     setState(() {
       if (_selectedIndex == index) {
         _octaveOpen = !_octaveOpen;
+        if (_octaveOpen) _octaveHintSeen = true;
       } else {
         _selectedIndex = index;
         _octaveOpen = false;
@@ -719,6 +728,15 @@ class _PresetEditorState extends State<PresetEditor>
         ),
       const SizedBox(height: 20),
       _stringSelector(context, innerW, narrow),
+      if (!_octaveOpen && !_octaveHintSeen)
+        Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Text(
+            '再点选中弦可换八度',
+            key: const Key('octave-hint'),
+            style: TextStyle(fontSize: 12, color: context.palette.muted),
+          ),
+        ),
       if (_octaveOpen) ...[
         const SizedBox(height: 8),
         _octaveChooser(context),
@@ -1329,8 +1347,7 @@ class _PresetEditorState extends State<PresetEditor>
       ),
       clipBehavior: Clip.antiAlias,
       child: contentW > availableWidth + 0.01
-          ? SingleChildScrollView(
-              scrollDirection: Axis.horizontal, child: content)
+          ? _HorizontalFade(color: p.ground, child: content)
           : content,
     );
   }
@@ -1629,5 +1646,96 @@ class _PresetEditorState extends State<PresetEditor>
         ),
       ]),
     );
+  }
+}
+
+/// 横向可滚动区域的边缘渐隐提示：未到左/右边界时叠一层从透明到 [color]
+/// 的渐变；纯提示层用 IgnorePointer，不拦截点击热区。
+class _HorizontalFade extends StatefulWidget {
+  const _HorizontalFade({required this.color, required this.child});
+
+  final Color color;
+  final Widget child;
+
+  @override
+  State<_HorizontalFade> createState() => _HorizontalFadeState();
+}
+
+class _HorizontalFadeState extends State<_HorizontalFade> {
+  static const _fadeWidth = 24.0;
+  final ScrollController _scroll = ScrollController();
+  bool _canLeft = false;
+  bool _canRight = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _scroll.addListener(_update);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _update());
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _update() {
+    if (!mounted || !_scroll.hasClients) return;
+    final pos = _scroll.position;
+    final left = pos.pixels > 0.5;
+    final right = pos.pixels < pos.maxScrollExtent - 0.5;
+    if (left != _canLeft || right != _canRight) {
+      setState(() {
+        _canLeft = left;
+        _canRight = right;
+      });
+    }
+  }
+
+  void _scheduleUpdate() {
+    WidgetsBinding.instance.addPostFrameCallback((_) => _update());
+  }
+
+  Widget _fade(bool left) {
+    final c = widget.color;
+    return Positioned(
+      left: left ? 0 : null,
+      right: left ? null : 0,
+      top: 0,
+      bottom: 0,
+      width: _fadeWidth,
+      child: IgnorePointer(
+        key: ValueKey(left ? 'piano-fade-left' : 'piano-fade-right'),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: left ? Alignment.centerLeft : Alignment.centerRight,
+              end: left ? Alignment.centerRight : Alignment.centerLeft,
+              colors: [c, c.withValues(alpha: 0)],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(children: [
+      NotificationListener<ScrollMetricsNotification>(
+        onNotification: (_) {
+          _scheduleUpdate();
+          return false;
+        },
+        child: SingleChildScrollView(
+          controller: _scroll,
+          scrollDirection: Axis.horizontal,
+          child: widget.child,
+        ),
+      ),
+      if (_canLeft) _fade(true),
+      if (_canRight) _fade(false),
+    ]);
   }
 }

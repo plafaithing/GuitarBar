@@ -89,7 +89,28 @@ void main() {
     final (db, tmp) = makeEnv();
     await pumpPage(tester, db, tmp);
     await tester.pumpAndSettle();
-    expect(find.text('还没有曲谱，点右上角导入图片或 PDF'), findsOneWidget);
+    expect(find.text('Guitar Pro 可播放，图片和 PDF 可阅读'), findsOneWidget);
+    expect(find.text('导入第一份曲谱'), findsOneWidget);
+    // 点空态导入按钮会直接进入导入流程（不抛异常；测试环境没有文件选择器
+    // 插件，由 _pickFiles 兜底成提示）。
+    await tester.tap(find.byKey(const Key('scores-empty-import')));
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(tester.takeException(), isNull);
+    expect(find.text('导入第一份曲谱'), findsOneWidget, reason: '取消后空态仍在');
+  });
+
+  testWidgets('搜索框短提示；聚焦后给出组合查询示例', (tester) async {
+    final (db, tmp) = makeEnv();
+    await pumpPage(tester, db, tmp);
+    await tester.pumpAndSettle();
+    final field = tester.widget<TextField>(find.byType(TextField).first);
+    expect(field.decoration!.hintText, '搜索曲谱、拼音或调弦');
+    await tester.tap(find.byType(TextField).first);
+    await tester.pump();
+    expect(tester.widget<TextField>(find.byType(TextField).first).decoration!.hintText,
+        contains('空格组合多条件'));
   });
 
   testWidgets('列表行显示标题与查看器状态', (tester) async {

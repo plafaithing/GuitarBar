@@ -26,7 +26,7 @@ class GuitarHeadstock extends StatelessWidget {
     required this.cents,
     required this.onTapString,
     this.calibrated = const <int>{},
-  }) : assert(labels.length == 6, '琴头固定 6 根弦');
+  });
 
   /// 6 根弦的音名（低→高，如 `E2`），与 TuningState.current.strings 同序。
   final List<String> labels;
@@ -53,6 +53,14 @@ class GuitarHeadstock extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = context.palette;
     final inTune = hasPitch && cents.abs() <= 3;
+    // 长度保护（RC01）：非六弦的调弦（历史脏数据）不再断言崩溃，缺的弦
+    // 显示为空名。
+    final shown = labels.length == 6
+        ? labels
+        : [
+            ...labels.take(6),
+            ...List.filled(6 - labels.length.clamp(0, 6), ''),
+          ];
     return LayoutBuilder(builder: (context, c) {
       final m = HeadstockMetrics.fit(c.biggest);
       return SizedBox.fromSize(
@@ -74,12 +82,12 @@ class GuitarHeadstock extends StatelessWidget {
               rect: m.buttonRects[i],
               child: _NoteButton(
                 key: ValueKey('string-button-$i'),
-                label: labels[i],
+                label: shown[i],
                 side: m.buttonSide,
                 hit: i == lockedIndex || (hasPitch && i == hitIndex),
                 inTune: hasPitch && i == hitIndex && inTune,
                 calibrated: calibrated.contains(i),
-                onTap: () => onTapString(i),
+                onTap: shown[i].isEmpty ? null : () => onTapString(i),
               ),
             ),
         ]),
@@ -247,7 +255,7 @@ class _NoteButton extends StatelessWidget {
     required this.hit,
     required this.inTune,
     required this.calibrated,
-    required this.onTap,
+    this.onTap,
   });
 
   final String label;
@@ -257,7 +265,9 @@ class _NoteButton extends StatelessWidget {
 
   /// 已校准（连续 2 秒确认在准）：常绿，不再随当前读数变回。
   final bool calibrated;
-  final VoidCallback onTap;
+
+  /// 点按回调；null = 不可点（长度保护补出来的空弦）。
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {

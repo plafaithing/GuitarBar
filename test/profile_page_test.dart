@@ -1,3 +1,11 @@
+import 'dart:convert';
+import 'dart:io';
+
+// FileSelectorPlatform / XFile 测试替身挂 instance 用。
+// ignore: unnecessary_import
+import 'package:file_selector/file_selector.dart';
+// ignore: depend_on_referenced_packages
+import 'package:file_selector_platform_interface/file_selector_platform_interface.dart';
 import 'package:drift/drift.dart' hide isNull, Column;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
@@ -5,12 +13,27 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:guitarbar/core/score/dark_score_tone.dart';
 import 'package:guitarbar/data/database.dart';
+import 'package:guitarbar/data/file_export_channel.dart';
 import 'package:guitarbar/state/practice_timer.dart';
 import 'package:guitarbar/state/shortcut_settings.dart';
 import 'package:guitarbar/state/theme_settings.dart';
+import 'package:guitarbar/state/tuning_state.dart';
 import 'package:guitarbar/ui/profile/profile_page.dart';
 import 'package:guitarbar/ui/theme.dart';
+import 'package:path/path.dart' as p;
 import 'package:provider/provider.dart';
+
+class _FakeBackupSelector extends FileSelectorPlatform {
+  XFile? result;
+
+  @override
+  Future<XFile?> openFile({
+    List<XTypeGroup>? acceptedTypeGroups,
+    String? initialDirectory,
+    String? confirmButtonText,
+  }) async =>
+      result;
+}
 
 void main() {
   testWidgets('13.4：个人中心不再有识谱模型入口', (tester) async {
@@ -22,7 +45,10 @@ void main() {
     await tester.pumpWidget(MultiProvider(providers: [
       Provider<AppDatabase>.value(value: db),
       ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<TuningState>(create: (_) => TuningState(db)..load()),
       ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+      ChangeNotifierProvider<ShortcutSettings>(
+          create: (_) => ShortcutSettings(db)..load()),
     ], child: MaterialApp(
         theme: GuitarBarTheme.light(),
         // ProfilePage 是页面内容（壳由 root 提供），测试补 Scaffold。
@@ -50,7 +76,10 @@ void main() {
     await tester.pumpWidget(MultiProvider(providers: [
       Provider<AppDatabase>.value(value: db),
       ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<TuningState>(create: (_) => TuningState(db)..load()),
       ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+      ChangeNotifierProvider<ShortcutSettings>(
+          create: (_) => ShortcutSettings(db)..load()),
     ], child: MaterialApp(
         theme: GuitarBarTheme.light(),
         home: const Scaffold(body: ProfilePage()))));
@@ -82,6 +111,7 @@ void main() {
     await tester.pumpWidget(MultiProvider(providers: [
       Provider<AppDatabase>.value(value: db),
       ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<TuningState>(create: (_) => TuningState(db)..load()),
       ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
       ChangeNotifierProvider<ShortcutSettings>.value(value: sc),
     ], child: MaterialApp(
@@ -122,7 +152,10 @@ void main() {
     await tester.pumpWidget(MultiProvider(providers: [
       Provider<AppDatabase>.value(value: db),
       ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<TuningState>(create: (_) => TuningState(db)..load()),
       ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+      ChangeNotifierProvider<ShortcutSettings>(
+          create: (_) => ShortcutSettings(db)..load()),
     ], child: MaterialApp(
         theme: GuitarBarTheme.light(),
         home: const Scaffold(body: ProfilePage()))));
@@ -154,6 +187,39 @@ void main() {
     await tester.pump(const Duration(milliseconds: 10));
   });
 
+  testWidgets('2.0：窄屏不重复页标题；正文无第二个「开始练习」入口；热力图文案为点选',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    tester.view.physicalSize = const Size(390, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(MultiProvider(providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<TuningState>(create: (_) => TuningState(db)..load()),
+      ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+      ChangeNotifierProvider<ShortcutSettings>(
+          create: (_) => ShortcutSettings(db)..load()),
+    ], child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: const Scaffold(body: ProfilePage()))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    // 窄屏（< 900）：标题交给 RootPage 顶栏，正文不再重复。
+    expect(find.text('个人中心'), findsNothing);
+    // 本页不再有「开始练习」按钮（全页唯一入口在顶栏 / 侧栏）。
+    expect(find.text('开始练习'), findsNothing);
+    expect(find.text('本次'), findsOneWidget);
+    expect(find.text('点选日期查看详情'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 10));
+  });
+
   testWidgets('停止不足 30 秒：不落库并提示（2026-12 规格书 2.6.1 防误触）',
       (tester) async {
     final db = AppDatabase(NativeDatabase.memory());
@@ -164,16 +230,21 @@ void main() {
     await tester.pumpWidget(MultiProvider(providers: [
       Provider<AppDatabase>.value(value: db),
       ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<TuningState>(create: (_) => TuningState(db)..load()),
       ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+      ChangeNotifierProvider<ShortcutSettings>(
+          create: (_) => ShortcutSettings(db)..load()),
     ], child: MaterialApp(
         theme: GuitarBarTheme.light(),
         home: const Scaffold(body: ProfilePage()))));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    await tester.tap(find.text('开始练习'));
+    // 主计时入口在全局顶栏 / 侧栏（本页只显示本次时长）；这里直接开始计时，
+    // 再点统计区的「停止」（走同一套不足 30 秒确认）。
+    await PracticeTimer.I.start();
     await tester.pump();
-    // 真实时钟下立即停止，时长 < 30 秒。
-    await tester.tap(find.textContaining('停止'));
+    expect(find.text('本次'), findsOneWidget);
+    await tester.tap(find.text('停止'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('练习不足 30 秒，未计入打卡'), findsOneWidget);
@@ -207,7 +278,10 @@ void main() {
     await tester.pumpWidget(MultiProvider(providers: [
       Provider<AppDatabase>.value(value: db),
       ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<TuningState>(create: (_) => TuningState(db)..load()),
       ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+      ChangeNotifierProvider<ShortcutSettings>(
+          create: (_) => ShortcutSettings(db)..load()),
     ], child: MaterialApp(
         theme: GuitarBarTheme.light(),
         home: const Scaffold(body: ProfilePage()))));
@@ -256,7 +330,10 @@ void main() {
     await tester.pumpWidget(MultiProvider(providers: [
       Provider<AppDatabase>.value(value: db),
       ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<TuningState>(create: (_) => TuningState(db)..load()),
       ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+      ChangeNotifierProvider<ShortcutSettings>(
+          create: (_) => ShortcutSettings(db)..load()),
     ], child: MaterialApp(
         theme: GuitarBarTheme.light(),
         home: const Scaffold(body: ProfilePage()))));
@@ -308,7 +385,10 @@ void main() {
     await tester.pumpWidget(MultiProvider(providers: [
       Provider<AppDatabase>.value(value: db),
       ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<TuningState>(create: (_) => TuningState(db)..load()),
       ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+      ChangeNotifierProvider<ShortcutSettings>(
+          create: (_) => ShortcutSettings(db)..load()),
     ], child: MaterialApp(
         theme: GuitarBarTheme.light(),
         home: const Scaffold(body: ProfilePage()))));
@@ -331,7 +411,10 @@ void main() {
     await tester.pumpWidget(MultiProvider(providers: [
       Provider<AppDatabase>.value(value: db),
       ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<TuningState>(create: (_) => TuningState(db)..load()),
       ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+      ChangeNotifierProvider<ShortcutSettings>(
+          create: (_) => ShortcutSettings(db)..load()),
     ], child: MaterialApp(
         theme: GuitarBarTheme.light(),
         home: const Scaffold(body: ProfilePage()))));
@@ -352,7 +435,10 @@ void main() {
     await tester.pumpWidget(MultiProvider(providers: [
       Provider<AppDatabase>.value(value: db),
       ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<TuningState>(create: (_) => TuningState(db)..load()),
       ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+      ChangeNotifierProvider<ShortcutSettings>(
+          create: (_) => ShortcutSettings(db)..load()),
     ], child: MaterialApp(
         theme: GuitarBarTheme.light(),
         home: const Scaffold(body: ProfilePage()))));
@@ -375,7 +461,10 @@ void main() {
     await tester.pumpWidget(MultiProvider(providers: [
       Provider<AppDatabase>.value(value: db),
       ChangeNotifierProvider<ThemeSettingsState>.value(value: theme),
+      ChangeNotifierProvider<TuningState>(create: (_) => TuningState(db)..load()),
       ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+      ChangeNotifierProvider<ShortcutSettings>(
+          create: (_) => ShortcutSettings(db)..load()),
     ], child: MaterialApp(
         theme: GuitarBarTheme.dark(),
         home: const Scaffold(body: ProfilePage()))));
@@ -429,5 +518,391 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 10));
+  });
+
+  // ---- R01 / R02：备份导出提示与 JSON 导入确认流程 ----
+
+  Future<void> pumpRealProviders(
+    WidgetTester tester,
+    AppDatabase db, {
+    ThemeSettingsState? theme,
+    TuningState? tuning,
+    ShortcutSettings? shortcuts,
+    Directory? dataRoot,
+  }) async {
+    final themeState = theme ?? ThemeSettingsState(db);
+    if (theme == null) await themeState.load();
+    final tuningState = tuning ?? TuningState(db);
+    if (tuning == null) await tuningState.load();
+    final shortcutState = shortcuts ?? ShortcutSettings(db);
+    if (shortcuts == null) await shortcutState.load();
+    await tester.pumpWidget(MultiProvider(providers: [
+      Provider<AppDatabase>.value(value: db),
+      ChangeNotifierProvider<ThemeSettingsState>.value(value: themeState),
+      ChangeNotifierProvider<TuningState>.value(value: tuningState),
+      ChangeNotifierProvider<ShortcutSettings>.value(value: shortcutState),
+      ChangeNotifierProvider<PracticeTimer>.value(value: PracticeTimer.I),
+    ], child: MaterialApp(
+        theme: GuitarBarTheme.light(),
+        home: Scaffold(body: ProfilePage(dataRoot: dataRoot)))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+  }
+
+  Future<void> waitIo(WidgetTester tester, [int ms = 80]) async {
+    await tester
+        .runAsync(() => Future<void>.delayed(Duration(milliseconds: ms)));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 30));
+  }
+
+  Future<void> pumpAway(WidgetTester tester) async {
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 10));
+  }
+
+  Future<void> tapDataButton(WidgetTester tester, String label) async {
+    final finder = find.text(label);
+    await tester.scrollUntilVisible(finder, 200,
+        scrollable: find.byType(Scrollable).first);
+    await tester.pump();
+    await tester.tap(finder);
+  }
+
+  testWidgets('R01 导出 JSON 成功提示「已导出」，调用 iOS 导出通道',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    debugForceIOS = true;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const channel = MethodChannel(fileExportChannelName);
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return true;
+    });
+    addTearDown(() {
+      debugForceIOS = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    await pumpRealProviders(tester, db);
+    await tapDataButton(tester, '导出 JSON');
+    await waitIo(tester);
+    expect(calls.single.method, 'saveFile');
+    expect((calls.single.arguments as Map)['name'], endsWith('.json'));
+    expect(find.text('已导出'), findsOneWidget);
+    await pumpAway(tester);
+  });
+
+  testWidgets('R01 导出 JSON 取消（false）静默不提示', (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    debugForceIOS = true;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const channel = MethodChannel(fileExportChannelName);
+    messenger.setMockMethodCallHandler(channel, (call) async => false);
+    addTearDown(() {
+      debugForceIOS = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    await pumpRealProviders(tester, db);
+    await tapDataButton(tester, '导出 JSON');
+    await waitIo(tester);
+    expect(find.text('已导出'), findsNothing);
+    expect(find.textContaining('导出失败'), findsNothing);
+    await pumpAway(tester);
+  });
+
+  testWidgets('R01 导出 JSON 失败给出错误提示（可再点按钮重试）', (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    debugForceIOS = true;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const channel = MethodChannel(fileExportChannelName);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      throw PlatformException(code: 'write_failed', message: '空间不足');
+    });
+    addTearDown(() {
+      debugForceIOS = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    await pumpRealProviders(tester, db);
+    await tapDataButton(tester, '导出 JSON');
+    await waitIo(tester);
+    expect(find.textContaining('导出失败'), findsOneWidget);
+    expect(find.text('已导出'), findsNothing);
+    await pumpAway(tester);
+  });
+
+  testWidgets('R02 导入 JSON 确认对话框列计数；取消不改数据不写快照', (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final tmp = Directory.systemTemp.createTempSync('gb-profile-cancel-');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final oldSelector = FileSelectorPlatform.instance;
+    addTearDown(() => FileSelectorPlatform.instance = oldSelector);
+    final selector = _FakeBackupSelector();
+    FileSelectorPlatform.instance = selector;
+
+    // 现有数据：2 条打卡、1 个自定义调弦、3 项设置。
+    for (final h in [9, 10]) {
+      await db.into(db.practiceSessions).insert(PracticeSessionsCompanion.insert(
+          startedAt: DateTime(2026, 1, 1, h),
+          endedAt: DateTime(2026, 1, 1, h, 1),
+          durationSeconds: 60,
+          note: const Value('原始')));
+    }
+    await db.into(db.tuningPresets).insert(TuningPresetsCompanion.insert(
+        name: '旧预设', notes: 'D2,A2,D3,G3,B3,E4'));
+    for (final e in {
+      'a4': '440',
+      'themeMode': 'light',
+      'currentTuning': 'custom-1',
+    }.entries) {
+      await db.into(db.settings).insertOnConflictUpdate(
+          SettingsCompanion.insert(key: e.key, value: e.value));
+    }
+
+    selector.result = XFile.fromData(
+        utf8.encode(jsonEncode({
+          'version': 2,
+          'sessions': [
+            {
+              'startedAt': 1000,
+              'endedAt': 2000,
+              'durationSeconds': 1,
+              'note': '导入',
+            }
+          ],
+          'presets': [
+            {'id': 1, 'name': 'one', 'notes': 'D2,A2,D3,G3,B3,E4'},
+            {'id': 2, 'name': 'two', 'notes': 'C2,A2,D3,G3,B3,E4'},
+          ],
+          'settings': {'a4': '432', 'themeMode': 'dark', 'countInOnLoops': '0'},
+        })),
+        name: 'backup.json');
+    final snapshotDir = Directory(p.join(tmp.path, 'snapshots'))..createSync();
+
+    await pumpRealProviders(tester, db, dataRoot: snapshotDir);
+    await tapDataButton(tester, '导入 JSON');
+    await waitIo(tester);
+
+    expect(find.text('导入 JSON 备份'), findsOneWidget);
+    expect(find.textContaining('打卡记录 2 条（备份含 1 条）'), findsOneWidget);
+    expect(find.textContaining('自定义调弦 1 个（备份含 2 个）'), findsOneWidget);
+    expect(find.textContaining('设置项 3 项（备份含 3 项）'), findsOneWidget);
+    expect(find.textContaining('backup-prerestore-'), findsOneWidget);
+
+    await tester.tap(find.text('取消'));
+    await tester.pump();
+    // 原数据不变，也没有写快照。
+    expect(await db.select(db.practiceSessions).get(), hasLength(2));
+    expect((await db.select(db.tuningPresets).get()).single.name, '旧预设');
+    expect((await db.select(db.settings).get()).any((s) => s.value == '432'),
+        isFalse);
+    expect(snapshotDir.listSync(), isEmpty);
+    expect(find.textContaining('导入完成'), findsNothing);
+    await pumpAway(tester);
+  });
+
+  testWidgets('R02 导入 JSON 确认后：快照落盘、数据替换、依赖状态刷新并提示',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final tmp = Directory.systemTemp.createTempSync('gb-profile-import-');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final oldSelector = FileSelectorPlatform.instance;
+    addTearDown(() => FileSelectorPlatform.instance = oldSelector);
+    final selector = _FakeBackupSelector();
+    FileSelectorPlatform.instance = selector;
+
+    await db.into(db.practiceSessions).insert(PracticeSessionsCompanion.insert(
+        startedAt: DateTime(2026, 1, 1, 9),
+        endedAt: DateTime(2026, 1, 1, 9, 1),
+        durationSeconds: 60,
+        note: const Value('原始记录')));
+    await db.into(db.tuningPresets).insert(TuningPresetsCompanion.insert(
+        name: '旧预设', notes: 'D2,A2,D3,G3,B3,E4'));
+    for (final e in {
+      'a4': '440',
+      'themeMode': 'light',
+      'currentTuning': 'custom-1',
+    }.entries) {
+      await db.into(db.settings).insertOnConflictUpdate(
+          SettingsCompanion.insert(key: e.key, value: e.value));
+    }
+
+    selector.result = XFile.fromData(
+        utf8.encode(jsonEncode({
+          'version': 2,
+          'sessions': [
+            {
+              'startedAt': 1000,
+              'endedAt': 2000,
+              'durationSeconds': 1,
+              'note': '导入',
+            }
+          ],
+          'presets': [
+            {'id': 1, 'name': 'one', 'notes': 'D2,A2,D3,G3,B3,E4'},
+            {'id': 2, 'name': 'two', 'notes': 'C2,A2,D3,G3,B3,E4'},
+          ],
+          'settings': {
+            'a4': '432',
+            'themeMode': 'dark',
+            'countInOnLoops': '0',
+            'currentTuning': 'custom-1',
+            'scoreShortcuts:${Platform.operatingSystem}': jsonEncode({
+              ScoreShortcut.play.name: LogicalKeyboardKey.keyZ.keyId
+            }),
+          },
+        })),
+        name: 'backup.json');
+    final snapshotDir = Directory(p.join(tmp.path, 'snapshots'))..createSync();
+
+    final theme = ThemeSettingsState(db);
+    await theme.load();
+    final tuning = TuningState(db);
+    await tuning.load();
+    final shortcuts = ShortcutSettings(db);
+    await shortcuts.load();
+    expect(tuning.current.name, '旧预设');
+    expect(theme.mode, ThemeMode.light);
+    expect(shortcuts.keyFor(ScoreShortcut.play),
+        LogicalKeyboardKey.space);
+
+    await pumpRealProviders(tester, db,
+        theme: theme, tuning: tuning, shortcuts: shortcuts, dataRoot: snapshotDir);
+    await tapDataButton(tester, '导入 JSON');
+    await waitIo(tester);
+    expect(find.text('导入 JSON 备份'), findsOneWidget);
+    await tester.tap(find.text('确认导入'));
+    await tester.pump();
+    await tester.runAsync(() async {
+      for (var i = 0; i < 100; i++) {
+        final rows = await db.select(db.settings).get();
+        if (rows.any((r) => r.key == 'a4' && r.value == '432')) break;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // 数据替换
+    expect((await db.select(db.practiceSessions).get()).single.note, '导入');
+    final rows = await db.select(db.tuningPresets).get();
+    expect(rows.map((r) => r.id), [1, 2]);
+    expect(rows.map((r) => r.name), ['one', 'two']);
+    // 恢复前快照落盘，内容是导入前的数据。
+    final snapshots = snapshotDir.listSync();
+    expect(snapshots, hasLength(1));
+    final snapshotName = p.basename(snapshots.single.path);
+    expect(snapshotName, startsWith('backup-prerestore-'));
+    expect(snapshotName, endsWith('.json'));
+    final snap = jsonDecode(File(snapshots.single.path).readAsStringSync())
+        as Map<String, dynamic>;
+    expect(snap['version'], 2);
+    expect((snap['presets'] as List).single['name'], '旧预设');
+
+    // 依赖状态统一刷新
+    expect(theme.mode, ThemeMode.dark);
+    expect(theme.countInOnLoops, isFalse);
+    expect(tuning.a4, 432);
+    expect(tuning.current.id, 'custom-1');
+    expect(tuning.current.name, 'one');
+    expect(tuning.custom.map((t) => t.name), ['one', 'two']);
+    expect(shortcuts.keyFor(ScoreShortcut.play), LogicalKeyboardKey.keyZ);
+
+    expect(find.textContaining('导入完成'), findsOneWidget);
+    expect(find.textContaining('恢复前数据已存为 $snapshotName'), findsOneWidget);
+    expect(find.textContaining('回退为标准调弦'), findsNothing);
+    await pumpAway(tester);
+  });
+
+  testWidgets('R02 v1 备份当前调弦回退：确认框说明、完成后提示并回标准',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final tmp = Directory.systemTemp.createTempSync('gb-profile-v1-');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final oldSelector = FileSelectorPlatform.instance;
+    addTearDown(() => FileSelectorPlatform.instance = oldSelector);
+    final selector = _FakeBackupSelector();
+    FileSelectorPlatform.instance = selector;
+    await db.into(db.settings).insertOnConflictUpdate(
+        SettingsCompanion.insert(key: 'a4', value: '440'));
+    selector.result = XFile.fromData(
+        utf8.encode(jsonEncode({
+          'version': 1,
+          'sessions': [],
+          'presets': [
+            {'name': 'one', 'notes': 'D2,A2,D3,G3,B3,E4'}
+          ],
+          'settings': {'a4': '432', 'currentTuning': 'custom-1'},
+        })),
+        name: 'v1.json');
+    final snapshotDir = Directory(p.join(tmp.path, 'snapshots'))..createSync();
+    final tuning = TuningState(db);
+    await tuning.load();
+    await pumpRealProviders(tester, db, tuning: tuning, dataRoot: snapshotDir);
+    await tapDataButton(tester, '导入 JSON');
+    await waitIo(tester);
+    expect(
+        find.textContaining('当前调弦在备份中无对应记录，导入后将回退为标准调弦'),
+        findsOneWidget);
+    await tester.tap(find.text('确认导入'));
+    await tester.pump();
+    await tester.runAsync(() async {
+      for (var i = 0; i < 100; i++) {
+        final rows = await db.select(db.settings).get();
+        if (rows.any((r) => r.key == 'a4' && r.value == '432')) break;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(tuning.current.name, 'Standard');
+    expect(
+        (await db.select(db.settings).get())
+            .any((r) => r.key == 'currentTuning'),
+        isFalse);
+    expect(find.textContaining('当前调弦已回退为标准调弦'), findsOneWidget);
+    await pumpAway(tester);
+  });
+
+  testWidgets('R02 损坏的 JSON 文件：提示失败原因，不弹确认框不改数据',
+      (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    PracticeTimer.init(db);
+    final tmp = Directory.systemTemp.createTempSync('gb-profile-bad-');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final oldSelector = FileSelectorPlatform.instance;
+    addTearDown(() => FileSelectorPlatform.instance = oldSelector);
+    final selector = _FakeBackupSelector();
+    FileSelectorPlatform.instance = selector;
+    await db.into(db.settings).insertOnConflictUpdate(
+        SettingsCompanion.insert(key: 'a4', value: '440'));
+    selector.result = XFile.fromData(utf8.encode('{broken'), name: 'bad.json');
+
+    await pumpRealProviders(tester, db);
+    await tapDataButton(tester, '导入 JSON');
+    await waitIo(tester);
+    expect(find.text('导入 JSON 备份'), findsNothing);
+    expect(find.textContaining('导入失败'), findsOneWidget);
+    expect(find.textContaining('不是有效的 JSON'), findsOneWidget);
+    expect((await db.select(db.settings).get()).single.value, '440');
+    await pumpAway(tester);
   });
 }

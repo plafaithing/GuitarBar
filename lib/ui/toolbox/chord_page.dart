@@ -12,6 +12,7 @@ import '../../core/music/chord_lookup.dart';
 import '../../core/music/chord_parser.dart';
 import '../../core/music/fingering.dart';
 import '../../core/music/note.dart';
+import '../../data/database.dart';
 import '../../state/tuning_state.dart';
 import '../../ui/gbar_background.dart';
 import '../../ui/gbar_dropdown.dart';
@@ -47,10 +48,13 @@ class _ChordPageState extends State<ChordPage> {
   List<ChordVoicing> _voicings = [];
   String? _error;
   late TuningState _tuning;
-  String? _lastTuningId;
+  late List<int> _lastMidis; // 上次查询所用的逐弦音高（RC02）
 
   // 当前查询的显示名（结果卡片标题；输入/浏览两模式统一回显）。
   String _displayName = 'Am7';
+
+  // 输入模式最近一次成功查询（RC02：换调弦按它重算，结果为空也重算）。
+  ({ParsedChord chord, String name})? _lastInput;
 
   // 当前子类中文名（浏览模式有值；输入模式经解析器无目录映射，不显示）。
   String? _chordTypeName;
@@ -60,10 +64,14 @@ class _ChordPageState extends State<ChordPage> {
 
   // 浏览模式（设计 §13.1）：默认进入浏览（2026-11-01 走查：新手查阅是
   // 主路径）；分类 → 子类 → 根音三级**级联下拉**（走查：chips 平铺占屏）。
+  // 2.0 评审：首次打开直接展示 C 大三和弦作为可试听示例，之后记住用户
+  // 上次的选择（settings 表的 chordBrowse）。
   _ChordMode _mode = _ChordMode.browse;
   String _categoryName = '三和弦';
   String _suffix = ''; // 当前子类后缀（默认大三）。
-  int? _rootPc; // 选定根音；null = 未选。
+  int? _rootPc = 0; // 选定根音；默认 C（首次示例）。
+
+  static const _browsePrefKey = 'chordBrowse';
 
   // 反查模式（规格 2.4）：6 弦点选（低→高；null 不弹 / 0 空弦 / 正数品）。
   List<int?> _picks = List<int?>.filled(6, null);
@@ -80,25 +88,92 @@ class _ChordPageState extends State<ChordPage> {
   void initState() {
     super.initState();
     _tuning = context.read<TuningState>();
-    _lastTuningId = _tuning.current.id;
-    // 预设变更自动重查：当前调弦 id 变化 → 用新 strings 重算指法。
+    _lastMidis = _midisOf(_tuning);
+    // 调弦变更自动重查：逐弦音高变化 → 用新 strings 重算指法。
     _tuning.addListener(_onTuningChanged);
     _previousOnError = _audition.onError;
     _audition.onError = _auditionError;
+    // 首次示例：C 大三和弦，打开即可听、可看指法。
+    _input.text = chordDisplayName(0, '');
+    _chordTypeName = chordTypeName('');
+    _displayName = _input.text;
+    _queryRootPc = 0;
+    _voicings = FingeringGenerator(_tuning.current.strings)
+        .generate(rootPc: 0, toneClasses: chordToneClasses(browseChord(0, '')));
+    unawaited(_loadBrowsePreference());
+  }
+
+  /// 读回上次浏览的类别 / 子类 / 根音；没有记录（或库不可用）就保留
+  /// 默认的 C 大三示例。
+  Future<void> _loadBrowsePreference() async {
+    AppDatabase? db;
+    try {
+      db = context.read<AppDatabase>();
+    } on ProviderNotFoundException {
+      return;
+    }
+    try {
+      final row = await (db.select(db.settings)
+            ..where((t) => t.key.equals(_browsePrefKey)))
+          .getSingleOrNull();
+      final parts = row?.value.split('|') ?? const <String>[];
+      if (parts.length != 3) return;
+      final cat = chordCategories.where((c) => c.name == parts[0]).firstOrNull;
+      final root = int.tryParse(parts[2]);
+      if (cat == null ||
+          root == null ||
+          root < 0 ||
+          root > 11 ||
+          !cat.subtypes.any((s) => s.suffix == parts[1])) {
+        return;
+      }
+      if (!mounted) return;
+      setState(() {
+        _categoryName = parts[0];
+        _suffix = parts[1];
+        _rootPc = root;
+      });
+      _browseSelect(root);
+    } catch (_) {
+      // 读偏好失败不影响浏览。
+    }
+  }
+
+  Future<void> _saveBrowsePreference() async {
+    AppDatabase? db;
+    try {
+      db = context.read<AppDatabase>();
+    } on ProviderNotFoundException {
+      return;
+    }
+    final root = _rootPc;
+    if (root == null) return;
+    try {
+      await db.into(db.settings).insertOnConflictUpdate(SettingsCompanion.insert(
+          key: _browsePrefKey, value: '$_categoryName|$_suffix|$root'));
+    } catch (_) {
+      // 写偏好失败不影响浏览。
+    }
   }
 
   void _onTuningChanged() {
-    if (_tuning.current.id == _lastTuningId) return;
-    _lastTuningId = _tuning.current.id;
-    // 浏览模式有选定根音走目录查询；输入模式查过（有结果或错误）才重查；
-    // 反查模式只读当前调弦，build 随 watch 自动刷新，无需重算。
+    // 按逐弦音高判断（RC02）：同一预设被原地改了音高也要重算；只改名
+    // 不动用户的浏览位置。
+    final midis = _midisOf(_tuning);
+    if (listEquals(_lastMidis, midis)) return;
+    _lastMidis = midis;
+    _audition.stop(_auditionSource); // 旧试听按旧弦音发声，先停掉
+    // 浏览模式有选定根音走目录查询；输入模式按最近一次查询重算（解析失败
+    // 与调弦无关，不重查）；反查模式只读当前调弦，build 随 watch 自动刷新。
     if (_mode == _ChordMode.browse && _rootPc != null) {
       _query(browseChord(_rootPc!, _suffix));
-    } else if (_mode != _ChordMode.reverse &&
-        (_voicings.isNotEmpty || _error != null)) {
-      _search();
+    } else if (_mode == _ChordMode.input && _lastInput != null) {
+      _query(_lastInput!.chord, displayName: _lastInput!.name);
     }
   }
+
+  static List<int> _midisOf(TuningState t) =>
+      [for (final n in t.current.strings) n.midi];
 
   /// 调弦入口：弹出预设选择浮层（与调音器共享全局预设语义）。
   void _showTuningSheet() {
@@ -158,8 +233,9 @@ class _ChordPageState extends State<ChordPage> {
       // 输入模式专属：字符串解析失败要回显错误；浏览路径 suffix 来自
       // 目录恒有效，不经此 try/catch。
       _chordTypeName = null; // 输入名无目录映射，卡片不显中文名
-      _query(parseChord(_input.text),
-          displayName: _input.text.trim());
+      final c = parseChord(_input.text);
+      _lastInput = (chord: c, name: _input.text.trim());
+      _query(c, displayName: _input.text.trim());
     } on ArgumentError catch (e) {
       _voicings = [];
       _error = e.message?.toString() ?? '解析失败';
@@ -176,6 +252,7 @@ class _ChordPageState extends State<ChordPage> {
     _chordTypeName = chordTypeName(_suffix);
     _query(browseChord(rootPc, _suffix),
         displayName: _input.text);
+    unawaited(_saveBrowsePreference());
   }
 
   void _selectSubtype(String suffix) {
@@ -185,6 +262,7 @@ class _ChordPageState extends State<ChordPage> {
       _input.text = chordDisplayName(root, suffix);
       _chordTypeName = chordTypeName(suffix);
       _query(browseChord(root, suffix), displayName: _input.text);
+      unawaited(_saveBrowsePreference());
     }
   }
 
@@ -550,6 +628,7 @@ class _ChordPageState extends State<ChordPage> {
                   _mode = s.first;
                   _voicings = [];
                   _error = null;
+                  _lastInput = null;
                 }),
               ),
               const SizedBox(height: 12),
@@ -598,6 +677,19 @@ class _ChordPageState extends State<ChordPage> {
 
   /// 指法结果网格（卡片与反查弹窗、指板音阶页共用同一个组件）。
   Widget _voicingGrid(GuitarBarPalette palette, TuningState state) {
+    if (_voicings.isEmpty && _error == null && _mode == _ChordMode.browse) {
+      // 空结果：告诉用户能改哪个条件（换根音 / 类型 / 调弦）。
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Text(
+            '当前调弦（${state.current.name}）下没有生成指法。可换个根音或和弦类型，或换一把调弦预设。',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 13, color: palette.muted),
+          ),
+        ),
+      );
+    }
     return GridView.builder(
       gridDelegate: voicingGridDelegate,
       itemCount: _voicings.length,

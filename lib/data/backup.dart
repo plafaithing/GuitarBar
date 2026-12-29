@@ -5,8 +5,12 @@ import 'package:archive/archive.dart';
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:file_selector/file_selector.dart';
+import 'package:guitarbar/core/music/builtin_tunings.dart';
+import 'package:guitarbar/core/music/tuning.dart';
 import 'package:guitarbar/data/database.dart';
 import 'package:path/path.dart' as p;
+
+import 'file_export_channel.dart';
 
 // 识谱模型配置不进 JSON 备份：里面有明文 apiKey，而备份文件常被分享或
 // 上传。识谱模块已于 2026-12-11 整体移除，这里排除的是老库 settings 表
@@ -28,12 +32,16 @@ const _scoresIncomingName = 'scores.incoming';
 /// 暂存，写到一半中断的残缺暂存会被丢弃。
 const _readyMarkerName = 'guitarbar.restore-ready';
 
+/// JSON 备份当前格式版本。v2 给每条预设加了库内稳定 id，恢复后当前
+/// 调弦（`settings.currentTuning` = `custom-<id>`）能原样命中；v1 无 id。
+const int backupFormatVersion = 2;
+
 Future<Map<String, dynamic>> exportToJson(AppDatabase db) async {
   final sessions = await db.select(db.practiceSessions).get();
   final presets = await db.select(db.tuningPresets).get();
   final settings = await db.select(db.settings).get();
   return {
-    'version': 1,
+    'version': backupFormatVersion,
     'sessions': [
       for (final s in sessions)
         {
@@ -45,7 +53,12 @@ Future<Map<String, dynamic>> exportToJson(AppDatabase db) async {
     ],
     'presets': [
       for (final p in presets)
-        {'name': p.name, 'notes': p.notes, 'createdAt': p.createdAt.millisecondsSinceEpoch}
+        {
+          'id': p.id,
+          'name': p.name,
+          'notes': p.notes,
+          'createdAt': p.createdAt.millisecondsSinceEpoch,
+        }
     ],
     'settings': {
       for (final s in settings)
@@ -54,35 +67,243 @@ Future<Map<String, dynamic>> exportToJson(AppDatabase db) async {
   };
 }
 
-Future<void> importFromJson(AppDatabase db, Map<String, dynamic> json) async {
-  if (json['version'] != 1) {
-    throw ArgumentError('不支持的备份版本: ${json['version']}');
+/// 校验通过的备份内容（确认对话框的计数也取自这里）。
+class ParsedBackup {
+  ParsedBackup._({
+    required this.version,
+    required this.sessions,
+    required this.presets,
+    required this.settings,
+    required this.currentFallback,
+  });
+
+  final int version;
+  final List<Map<String, dynamic>> sessions;
+  final List<Map<String, dynamic>> presets;
+  final Map<String, String> settings;
+
+  /// 备份里的当前调弦无法对应到恢复后的预设（v1 自定义编号 / v2 缺该
+  /// id），导入时已去掉 currentTuning 设置，恢复后回退标准调弦。
+  final bool currentFallback;
+
+  int get sessionCount => sessions.length;
+  int get presetCount => presets.length;
+  int get settingCount => settings.length;
+}
+
+/// 导入完成后的统计。
+class ImportReport {
+  const ImportReport({
+    required this.sessions,
+    required this.presets,
+    required this.settings,
+    required this.currentFallback,
+    this.snapshotName,
+  });
+
+  final int sessions;
+  final int presets;
+  final int settings;
+  final bool currentFallback;
+
+  /// 恢复前快照文件名（仅 importJsonWithSnapshot 有值）。
+  final String? snapshotName;
+}
+
+List<dynamic> _requireList(Object? v, String label) {
+  if (v is! List) throw FormatException('备份中的 $label 必须是列表');
+  return v;
+}
+
+Map<dynamic, dynamic> _requireMap(Object? v, String label) {
+  if (v is! Map) throw FormatException('备份中的 $label 必须是对象');
+  return v;
+}
+
+/// 校验备份内容并整理成导入用的结构；坏数据抛出带中文原因的异常，
+/// 不改动任何数据。同时接受版本 1（旧备份，无预设 id）与版本 2。
+ParsedBackup parseBackupJson(Map<String, dynamic> json) {
+  final version = json['version'];
+  if (version != 1 && version != 2) {
+    throw ArgumentError('不支持的备份版本: $version');
   }
+  final sessionsRaw = _requireList(json['sessions'], 'sessions');
+  final presetsRaw = _requireList(json['presets'], 'presets');
+  final settingsRaw = _requireMap(json['settings'], 'settings');
+
+  final sessions = <Map<String, dynamic>>[];
+  for (var i = 0; i < sessionsRaw.length; i++) {
+    final s = sessionsRaw[i];
+    if (s is! Map) throw FormatException('第 ${i + 1} 条打卡记录格式不正确');
+    final startedAt = s['startedAt'];
+    final endedAt = s['endedAt'];
+    final duration = s['durationSeconds'];
+    final note = s['note'];
+    if (startedAt is! int || endedAt is! int || duration is! int) {
+      throw FormatException('第 ${i + 1} 条打卡记录字段类型不正确');
+    }
+    if (note != null && note is! String) {
+      throw FormatException('第 ${i + 1} 条打卡记录备注类型不正确');
+    }
+    sessions.add({
+      'startedAt': startedAt,
+      'endedAt': endedAt,
+      'durationSeconds': duration,
+      'note': note,
+    });
+  }
+
+  final presets = <Map<String, dynamic>>[];
+  final ids = <int>{};
+  for (var i = 0; i < presetsRaw.length; i++) {
+    final p = presetsRaw[i];
+    if (p is! Map) throw FormatException('第 ${i + 1} 个调弦预设格式不正确');
+    final name = p['name'];
+    final notes = p['notes'];
+    if (name is! String || name.trim().isEmpty) {
+      throw FormatException('第 ${i + 1} 个调弦预设名称无效');
+    }
+    if (notes is! String) {
+      throw FormatException('调弦「$name」的音符字段类型不正确');
+    }
+    final parts = notes.split(',');
+    if (parts.length != 6) {
+      throw FormatException('调弦「$name」必须恰好包含 6 个音（实际 ${parts.length} 个）');
+    }
+    final midis = tuningMidis(parts);
+    if (midis == null) {
+      throw FormatException('调弦「$name」包含无法解析的音名: $notes');
+    }
+    for (final m in midis) {
+      if (m < 28 || m > 88) {
+        throw FormatException('调弦「$name」的音高超出合法范围（MIDI 28–88）: $notes');
+      }
+    }
+    final createdAt = p['createdAt'];
+    if (createdAt != null && createdAt is! int) {
+      throw FormatException('调弦「$name」的创建时间类型不正确');
+    }
+    int? id;
+    if (version == 2) {
+      final rawId = p['id'];
+      if (rawId is! int || rawId <= 0) {
+        throw FormatException('调弦「$name」缺少有效的 id');
+      }
+      if (!ids.add(rawId)) {
+        throw FormatException('调弦「$name」的 id 重复: $rawId');
+      }
+      id = rawId;
+    }
+    presets.add({
+      'id': ?id,
+      'name': name,
+      'notes': notes,
+      'createdAt': ?createdAt,
+    });
+  }
+
+  final settings = <String, String>{};
+  for (final e in settingsRaw.entries) {
+    if (e.key is! String) {
+      throw const FormatException('备份中的设置项名类型不正确');
+    }
+    if (e.value is! String) {
+      throw FormatException('备份中设置项「${e.key}」的值类型不正确');
+    }
+    settings[e.key as String] = e.value as String;
+  }
+
+  // 当前调弦：内置 id 可保留；v2 的自定义 id 必须真在备份里；v1 无 id，
+  // 无法判断 custom-N 对应哪条（编号碰巧对上也不算），一律回退标准；
+  // 备份根本没带 currentTuning 时，恢复到别的设备同样会回到标准，也标记
+  // 出来让用户知道。
+  var currentFallback = false;
+  final cur = settings['currentTuning'];
+  if (cur == null) {
+    currentFallback = true;
+  } else {
+    var resolvable = builtinTunings.any((t) => t.id == cur);
+    if (!resolvable && version == 2 && cur.startsWith('custom-')) {
+      final id = int.tryParse(cur.substring('custom-'.length));
+      resolvable = id != null && ids.contains(id);
+    }
+    if (!resolvable) {
+      currentFallback = true;
+      // 去掉当前调弦设置（TuningState.load 无此设置时回退 Standard）。
+      settings.remove('currentTuning');
+    }
+  }
+
+  return ParsedBackup._(
+    version: version,
+    sessions: sessions,
+    presets: presets,
+    settings: settings,
+    currentFallback: currentFallback,
+  );
+}
+
+Future<ImportReport> importFromJson(AppDatabase db, Map<String, dynamic> json) async {
+  final parsed = parseBackupJson(json);
+  return _applyBackup(db, parsed);
+}
+
+Future<ImportReport> _applyBackup(AppDatabase db, ParsedBackup parsed,
+    {String? snapshotName}) async {
   await db.transaction(() async {
     await db.delete(db.practiceSessions).go();
     await db.delete(db.tuningPresets).go();
     await db.delete(db.settings).go();
-    for (final s in (json['sessions'] as List).cast<Map>()) {
+    for (final s in parsed.sessions) {
       await db.into(db.practiceSessions).insert(PracticeSessionsCompanion.insert(
           startedAt: DateTime.fromMillisecondsSinceEpoch(s['startedAt'] as int),
           endedAt: DateTime.fromMillisecondsSinceEpoch(s['endedAt'] as int),
           durationSeconds: s['durationSeconds'] as int,
           note: Value(s['note'] as String?)));
     }
-    for (final p in (json['presets'] as List).cast<Map>()) {
-      final Value<DateTime> createdAt = p.containsKey('createdAt')
-          ? Value(DateTime.fromMillisecondsSinceEpoch(p['createdAt'] as int))
-          : const Value.absent();
+    for (final p in parsed.presets) {
+      final createdAt = p['createdAt'] as int?;
       await db.into(db.tuningPresets).insert(TuningPresetsCompanion.insert(
+          id: p['id'] == null ? const Value.absent() : Value(p['id'] as int),
           name: p['name'] as String,
           notes: p['notes'] as String,
-          createdAt: createdAt));
+          createdAt: createdAt == null
+              ? const Value.absent()
+              : Value(DateTime.fromMillisecondsSinceEpoch(createdAt))));
     }
-    for (final e in (json['settings'] as Map).entries) {
-      await db.into(db.settings)
-          .insertOnConflictUpdate(SettingsCompanion.insert(key: e.key as String, value: e.value as String));
+    for (final e in parsed.settings.entries) {
+      await db.into(db.settings).insertOnConflictUpdate(
+          SettingsCompanion.insert(key: e.key, value: e.value));
     }
   });
+  return ImportReport(
+    sessions: parsed.sessionCount,
+    presets: parsed.presetCount,
+    settings: parsed.settingCount,
+    currentFallback: parsed.currentFallback,
+    snapshotName: snapshotName,
+  );
+}
+
+/// 恢复前快照：把当前数据按导出格式（v2）写到数据根下
+/// `backup-prerestore-<时间戳>.json`，返回文件名。写失败直接抛出，
+/// 调用方必须中止导入并提示。[dataRoot] 仅测试注入。
+Future<String> writePreRestoreSnapshot(AppDatabase db,
+    {Directory? dataRoot, DateTime? now}) async {
+  final root = dataRoot ?? await resolveDataRoot();
+  final json = await exportToJson(db);
+  final name =
+      'backup-prerestore-${(now ?? DateTime.now()).millisecondsSinceEpoch}.json';
+  final file = File(p.join(root.path, name));
+  file.writeAsStringSync(jsonEncode(json), flush: true);
+  return name;
+}
+
+/// UI 用：先写恢复前快照再替换数据；快照写失败则中止，原数据不动。
+Future<ImportReport> importJsonWithSnapshot(AppDatabase db, ParsedBackup backup,
+    {Directory? dataRoot, DateTime? now}) async {
+  final name = await writePreRestoreSnapshot(db, dataRoot: dataRoot, now: now);
+  return _applyBackup(db, backup, snapshotName: name);
 }
 
 // ---- 整库归档（zip）----
@@ -188,6 +409,9 @@ Future<void> restoreArchive(Uint8List zipBytes, {Directory? dataRoot}) async {
     final marker = File(p.join(root.path, _readyMarkerName));
     await _discardStaging(incomingDb, incomingScores, marker);
     await dbFile.copy(incomingDb.path);
+    // 包里没有曲谱文件时也建空的暂存目录（RC05）：换入时与库一起切换，
+    // 活动目录里旧曲谱文件（录音、页图）不会残留。
+    await incomingScores.create(recursive: true);
     for (final f in files) {
       if (f.name == _dbEntryName) continue;
       final segments = f.name.replaceAll('\\', '/').split('/');
@@ -277,36 +501,52 @@ Future<void> applyPendingRestore(Directory root) async {
 }
 
 /// UI 用：导出到用户选择的文件；返回是否实际保存（取消选择返回 false）。
+/// Windows 走 file_selector 保存对话框；iOS 走系统文件导出面板（原生通道）。
 Future<bool> exportToFile(AppDatabase db) async {
   final json = await exportToJson(db);
-  final location = await getSaveLocation(
-      suggestedName: 'guitarbar-backup-${DateTime.now().millisecondsSinceEpoch}.json');
+  final name =
+      'guitarbar-backup-${DateTime.now().millisecondsSinceEpoch}.json';
+  final bytes = Uint8List.fromList(utf8.encode(jsonEncode(json)));
+  if (isIOSPlatform) return saveFileOnIOS(bytes, name: name);
+  final location = await getSaveLocation(suggestedName: name);
   if (location == null) return false;
-  final f = XFile.fromData(utf8.encode(jsonEncode(json)),
-      mimeType: 'application/json');
+  final f = XFile.fromData(bytes, mimeType: 'application/json');
   await f.saveTo(location.path);
   return true;
 }
 
-/// UI 用：从用户选择的文件导入；返回是否实际导入（取消选择返回 false）。
-///
-/// 会抛异常（JSON 解析/字段类型不匹配/备份版本不支持等）；
-/// 失败时导入事务整体回滚，数据库保持原状。
-/// 调用方需 try/catch 并向用户提示失败原因。
-Future<bool> importFromFile(AppDatabase db) async {
-  final f = await openFile(acceptedTypeGroups: const [
-    XTypeGroup(label: 'JSON', extensions: ['json'])
-  ]);
-  if (f == null) return false;
-  await importFromJson(db, jsonDecode(await f.readAsString()) as Map<String, dynamic>);
-  return true;
+/// UI 用：选 JSON 备份文件并解析校验；取消选择返回 null。坏文件抛异常
+/// （JSON 解析/字段类型/音高非法/版本不支持等），调用方需 catch 并提示。
+Future<ParsedBackup?> pickBackupFile() async {
+  // iOS 文件选择器只认 UTI（只给 extensions 会抛 ArgumentError）。
+  final f = await openFile(acceptedTypeGroups: isIOSPlatform
+      ? const [
+          XTypeGroup(label: 'JSON', uniformTypeIdentifiers: ['public.json'])
+        ]
+      : const [
+          XTypeGroup(label: 'JSON', extensions: ['json'])
+        ]);
+  if (f == null) return null;
+  Object? decoded;
+  try {
+    decoded = jsonDecode(await f.readAsString());
+  } on FormatException {
+    throw const FormatException('备份文件不是有效的 JSON');
+  }
+  if (decoded is! Map<String, dynamic>) {
+    throw const FormatException('备份文件格式不正确');
+  }
+  return parseBackupJson(decoded);
 }
 
 /// UI 用：导出整库归档到用户选择的文件；取消选择返回 false。
-Future<bool> exportArchiveToFile(AppDatabase db) async {
-  final bytes = await buildArchive(db);
-  final location = await getSaveLocation(
-      suggestedName: 'guitarbar-archive-${DateTime.now().millisecondsSinceEpoch}.zip');
+/// [dataRoot] 仅测试注入（归档要打 scores/ 目录）。
+Future<bool> exportArchiveToFile(AppDatabase db, {Directory? dataRoot}) async {
+  final bytes = await buildArchive(db, dataRoot: dataRoot);
+  final name =
+      'guitarbar-archive-${DateTime.now().millisecondsSinceEpoch}.zip';
+  if (isIOSPlatform) return saveFileOnIOS(bytes, name: name);
+  final location = await getSaveLocation(suggestedName: name);
   if (location == null) return false;
   await File(location.path).writeAsBytes(bytes, flush: true);
   return true;
@@ -316,9 +556,14 @@ Future<bool> exportArchiveToFile(AppDatabase db) async {
 /// 应用才生效——重启提示由调用方负责。会抛异常（zip 损坏/缺库文件/
 /// 路径非法/库打不开），调用方需 catch 并提示失败原因。
 Future<bool> importArchiveFromFile() async {
-  final f = await openFile(acceptedTypeGroups: const [
-    XTypeGroup(label: 'Zip', extensions: ['zip'])
-  ]);
+  final f = await openFile(acceptedTypeGroups: isIOSPlatform
+      ? const [
+          XTypeGroup(
+              label: 'Zip', uniformTypeIdentifiers: ['public.zip-archive'])
+        ]
+      : const [
+          XTypeGroup(label: 'Zip', extensions: ['zip'])
+        ]);
   if (f == null) return false;
   await restoreArchive(await f.readAsBytes());
   return true;
