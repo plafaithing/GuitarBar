@@ -93,6 +93,7 @@ class _ChordPageState extends State<ChordPage> {
     _tuning.addListener(_onTuningChanged);
     _previousOnError = _audition.onError;
     _audition.onError = _auditionError;
+    _audition.holdDevice(); // 本页在前台期间保持输出设备运行
     // 首次示例：C 大三和弦，打开即可听、可看指法。
     _input.text = chordDisplayName(0, '');
     _chordTypeName = chordTypeName('');
@@ -209,6 +210,7 @@ class _ChordPageState extends State<ChordPage> {
   @override
   void dispose() {
     _tuning.removeListener(_onTuningChanged);
+    _audition.releaseDevice();
     _audition.stop(_auditionSource);
     if (identical(_audition.onError, _auditionError)) {
       _audition.onError = _previousOnError;

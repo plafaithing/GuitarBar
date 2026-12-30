@@ -200,6 +200,7 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     _audition.onError = _auditionError;
     _auditionStarts = _audition.starts;
     _audition.addListener(_onAuditionChanged);
+    _audition.holdDevice(); // 前台期间保持输出设备运行，点弦不必每次重启设备
     if (widget.gridFlow > Duration.zero) {
       _gridFlow = AnimationController(
           vsync: this, duration: widget.gridFlow, lowerBound: 0, upperBound: 1)
@@ -236,6 +237,7 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
     _auditionTailTimer?.cancel();
     _auditionMaxTimer?.cancel();
     _audition.removeListener(_onAuditionChanged);
+    _audition.releaseDevice();
     _audition.stop(_auditionSource);
     if (identical(_audition.onError, _auditionError)) {
       _audition.onError = _previousOnError;
@@ -260,6 +262,11 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   void didUpdateWidget(covariant TunerPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.active == widget.active) return;
+    if (widget.active) {
+      _audition.holdDevice();
+    } else {
+      _audition.releaseDevice();
+    }
     if (widget.pitchStream != null) return; // 测试注入的假流不归页签管
     unawaited(_enqueueMic(_syncMicWithTab));
   }

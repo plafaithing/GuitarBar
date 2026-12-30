@@ -95,6 +95,25 @@ void main() {
     expect(player, isA<ScorePlayback>());
   });
 
+  test('PitchShift 滤镜只激活在用到的音源上（滑音 / 揉弦 / 弯音 / 颤音）',
+      () async {
+    // 滤镜一旦激活，该音源的每个声部每帧都跑拉伸器（shift=1.0 也不跳过）：
+    // 普通音不该激活——iPad 上全曲激活会把音频线程压到打点发毛。
+    final (player, engine, _) = make();
+    expect(await player.play(fourNotes()), isTrue);
+    expect(engine.pitchActivateCount, 0);
+    await player.stop();
+
+    final (player2, engine2, _) = make();
+    final ir = buildIr([
+      n(0, 6, 0),
+      NoteIr(beat: 1, duration: 1, string: 5, fret: 0, vibrato: true),
+    ]);
+    expect(await player2.play(ir), isTrue);
+    expect(engine2.pitchActivateCount, 1, reason: '只有揉弦那条用的采样激活');
+    await player2.stop();
+  });
+
   test('曲终：时间轴越过时长 → onEnded + playing 归假 + position 归零', () async {
     var ended = 0;
     final (player, engine, _) = make(onEnded: () => ended++);

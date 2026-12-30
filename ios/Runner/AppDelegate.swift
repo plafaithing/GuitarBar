@@ -128,7 +128,9 @@ import AVFoundation
     let recording = (call.arguments as? [String: Any])?["recording"] as? Bool ?? false
     let session = AVAudioSession.sharedInstance()
     do {
-      if !recording {
+      // 类别已是播放就不重设：每次点按都重设类别会让系统重新配置音频路由，
+      // 在 iPad 上表现为发声卡顿。
+      if !recording && session.category != .playback {
         try session.setCategory(.playback, mode: .default, options: [])
       }
       try session.setActive(true)

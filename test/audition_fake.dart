@@ -84,6 +84,15 @@ class FakeAuditionPlayer implements AuditionPlayer {
   }
 
   @override
+  Duration now() => Duration.zero;
+
+  @override
+  void holdDevice() {}
+
+  @override
+  void releaseDevice() {}
+
+  @override
   Future<void> stop(AuditionVoice voice) async {
     stopped.add(voice.id);
     _alive.remove(voice.id);

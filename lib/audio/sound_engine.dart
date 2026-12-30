@@ -161,8 +161,10 @@ class SoundEngine {
   /// 采样播放器的时间轴（预备拍、休止、曲终判定）全靠这个时钟推进，
   /// 所以播放中打开（设备一直运行、静音混音），暂停/停止/曲终关闭
   /// （恢复 soloud 默认的空闲自动停）。
-  void setDeviceKeepAlive(bool on) => SoLoud.instance
-      .setAudioDeviceIdleTimeout(on ? null : const Duration(milliseconds: 500));
+  void setDeviceKeepAlive(bool on) {
+    _keepAlive = on;
+    _applyIdleTimeout();
+  }
 
   /// 显式启动输出设备（第 18 个成员；已在运行则无操作）。失败抛出
   /// [OutputDeviceStartFailure]——调用方据此提示用户，而不是停在"看起来
@@ -188,4 +190,30 @@ class OutputDeviceStartFailure implements Exception {
 
   @override
   String toString() => '音频输出设备启动失败，请检查音频设备后重试';
+}
+
+bool _keepAlive = false;
+final Set<Object> _deviceHolders = {};
+
+/// 页面在前台时持有输出设备（[owner] 标识持有者）：设备不再空闲自停，
+/// 点按发声不必每次重新拉起设备——iPad 上"设备重启 + 会话重设"是每次
+/// 点按的固定延迟。持有者全部释放后恢复默认的空闲自停。引擎未初始化时
+/// 静默忽略（持有只是优化，不该让页面崩）。
+void holdAudioDevice(Object owner) {
+  _deviceHolders.add(owner);
+  _applyIdleTimeout();
+}
+
+void releaseAudioDevice(Object owner) {
+  _deviceHolders.remove(owner);
+  _applyIdleTimeout();
+}
+
+void _applyIdleTimeout() {
+  try {
+    SoLoud.instance.setAudioDeviceIdleTimeout(
+        _keepAlive || _deviceHolders.isNotEmpty
+            ? null
+            : const Duration(milliseconds: 500));
+  } catch (_) {}
 }

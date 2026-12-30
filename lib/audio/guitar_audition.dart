@@ -50,6 +50,15 @@ abstract class AuditionPlayer {
   AuditionVoice playAfter(AuditionSample source,
       {required Duration delay, double scale = 1, double volume = 1});
 
+  /// 引擎时钟（顺序试听的节拍基准）。
+  Duration now();
+
+  /// 持有 / 释放输出设备：页面在前台时保持设备运行，点按不必每次重新
+  /// 拉起（见 SoundEngine 的 holdAudioDevice）。
+  void holdDevice();
+
+  void releaseDevice();
+
   Future<void> stop(AuditionVoice voice);
 
   void setVolume(AuditionVoice voice, double volume);
@@ -90,6 +99,15 @@ class SoundEngineAuditionPlayer implements AuditionPlayer {
               scale: scale,
               volume: volume)
           .id);
+
+  @override
+  Duration now() => SoundEngine.I.engineNow();
+
+  @override
+  void holdDevice() => holdAudioDevice(this);
+
+  @override
+  void releaseDevice() => releaseAudioDevice(this);
 
   @override
   Future<void> stop(AuditionVoice voice) =>
@@ -300,8 +318,10 @@ class GuitarAudition extends ChangeNotifier {
       });
 
   /// 按顺序播放一组单音（音阶）：[interval] 是相邻两音的间隔；[stop] 会
-  /// 清掉尚未起播的音符。返回是否全部用了真实采样（任一音的采样不可用
-  /// 时整组降级合成）。
+  /// 清掉尚未起播的音符。边装边排——第一个音装好就播，其余按节拍调度，
+  /// 到点还没装好的音装好即播（顺延）；不再等整段装完才出声（冷采样时
+  /// 那段等待就是"点了没反应"）。中途某音采样不可用时，该音与其后的音
+  /// 降级合成（已播出的不回头改）。返回是否全部用了真实采样。
   Future<bool> playSequence({
     required AuditionSource source,
     required List<AuditionNote> notes,
@@ -310,41 +330,45 @@ class GuitarAudition extends ChangeNotifier {
     double volume = 1,
   }) =>
       _run(source, (st, token) async {
-        final parts = <({AuditionSample sample, double scale})>[];
         var allReal = true;
-        for (final n in notes) {
-          final pick = _pick(stringNumber: n.stringNumber, midi: n.midi, a4: a4);
-          if (pick == null) {
-            allReal = false;
-            break;
-          }
-          final sample = await _source(pick.file);
+        Duration? t0;
+        for (var k = 0; k < notes.length; k++) {
+          final n = notes[k];
+          final pick = allReal
+              ? _pick(stringNumber: n.stringNumber, midi: n.midi, a4: a4)
+              : null;
+          var sample = pick == null ? null : await _source(pick.file);
+          var scale = pick == null ? 1.0 : pick.speed;
+          var temp = false;
           if (sample == null) {
             allReal = false;
-            break;
+            scale = 1.0;
+            sample = await _player.loadPcm(pluck(Note(n.midi).frequency(a4)));
+            temp = true;
           }
-          parts.add((sample: sample, scale: pick.speed));
-        }
-        if (!allReal) {
-          parts.clear();
-          for (var k = 0; k < notes.length; k++) {
-            final pcm = await _player.loadPcm(pluck(Note(notes[k].midi).frequency(a4)));
-            // 每个音按自己的起播时刻释放（释放音源会停掉它未起播的声部）。
-            _holdTemp(st, token, pcm, extra: interval * k);
-            parts.add((sample: pcm, scale: 1.0));
+          final remain =
+              k == 0 ? Duration.zero : t0! + interval * k - _player.now();
+          if (_stale(st, token)) {
+            if (temp) {
+              unawaited(_player.disposeSource(sample).catchError((Object _) {}));
+            }
+            _finish(st, token);
+            return false;
           }
-        }
-        if (_stale(st, token)) {
-          _releaseTemps(st, token: token, after: Duration.zero);
-          _finish(st, token);
-          return false;
-        }
-        for (var k = 0; k < parts.length; k++) {
-          final p = parts[k];
-          st.voices.add(k == 0
-              ? _player.play(p.sample, scale: p.scale, volume: volume)
-              : _player.playAfter(p.sample,
-                  delay: interval * k, scale: p.scale, volume: volume));
+          // 合成音源按自己的起播时刻释放（释放音源会停掉它未起播的声部）。
+          if (temp) {
+            _holdTemp(st, token, sample,
+                extra: remain.isNegative ? Duration.zero : remain);
+          }
+          if (k == 0) {
+            st.voices.add(_player.play(sample, scale: scale, volume: volume));
+            t0 = _player.now();
+          } else {
+            st.voices.add(remain > Duration.zero
+                ? _player.playAfter(sample,
+                    delay: remain, scale: scale, volume: volume)
+                : _player.play(sample, scale: scale, volume: volume));
+          }
         }
         _finish(st, token);
         return allReal;
@@ -360,6 +384,24 @@ class GuitarAudition extends ChangeNotifier {
     _releaseTemps(st);
     _notify();
   }
+
+  /// 停掉全部来源的待播请求与余音。页面常驻保活（切页签不会 dispose），
+  /// 离页停声只能显式调：切页签、退后台时由 RootPage 调用。
+  void stopAll() {
+    for (final st in _states.values) {
+      st.seq++;
+      st.pending = false;
+      _silence(st);
+      _releaseTemps(st);
+    }
+    _notify();
+  }
+
+  /// 页面进入前台时持有输出设备、离开时释放（见 SoundEngine 的
+  /// holdAudioDevice）。
+  void holdDevice() => _player.holdDevice();
+
+  void releaseDevice() => _player.releaseDevice();
 
   /// 预热 [tuning] 六根空弦的采样（之后点按直接命中缓存）。
   Future<void> warmUp(List<Note> tuning, double a4) async {

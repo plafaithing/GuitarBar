@@ -78,6 +78,15 @@ class _FakePlayer implements AuditionPlayer {
   }
 
   @override
+  Duration now() => Duration.zero;
+
+  @override
+  void holdDevice() {}
+
+  @override
+  void releaseDevice() {}
+
+  @override
   Future<void> stop(AuditionVoice voice) async {
     stopped.add(voice.id);
     _alive.remove(voice.id);
@@ -393,6 +402,38 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 80));
     expect(player.stopped, hasLength(3), reason: '含尚未起播的调度音');
     expect(audition.isSounding, isFalse);
+  });
+
+  test('stopAll：停掉全部来源的余音与待播音（切页签 / 退后台）', () async {
+    await audition.playNote(source: 't', stringNumber: 6, midi: 40, a4: 440);
+    await audition.playSequence(
+        source: 'p',
+        notes: const [(stringNumber: 6, midi: 40), (stringNumber: 5, midi: 45)],
+        interval: const Duration(milliseconds: 300),
+        a4: 440);
+    expect(audition.isSounding, isTrue);
+    audition.stopAll();
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(player.stopped, hasLength(3));
+    expect(audition.isSounding, isFalse);
+  });
+
+  test('音阶边装边排：第一个音装好就播，不等后面的采样', () async {
+    final second =
+        SteelSampleBank.resolve(string: 5, fret: 0, soundingMidi: 45)!.file;
+    final gate = Completer<void>();
+    player.gates[second] = gate;
+    final fut = audition.playSequence(
+        source: 't',
+        notes: const [(stringNumber: 6, midi: 40), (stringNumber: 5, midi: 45)],
+        interval: const Duration(milliseconds: 300),
+        a4: 440);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(player.plays, hasLength(1), reason: '首音不等后续采样');
+    gate.complete();
+    expect(await fut, isTrue);
+    expect([for (final p in player.plays) p.delay],
+        [Duration.zero, const Duration(milliseconds: 300)]);
   });
 
   test('预热空弦后点按不再加载；无弦号时取移调最近的普通拨弦采样', () async {

@@ -42,6 +42,15 @@ class _FakeAuditionPlayer implements AuditionPlayer {
   }
 
   @override
+  Duration now() => Duration.zero;
+
+  @override
+  void holdDevice() {}
+
+  @override
+  void releaseDevice() {}
+
+  @override
   Future<AuditionSample> loadOgg(String key, Uint8List bytes) async {
     final gate = gates[key];
     if (gate != null) await gate.future;

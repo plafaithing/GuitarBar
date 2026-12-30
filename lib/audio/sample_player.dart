@@ -551,7 +551,6 @@ class SampleScorePlayer implements ScorePlayback {
         final perc = await _bank.loadDeadSlap();
         if (gen != _gen) return false; // 预载期间被 stop：放弃起播
         if (perc != null) {
-          _sound.activatePitchShift(perc);
           e.src = perc;
           e.speed = 1.0; // 打板采样按录音原速发声，不随品位移调
           e.deadSlap = true;
@@ -589,9 +588,24 @@ class SampleScorePlayer implements ScorePlayback {
         return false; // 连兜底都缺：系统性问题才整曲降级
       }
       e.src = src;
-      // PitchShift 滤镜激活（source 级一次性，滑音 ramp 用；未设句柄
-      // shift 默认 1.0 = 不移调，非滑音 voice 无感）。
-      _sound.activatePitchShift(src);
+    }
+
+    // PitchShift 滤镜只激活在真正用到的音源上（滑音 / 揉弦 / 弯音 / 颤音
+    // 交替粒）。滤镜一旦激活，该音源的每个声部每帧都要跑一次拉伸器
+    // （shift=1.0 也不跳过）——全曲激活在 iPad 上把音频线程压到打点发毛。
+    // slideEndSpeed 由 _attachSlideTargets 稍后回填，这里按 slide 标志取。
+    final needShift = <AudioSource>{
+      for (final e in _pending)
+        if (e.src != null &&
+            (e.slide ||
+                e.vibrato ||
+                e.pitchFixed != null ||
+                e.pitchFrom != null ||
+                e.pitchTo != null))
+          e.src!,
+    };
+    for (final s in needShift) {
+      _sound.activatePitchShift(s);
     }
 
     // 128（2026-11-24 用户实测 Flower 三连音"闷住"）：真采样每音一个

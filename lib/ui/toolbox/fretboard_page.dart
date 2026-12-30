@@ -119,6 +119,7 @@ class _FretboardPageState extends State<FretboardPage>
     _tuning.addListener(_onTuningChanged);
     _previousOnError = _audition.onError;
     _audition.onError = _auditionError;
+    _audition.holdDevice(); // 本页在前台期间保持输出设备运行
   }
 
   void _onTuningChanged() {
@@ -133,6 +134,7 @@ class _FretboardPageState extends State<FretboardPage>
     // 离页清理（清单 1.2 强制停播时机③）：停声、取消定时器。
     // notifyUi 假：dispose 里 setState 非法。
     _stopScaleUp(notifyUi: false);
+    _audition.releaseDevice();
     _audition.stop(_auditionSource);
     if (identical(_audition.onError, _auditionError)) {
       _audition.onError = _previousOnError;

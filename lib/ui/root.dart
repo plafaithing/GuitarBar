@@ -9,6 +9,7 @@ import 'package:window_manager/window_manager.dart';
 
 import '../core/hard_exit.dart';
 import '../core/watchdog.dart';
+import '../audio/guitar_audition.dart';
 import '../audio/mic_pitch_stream.dart';
 import '../data/database.dart';
 import '../state/practice_timer.dart';
@@ -85,6 +86,7 @@ class _RootPageState extends State<RootPage>
     unawaited(PracticeTimer.I.stop(note: PracticeTimer.autoSaveNote)
         .catchError((Object _) {}));
     unawaited(MicPitchStream.I.stop().catchError((Object _) {}));
+    GuitarAudition.I.stopAll(); // 试听的余音与待播音一并停掉
   }
 
   void _onJumpChanged() {
@@ -175,6 +177,9 @@ class _RootPageState extends State<RootPage>
   /// 真正点保存才算保存"。曲谱直达（跳到调音器）不经过这里：那是从
   /// 别的页签**进入**调音器，不触发清理。
   void _selectTab(int i) {
+    // 页签常驻保活（不会 dispose），离页停声只能显式调：切页签即停掉
+    // 全部试听的余音与待播音。
+    if (i != _tab) GuitarAudition.I.stopAll();
     if (_tab == 0 && i != 0 && _jump.active) {
       unawaited(_leaveJumpTuner());
     }
