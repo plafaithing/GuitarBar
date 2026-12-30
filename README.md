@@ -12,7 +12,7 @@
 - **触摸操作**：长按、左滑、多选与桌面端同源；排序用拖拽柄。
 - **导入与导出**：从照片 App 批量选图导入并识别曲名；文件导出走系统导出面板。
 - **护眼**：深色主题下曲谱可开护眼滤色。
-- **安装**：iPad 端为无签名 `.ipa`（GitHub Actions 云端构建），用 Sideloadly / AltStore 配合免费 Apple ID 签装，7 天需重签，覆盖安装不丢数据。
+- **安装**：iPad 端为无签名 `.ipa`，用 Sideloadly / AltStore 配合免费 Apple ID 签装（构建与安装步骤见文末）。
 
 ### 🎸 调音与调弦管理
 - **吉他 / 半音双模式**：自动识别琴弦，断音后短暂保留读数，方便看清微调幅度。
@@ -40,9 +40,11 @@
 
 ---
 
-## 本地运行与打包
+## 本地运行、构建与安装
 
 > 环境要求：Flutter 3.47+、Windows 开发者模式、Visual Studio C++ 桌面工具链。
+
+### Windows 桌面端
 
 ```bash
 # 安装依赖并启动桌面端
@@ -53,13 +55,46 @@ flutter run -d windows
 flutter test --exclude-tags=heavy
 ```
 
+构建发布版（`build\windows\x64\runner\Release\guitarbar.exe`）：
+
+```powershell
+flutter build windows --release
+```
+
 构建便携版压缩包（输出至 `dist/GuitarBar-<日期>.zip`）：
 
 ```powershell
 powershell -File packaging\build.ps1
 ```
 
-iPad 包由 GitHub Actions 云端构建（`.github/workflows/ios_build.yml`，手动触发或打 `v*` 标签时自动出包）。
+### iPad 端
+
+iPad 包是**无签名** `.ipa`：出包不需要 Mac 和证书，装到设备时再用自己的 Apple ID 签名。
+
+**构建**
+
+方式一：云端构建（推荐，无需 Mac）
+
+1. 仓库 → Actions → **iOS Unsigned Build** → **Run workflow**；分支选 `dev`（或 `master`），Runner 选 `macos-15-intel`（`macos-15` / `macos-latest` 是 arm64 池，容量紧张时排队超过约 15 分钟会被系统取消）。
+   也可以用命令行触发：`gh workflow run ios_build.yml --ref dev -f runner=macos-15-intel`
+2. 构建完成后，在运行记录里下载产物 `GuitarBar-iOS-unsigned`（内含 `GuitarBar-iOS-unsigned.ipa`；Actions 产物默认保留 90 天）。
+   命令行下载：`gh run download <运行编号> -D dist/ios`
+3. 推送 `v*` 标签时会自动出包。
+
+方式二：Mac 本地构建
+
+```bash
+flutter build ios --release --no-codesign
+mkdir Payload && cp -R build/ios/iphoneos/Runner.app Payload/
+zip -r GuitarBar-iOS-unsigned.ipa Payload
+```
+
+**安装到 iPad**（免费 Apple ID，签名 7 天有效）
+
+1. 在 Windows 电脑上安装 Sideloadly（或 AltStore），用数据线连接 iPad。
+2. 把 `GuitarBar-iOS-unsigned.ipa` 拖进 Sideloadly，填入自己的 Apple ID，点 Start 完成签名并安装。
+3. 首次打开前，在 iPad 上信任开发者：设置 → 通用 → VPN 与设备管理 → 开发者 App → 信任。
+4. 7 天后签名过期，按同样步骤重签、覆盖安装，应用数据不丢。
 
 ## 许可
 
