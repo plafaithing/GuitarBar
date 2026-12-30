@@ -80,7 +80,8 @@ class TunerPage extends StatefulWidget {
 /// 比较，值没变就不会触发琴头重建。
 typedef _HeadState = ({int hit, bool hasPitch, int cents});
 
-class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
+class _TunerPageState extends State<TunerPage>
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   static const _auditionSource = 'tuner';
   /// 停止试听后再等一段设备回声尾音才恢复校准判定。
   static const _echoTail = Duration(milliseconds: 400);
@@ -195,6 +196,7 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _clock.start();
     _previousOnError = _audition.onError;
     _audition.onError = _auditionError;
@@ -220,10 +222,11 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
           });
     } else {
       _wantMic = true;
-      unawaited(_initDevices());
-      _devicePollTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-        unawaited(_refreshDevices());
-      });
+      // 自动枚举输入设备只在页签可见且应用在前台时进行（见 _mayEnumerate）。
+      if (_mayEnumerate) {
+        unawaited(_initDevices());
+        _syncDevicePolling();
+      }
     }
     _hintTimer = Timer(const Duration(seconds: 2), () {
       _showHint.value = false;
@@ -232,6 +235,7 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _devicePollTimer?.cancel();
     _hintTimer?.cancel();
     _auditionTailTimer?.cancel();
@@ -268,7 +272,39 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
       _audition.releaseDevice();
     }
     if (widget.pitchStream != null) return; // 测试注入的假流不归页签管
+    _syncDevicePolling();
+    if (widget.active) unawaited(_initDevices()); // 恢复可见：先刷新一次
     unawaited(_enqueueMic(_syncMicWithTab));
+  }
+
+  /// 应用是否在前台（退后台 / 锁屏时为假）。
+  bool _appResumed = true;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final resumed = state == AppLifecycleState.resumed;
+    if (resumed == _appResumed) return;
+    _appResumed = resumed;
+    _syncDevicePolling();
+  }
+
+  /// 自动枚举输入设备的资格：页签可见且应用在前台。隐藏页的轮询会让
+  /// record 插件改写共享音频会话（切到 playAndRecord），播放路由跟着来回
+  /// 变——蓝牙耳机下表现为点按发声延迟 1–2 秒（2026-12-30 排查文档）。
+  /// 用户主动开麦、选设备、点重试不受此限制。
+  bool get _mayEnumerate => widget.active && _appResumed;
+
+  /// 按资格启停 2 秒轮询：没资格就停掉计时器（不再发起原生枚举）。
+  void _syncDevicePolling() {
+    if (widget.pitchStream != null) return;
+    if (_mayEnumerate) {
+      _devicePollTimer ??= Timer.periodic(const Duration(seconds: 2), (_) {
+        unawaited(_refreshDevices());
+      });
+    } else {
+      _devicePollTimer?.cancel();
+      _devicePollTimer = null;
+    }
   }
 
   /// 麦克风启停串行队列：启动/停止都是异步的，页签切换与连点开关并发执行
@@ -402,13 +438,15 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
 
   /// 读取已保存设备 + 系统输入设备列表；保存的设备已消失则回系统默认。
   Future<void> _initDevices() async {
+    if (!_mayEnumerate) return;
     final db = context.read<AppDatabase>();
     final row = await (db.select(db.settings)
             ..where((t) => t.key.equals('micDeviceId')))
         .getSingleOrNull();
+    if (!mounted || !_mayEnumerate) return;
     final saved = row?.value ?? '';
     final devices = await MicPitchStream.I.listDevices();
-    if (!mounted) return;
+    if (!mounted || !_mayEnumerate) return;
     final exists = saved.isEmpty || devices.any((d) => d.id == saved);
     setState(() {
       _devices = devices;
@@ -805,11 +843,11 @@ class _TunerPageState extends State<TunerPage> with TickerProviderStateMixin {
   /// 选中设备被拔则回退系统默认并按实际打开结果提示；用户希望开着采集时
   /// 若无监听则重新尝试打开（设备列表变化也可能是权限刚放行）。
   Future<void> _refreshDevices() async {
-    if (_refreshingDevices) return;
+    if (_refreshingDevices || !_mayEnumerate) return;
     _refreshingDevices = true;
     try {
       final devices = await MicPitchStream.I.listDevices();
-      if (!mounted) return;
+      if (!mounted || !_mayEnumerate) return;
       if (setEquals(devices.map((d) => d.id).toSet(),
           _devices.map((d) => d.id).toSet())) {
         // 设备列表没变，但采集可能被外部中断（后台/锁屏/设备端结束）后

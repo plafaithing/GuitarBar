@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../../build_info.dart';
 import '../../core/score/dark_score_tone.dart';
 import '../../core/score/ocr_text.dart';
 import '../../core/stats.dart';
@@ -242,6 +243,10 @@ class _ProfilePageState extends State<ProfilePage> {
             _groupLabel(p, '数据管理'),
             const SizedBox(height: 8),
             _dataPanel(p),
+            const SizedBox(height: 24),
+            // 构建标识（诊断包用）：同版本号的不同提交靠它区分。
+            Text('构建 ${buildCommitLabel()}',
+                style: TextStyle(fontSize: 12, color: p.muted)),
           ],
         ),
         ),

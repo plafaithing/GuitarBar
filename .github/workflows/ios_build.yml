@@ -49,7 +49,7 @@ jobs:
         run: flutter pub get
 
       - name: Build iOS (release, no codesign)
-        run: flutter build ios --release --no-codesign
+        run: flutter build ios --release --no-codesign --dart-define=BUILD_COMMIT=${{ github.sha }}
 
       - name: Package unsigned IPA
         run: |

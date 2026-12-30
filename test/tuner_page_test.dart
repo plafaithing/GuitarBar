@@ -1154,6 +1154,40 @@ void main() {
     }
   });
 
+  testWidgets('隐藏页不枚举输入设备；恢复可见时刷新一次再恢复轮询', (tester) async {
+    final mic = _MicHarness()
+      ..devices = [InputDevice(id: 'dev-a', label: 'USB 麦')];
+    mic.install();
+    var enumerations = 0;
+    MicPitchStream.I.listDevicesForTest = () async {
+      enumerations++;
+      return List.of(mic.devices);
+    };
+    try {
+      final feed = await _pumpMicTuner(tester);
+      await _waitFor(tester, () => enumerations >= 1);
+      final before = enumerations;
+
+      // 切到别的页签：轮询停掉，推进 8 秒也不再有原生枚举（record 插件的
+      // 枚举会改写共享音频会话，隐藏页轮询会把播放路由来回切）。
+      feed.active.value = false;
+      await _flush(tester);
+      await tester.pump(const Duration(seconds: 8));
+      await _flush(tester);
+      expect(enumerations, before, reason: '隐藏页零枚举');
+
+      // 回来：先刷新一次，之后按 2 秒轮询。
+      feed.active.value = true;
+      await _waitFor(tester, () => enumerations == before + 1);
+      await tester.pump(const Duration(seconds: 2));
+      await _flush(tester);
+      expect(enumerations, before + 2, reason: '恢复轮询');
+    } finally {
+      await _cleanupMic(tester);
+      mic.uninstall();
+    }
+  });
+
   testWidgets('2.0 矮窗口（360×660，文字 150%）：首屏保留六弦与音准反馈', (tester) async {
     await loadScoreFonts();
     tester.view.physicalSize = const Size(360, 660);
