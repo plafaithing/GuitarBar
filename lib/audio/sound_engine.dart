@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter_soloud/flutter_soloud.dart';
 
 import 'synth.dart';
+import 'diag_log.dart';
 import 'ios_audio_session.dart';
 
 /// flutter_soloud 门面：全应用唯一音频入口。接口保持稳定，
@@ -173,12 +174,24 @@ class SoundEngine {
     // 本进程里第一个用到引擎的功能（例如一打开应用就进节拍器）：引擎还
     // 没初始化时直接启动设备会失败，先初始化（已初始化则立即返回）。
     // iOS：录音插件停止时会把共享会话停掉，起播前重新激活。
+    final sw = Stopwatch()..start();
     try {
       await init();
       await activateAudioSession();
       await SoLoud.instance.startAudioDevice();
+      DiagLog.I.log('device:ready', {'ms': sw.elapsedMilliseconds});
     } catch (_) {
+      DiagLog.I.log('device:failed', {'ms': sw.elapsedMilliseconds});
       throw const OutputDeviceStartFailure();
+    }
+  }
+
+  /// 输出设备是否正在运行（引擎已初始化且设备已启动）。
+  bool get deviceRunning {
+    try {
+      return SoLoud.instance.getAudioDeviceState() == AudioDeviceState.started;
+    } catch (_) {
+      return false;
     }
   }
 }

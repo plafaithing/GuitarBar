@@ -33,6 +33,9 @@ class _FakeSoundEngine implements SoundEngine {
   Duration engineNow() => engineTimeValue;
 
   @override
+  bool get deviceRunning => true;
+
+  @override
   Future<AudioSource> loadPcm(Int16List samples) async {
     if (loadGate != null) await loadGate!.future;
     if (loaded.length == failLoadAt) throw StateError('装载失败');

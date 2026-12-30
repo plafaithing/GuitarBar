@@ -1,16 +1,19 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' show Directory;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../../audio/diag_log.dart';
 import '../../build_info.dart';
 import '../../core/score/dark_score_tone.dart';
 import '../../core/score/ocr_text.dart';
 import '../../core/stats.dart';
 import '../../data/backup.dart';
 import '../../data/database.dart';
+import '../../data/file_export_channel.dart';
 import '../../state/practice_timer.dart';
 import '../../state/shortcut_settings.dart';
 import '../../state/theme_settings.dart';
@@ -49,6 +52,22 @@ class _ProfilePageState extends State<ProfilePage> {
     _minutesCtrl.dispose();
     _hoverDay.dispose();
     super.dispose();
+  }
+
+  /// 导出真机诊断日志（点按 / 准备 / 会话 / 路由事件的相对时间线）。iOS 弹
+  /// 系统导出面板另存；桌面直接写到数据根 `diag/audition.log` 并提示路径。
+  Future<void> _exportDiagLog(BuildContext context) async {
+    final file = await DiagLog.I.attach();
+    DiagLog.I.flush();
+    if (isIOSPlatform) {
+      final bytes =
+          Uint8List.fromList(utf8.encode('${DiagLog.I.lines.join('\n')}\n'));
+      await saveFileOnIOS(bytes, name: 'guitarbar-diag-${buildCommitLabel()}.log');
+      return;
+    }
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(tipBar(Text(
+        file == null ? '诊断日志写入失败' : '诊断日志已写入 ${file.path}')));
   }
 
   @override
@@ -247,6 +266,11 @@ class _ProfilePageState extends State<ProfilePage> {
             // 构建标识（诊断包用）：同版本号的不同提交靠它区分。
             Text('构建 ${buildCommitLabel()}',
                 style: TextStyle(fontSize: 12, color: p.muted)),
+            const SizedBox(height: 8),
+            TextButton(
+              onPressed: () => unawaited(_exportDiagLog(context)),
+              child: const Text('导出诊断日志'),
+            ),
           ],
         ),
         ),

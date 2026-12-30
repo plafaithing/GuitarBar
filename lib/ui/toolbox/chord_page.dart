@@ -94,6 +94,11 @@ class _ChordPageState extends State<ChordPage> {
     _previousOnError = _audition.onError;
     _audition.onError = _auditionError;
     _audition.holdDevice(); // 本页在前台期间保持输出设备运行
+    if (widget.audition == null) {
+      // 麦克风采集停稳后一次性确认播放会话与输出设备（并发调用合并）。
+      // 测试注入的假试听不做（它没有会话与设备）。
+      unawaited(_audition.preparePlayback());
+    }
     // 首次示例：C 大三和弦，打开即可听、可看指法。
     _input.text = chordDisplayName(0, '');
     _chordTypeName = chordTypeName('');
@@ -101,7 +106,16 @@ class _ChordPageState extends State<ChordPage> {
     _queryRootPc = 0;
     _voicings = FingeringGenerator(_tuning.current.strings)
         .generate(rootPc: 0, toneClasses: chordToneClasses(browseChord(0, '')));
+    _warmFirstVoicing();
     unawaited(_loadBrowsePreference());
+  }
+
+  /// 按当前显示的指法预热采样（只装载不发声）：之后点试听直接命中缓存。
+  /// 测试注入的假试听不做（预装会绕过用例里的装载闸门）。
+  void _warmFirstVoicing() {
+    if (widget.audition != null || _voicings.isEmpty) return;
+    unawaited(_audition.warmUpVoicing(
+        _tuning.current.strings, _voicings.first.frets, _tuning.a4));
   }
 
   /// 读回上次浏览的类别 / 子类 / 根音；没有记录（或库不可用）就保留
@@ -227,6 +241,7 @@ class _ChordPageState extends State<ChordPage> {
     _voicings = FingeringGenerator(state.current.strings)
         .generate(rootPc: c.rootPc, toneClasses: chordToneClasses(c));
     _error = null;
+    _warmFirstVoicing();
     setState(() {});
   }
 

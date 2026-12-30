@@ -16,6 +16,8 @@ import AVFoundation
   private var photoPickResult: FlutterResult?
   private var fileExportResult: FlutterResult?
   private var fileExportTempUrl: URL?
+  private static var audioSessionChannel: FlutterMethodChannel?
+  private static var audioObserversInstalled = false
 
   override func application(
     _ application: UIApplication,
@@ -38,10 +40,12 @@ import AVFoundation
       .setMethodCallHandler { [weak self] call, result in
         self?.handlePhotoPicker(call, result)
       }
-    FlutterMethodChannel(name: "guitarbar/audio_session", binaryMessenger: messenger)
-      .setMethodCallHandler { call, result in
-        AppDelegate.handleAudioSession(call, result)
-      }
+    let audioChannel = FlutterMethodChannel(name: "guitarbar/audio_session", binaryMessenger: messenger)
+    audioChannel.setMethodCallHandler { call, result in
+      AppDelegate.handleAudioSession(call, result)
+    }
+    AppDelegate.audioSessionChannel = audioChannel
+    AppDelegate.installAudioObservers()
     FlutterMethodChannel(name: "guitarbar/file_export", binaryMessenger: messenger)
       .setMethodCallHandler { [weak self] call, result in
         self?.handleFileExport(call, result)
@@ -116,6 +120,38 @@ import AVFoundation
 
   // MARK: - 音频会话（AVAudioSession）
 
+  /// 监听路由变化与系统中断并上报给 Dart（诊断日志 + 作废"已准备"状态）。
+  /// 只上报原因码与端口类型，不上报设备名称。
+  private static func installAudioObservers() {
+    guard !audioObserversInstalled else { return }
+    audioObserversInstalled = true
+    let nc = NotificationCenter.default
+    nc.addObserver(
+      forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+    ) { note in
+      let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
+        .map { Int($0) } ?? -1
+      let session = AVAudioSession.sharedInstance()
+      AppDelegate.sendSessionEvent([
+        "kind": "route",
+        "reason": reason,
+        "out": session.currentRoute.outputs.first?.portType.rawValue ?? "none",
+        "in": session.currentRoute.inputs.first?.portType.rawValue ?? "none",
+      ])
+    }
+    nc.addObserver(
+      forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+    ) { note in
+      let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
+        .map { Int($0) } ?? -1
+      AppDelegate.sendSessionEvent(["kind": "interruption", "type": type])
+    }
+  }
+
+  private static func sendSessionEvent(_ payload: [String: Any]) {
+    audioSessionChannel?.invokeMethod("sessionEvent", arguments: payload)
+  }
+
   /// 播放引擎把音频会话完全交给 App（不配类别、不激活），App 不配就全程无声
   /// 且不报错；录音插件停止时还会把共享会话停掉。所以起播前由 Dart 显式调用
   /// activate：没有采集在跑时配成播放类别并激活；采集进行中（recording=true）
@@ -127,15 +163,34 @@ import AVFoundation
     }
     let recording = (call.arguments as? [String: Any])?["recording"] as? Bool ?? false
     let session = AVAudioSession.sharedInstance()
+    let t0 = CFAbsoluteTimeGetCurrent()
+    let categoryBefore = session.category.rawValue
+    var changed = false
     do {
       // 类别已是播放就不重设：每次点按都重设类别会让系统重新配置音频路由，
       // 在 iPad 上表现为发声卡顿。
       if !recording && session.category != .playback {
         try session.setCategory(.playback, mode: .default, options: [])
+        changed = true
       }
       try session.setActive(true)
+      sendSessionEvent([
+        "kind": "activate",
+        "recording": recording,
+        "categoryBefore": categoryBefore,
+        "categoryAfter": session.category.rawValue,
+        "changed": changed,
+        "ms": Int((CFAbsoluteTimeGetCurrent() - t0) * 1000),
+      ])
       result(nil)
     } catch {
+      sendSessionEvent([
+        "kind": "activate",
+        "recording": recording,
+        "categoryBefore": categoryBefore,
+        "error": error.localizedDescription,
+        "ms": Int((CFAbsoluteTimeGetCurrent() - t0) * 1000),
+      ])
       result(FlutterError(code: "audio_session", message: error.localizedDescription, details: nil))
     }
   }

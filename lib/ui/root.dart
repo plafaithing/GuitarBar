@@ -87,6 +87,7 @@ class _RootPageState extends State<RootPage>
         .catchError((Object _) {}));
     unawaited(MicPitchStream.I.stop().catchError((Object _) {}));
     GuitarAudition.I.stopAll(); // 试听的余音与待播音一并停掉
+    GuitarAudition.I.invalidatePrepare('background'); // 回来后重新确认播放会话
   }
 
   void _onJumpChanged() {

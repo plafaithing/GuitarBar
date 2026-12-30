@@ -21,6 +21,9 @@ class _FakePlayer implements AuditionPlayer {
   final List<int> stopped = [];
   final List<String> disposed = [];
   int pcmLoads = 0;
+  int prepareCalls = 0;
+  bool deviceUp = true;
+  Completer<void>? prepareGate;
   bool engineDown = false;
   bool playFails = false;
   final Set<String> failFiles = {};
@@ -30,6 +33,8 @@ class _FakePlayer implements AuditionPlayer {
 
   @override
   Future<void> prepare() async {
+    prepareCalls++;
+    if (prepareGate != null) await prepareGate!.future;
     if (engineDown) throw StateError('引擎不可用');
   }
 
@@ -78,7 +83,7 @@ class _FakePlayer implements AuditionPlayer {
   }
 
   @override
-  Duration now() => Duration.zero;
+  bool deviceRunning() => deviceUp;
 
   @override
   void holdDevice() {}
@@ -404,6 +409,102 @@ void main() {
     expect(audition.isSounding, isFalse);
   });
 
+  test('已确认可用后点按不再重准备；设备停了或会话被改写后重新确认', () async {
+    await audition.playNote(source: 't', stringNumber: 6, midi: 40, a4: 440);
+    expect(player.prepareCalls, 1);
+    await audition.playNote(source: 't', stringNumber: 6, midi: 40, a4: 440);
+    expect(player.prepareCalls, 1, reason: '已准备且设备在运行：直接起声');
+
+    // 设备停了：重新确认。
+    player.deviceUp = false;
+    await audition.playNote(source: 't', stringNumber: 6, midi: 40, a4: 440);
+    expect(player.prepareCalls, 2);
+    player.deviceUp = true;
+
+    // 会话被改写（录音启停 / 路由变化 / 系统中断 / 退后台）：作废后重新确认。
+    audition.invalidatePrepare('test');
+    await audition.playNote(source: 't', stringNumber: 6, midi: 40, a4: 440);
+    expect(player.prepareCalls, 3);
+  });
+
+  test('并发准备合并成一次；preparePlayback 已确认时不再重准备', () async {
+    final gate = Completer<void>();
+    player.prepareGate = gate;
+    final a = audition.playNote(source: 't', stringNumber: 6, midi: 40, a4: 440);
+    final b = audition.playNote(source: 'p', stringNumber: 5, midi: 45, a4: 440);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    gate.complete();
+    await Future.wait([a, b]);
+    expect(player.prepareCalls, 1);
+
+    player.prepareGate = null;
+    await audition.preparePlayback();
+    expect(player.prepareCalls, 1);
+  });
+
+  test('上一音等新音可播时才淡出（准备 / 装载期间不提前掐断）', () async {
+    await audition.playNote(source: 't', stringNumber: 6, midi: 40, a4: 440);
+    final second =
+        SteelSampleBank.resolve(string: 5, fret: 0, soundingMidi: 45)!.file;
+    final gate = Completer<void>();
+    player.gates[second] = gate;
+    final fut = audition.playNote(source: 't', stringNumber: 5, midi: 45, a4: 440);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(player.stopped, isEmpty, reason: '新音还没播，上一音不掐断');
+    gate.complete();
+    await fut;
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(player.stopped, hasLength(1));
+  });
+
+  test('和弦装载中途请求已过期：不再等后面的采样', () async {
+    final tuning = [for (final m in standardTuningMidis) Note(m)];
+    const frets = [0, 0, 0, 0, 0, 0];
+    final gates = <Completer<void>>[];
+    // 第一批的最后一弦与第二批三根弦都卡在闸门后；只放行第一批。
+    for (var i = 2; i < 6; i++) {
+      final file = SteelSampleBank.resolve(
+          string: 6 - i, fret: 0, soundingMidi: tuning[i].midi)!.file;
+      final g = Completer<void>();
+      player.gates[file] = g;
+      gates.add(g);
+    }
+    try {
+      final fut = audition.playVoicing(
+          source: 't',
+          tuning: tuning,
+          frets: frets,
+          mode: PlayMode.pluckAll,
+          a4: 440);
+      for (var i = 0; i < 200 && player.oggLoads.length < 3; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+      expect(player.oggLoads, hasLength(3), reason: '第一批已发起');
+      audition.stop('t'); // 请求过期
+      gates.first.complete(); // 放行第一批
+      expect(await fut, isFalse);
+      expect(player.oggLoads, hasLength(3), reason: '过期后不再装第二批');
+      expect(player.plays, isEmpty, reason: '过期请求不播');
+    } finally {
+      for (final g in gates) {
+        if (!g.isCompleted) g.complete();
+      }
+    }
+  });
+
+  test('预热只装载不发声：之后点按直接命中缓存', () async {
+    await audition.warmUpNotes(
+        const [(stringNumber: 6, midi: 40), (stringNumber: null, midi: 60)],
+        440);
+    final tuning = [for (final m in standardTuningMidis) Note(m)];
+    await audition.warmUpVoicing(tuning, const [0, null, null, null, null, 0], 440);
+    expect(player.plays, isEmpty);
+    final loaded = player.oggLoads.length;
+    expect(loaded, greaterThanOrEqualTo(3));
+    await audition.playNote(source: 't', stringNumber: 6, midi: 40, a4: 440);
+    expect(player.oggLoads, hasLength(loaded), reason: '缓存命中');
+  });
+
   test('stopAll：停掉全部来源的余音与待播音（切页签 / 退后台）', () async {
     await audition.playNote(source: 't', stringNumber: 6, midi: 40, a4: 440);
     await audition.playSequence(
@@ -418,22 +519,29 @@ void main() {
     expect(audition.isSounding, isFalse);
   });
 
-  test('音阶边装边排：第一个音装好就播，不等后面的采样', () async {
-    final second =
-        SteelSampleBank.resolve(string: 5, fret: 0, soundingMidi: 45)!.file;
+  test('音阶装载途中请求已过期：不再装后面的采样，也不播', () async {
+    final files = [
+      for (final m in [40, 45, 50])
+        SteelSampleBank.resolve(string: 6, fret: 0, soundingMidi: m)!.file,
+    ];
+    // 第 2 个音卡在闸门后；过期后第 3 个音的采样不该再装。
     final gate = Completer<void>();
-    player.gates[second] = gate;
+    player.gates[files[1]] = gate;
     final fut = audition.playSequence(
         source: 't',
-        notes: const [(stringNumber: 6, midi: 40), (stringNumber: 5, midi: 45)],
+        notes: const [
+          (stringNumber: 6, midi: 40),
+          (stringNumber: 6, midi: 45),
+          (stringNumber: 6, midi: 50),
+        ],
         interval: const Duration(milliseconds: 300),
         a4: 440);
     await Future<void>.delayed(const Duration(milliseconds: 20));
-    expect(player.plays, hasLength(1), reason: '首音不等后续采样');
+    audition.stop('t');
     gate.complete();
-    expect(await fut, isTrue);
-    expect([for (final p in player.plays) p.delay],
-        [Duration.zero, const Duration(milliseconds: 300)]);
+    expect(await fut, isFalse);
+    expect(player.oggLoads, [files[0], files[1]], reason: '过期后不再装第 3 个');
+    expect(player.plays, isEmpty);
   });
 
   test('预热空弦后点按不再加载；无弦号时取移调最近的普通拨弦采样', () async {

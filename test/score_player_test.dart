@@ -104,6 +104,9 @@ class FakeEngine implements SoundEngine {
   Duration engineNow() => engineTimeValue;
 
   @override
+  bool get deviceRunning => true;
+
+  @override
   void setMaxActiveVoiceCount(int count) {}
 
   @override

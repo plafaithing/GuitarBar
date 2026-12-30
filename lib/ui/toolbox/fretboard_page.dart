@@ -120,6 +120,11 @@ class _FretboardPageState extends State<FretboardPage>
     _previousOnError = _audition.onError;
     _audition.onError = _auditionError;
     _audition.holdDevice(); // 本页在前台期间保持输出设备运行
+    if (widget.audition == null) {
+      // 麦克风采集停稳后一次性确认播放会话与输出设备（并发调用合并）。
+      // 测试注入的假试听不做（它没有会话与设备）。
+      unawaited(_audition.preparePlayback());
+    }
   }
 
   void _onTuningChanged() {
@@ -230,6 +235,9 @@ class _FretboardPageState extends State<FretboardPage>
   int _walkLo = 0;
   int _walkHi = 15;
 
+  /// 已预热采样的内容键（根音 / 音阶 / 把位 / 视图 / 调弦）；变了才重新预热。
+  String? _warmedKey;
+
   /// 音阶上行试听（清单 1.2 重做）：按钮为开关。启动时只取当前可见窗口内
   /// 的音阶格生成唯一走法（同音单格），一次排好整段采样序列，随后步进高亮
   /// 当前格；停止时撤销未起播的调度音。
@@ -315,6 +323,23 @@ class _FretboardPageState extends State<FretboardPage>
     final state = context.watch<TuningState>();
     final palette = context.palette;
     final grid = fretboardGrid(state.current.strings, _rootPc, _scale, frets: _frets);
+    // 按可见内容预热采样（只装载不发声）：走法里的音 + 音符胶囊。放在这一
+    // 帧之后发起，避免在 build 里做异步装载。测试注入的假试听不做（预装会
+    // 绕过用例里的装载闸门）。
+    final warmKey = '$_rootPc|${_scale.name}|$_posIdx|$_localView|'
+        '${state.current.strings.map((n) => n.midi).join(',')}';
+    if (widget.audition == null && warmKey != _warmedKey) {
+      _warmedKey = warmKey;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(_audition.warmUpNotes([
+          for (final (s, f) in scaleWalkCells(grid, _walkLo, _walkHi))
+            (stringNumber: 6 - s, midi: state.current.strings[s].midi + f),
+          for (final pc in scalePitchClasses(_rootPc, _scale))
+            (stringNumber: null, midi: 60 + pc),
+        ], state.a4));
+      });
+    }
     final majorPcs = scalePitchClasses(_rootPc, ScaleType.major);
     final tuning = state.current.strings;
     // 顺阶和弦（清单 2.3）：选中项的组成音集合交给画笔做指板联动。

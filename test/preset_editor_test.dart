@@ -42,7 +42,7 @@ class _FakeAuditionPlayer implements AuditionPlayer {
   }
 
   @override
-  Duration now() => Duration.zero;
+  bool deviceRunning() => true;
 
   @override
   void holdDevice() {}
